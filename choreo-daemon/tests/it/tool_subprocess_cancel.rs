@@ -40,7 +40,7 @@ use choreo_daemon::tools::cancel::{CancelSignal, cancel_pair};
 use choreo_daemon::tools::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
 use choreo_daemon::tools::shell_util::{RecordFraming, spawn_with_streaming};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -634,6 +634,161 @@ fn a_cancelled_riscv_compile_kills_the_compiler() {
         output.content
     );
     await_pid_gone(compiler, "the cancel").expect("the cancel must kill the compiler");
+}
+
+/// Install a `rustc` shim in a fresh `bin` directory under `dir`, prepend it to
+/// `PATH`, and return the path of the pid file it writes.
+///
+/// The shim records its pid as its very first action — for the `--version` probe
+/// and for the real build alike — so the file's existence is the proof that
+/// `run_riscv` started *some* `rustc`. It answers the probe normally and hangs
+/// where a build would be, so a test that sees it record a pid can also watch the
+/// cancellation kill it.
+///
+/// `rustfmt` is deliberately left to the host. `run_riscv` formats the source once
+/// for the invocation description (before the call is dispatched, with no signal
+/// behind it) and again inside the compile sequence, so a shim for it would be
+/// invoked by a step no cancel can reach; the compiler is the child whose start a
+/// cancelled call must actually prevent.
+#[cfg(unix)]
+fn install_rustc_shim(dir: &Path) -> Result<PathBuf, String> {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).map_err(|e| format!("create {}: {e}", bin.display()))?;
+    let pid_file = dir.join("rustc.pid");
+    let shim = format!(
+        "#!/bin/sh\n\
+         # Stand-in rustc: record that this step ran, answer the version probe, then\n\
+         # hang, standing in for a build that is still working.\n\
+         printf '%s' \"$$\" > '{pid}'\n\
+         for arg in \"$@\"; do\n\
+           case \"$arg\" in\n\
+             --version) printf 'rustc 1.999.0 (choreo test shim)\\n'; exit 0 ;;\n\
+           esac\n\
+         done\n\
+         sleep 60\n",
+        pid = pid_file.display()
+    );
+    write_shim(&bin, "rustc", &shim)?;
+    prepend_path(&bin)?;
+    Ok(pid_file)
+}
+
+/// A `run_riscv` call cancelled **before it is dispatched** must not start the
+/// compiler at all — not the build, and not even the `rustc --version` probe that
+/// precedes it.
+///
+/// The shim's pid file is the assertion: it records its pid as its very first
+/// action, so its absence means no `rustc` of any kind was executed. This is the
+/// shape a user sees when Esc lands before the call gets going, and it must read
+/// as a cancellation rather than as anything the compiler did.
+#[cfg(unix)]
+#[test]
+#[ignore = "integration"]
+fn a_riscv_call_cancelled_before_dispatch_starts_no_compiler() {
+    let dir = tempfile::tempdir().expect("tempdir for the shim");
+    let rustc_pid = install_rustc_shim(dir.path()).expect("install the rustc shim");
+
+    // Latched before the worker thread exists, so the call is already cancelled by
+    // the time its first child would be spawned — the pre-spawn gate's own case,
+    // with no race to lose against a running process.
+    let (signal, handle) = cancel_pair();
+    handle.send();
+    let args = serde_json::json!({ "source": "fn main() { choreo::exit(0); }" }).to_string();
+    let done = dispatch_tool_in_background(
+        "run_riscv",
+        args,
+        Some(dir.path().to_path_buf()),
+        signal,
+        CALL_BUDGET,
+    );
+
+    let output = await_tool_output(&done).expect("the cancelled tool call must return");
+    assert!(
+        output.is_error,
+        "a cancelled call is an error, not a result: {}",
+        output.content
+    );
+    assert!(
+        output.content.contains("compilation was cancelled"),
+        "the result must name the cancel: {}",
+        output.content
+    );
+    assert!(
+        !output.content.contains("compilation error"),
+        "a cancelled call must not read as a failed build: {}",
+        output.content
+    );
+    assert!(
+        !rustc_pid.exists(),
+        "the compiler must never have been started: {}",
+        rustc_pid.display()
+    );
+}
+
+/// A cancel is sticky at the primitive's own boundary: once it has been consumed by
+/// the child it stopped, a **later child of the same call is refused** rather than
+/// started.
+///
+/// This is the shell shape of the `run_riscv` defect — one call, several children in
+/// sequence, one signal — and it uses real processes because the property is about
+/// what the wait does: the first child is killed by the wakeup it consumed, and a
+/// second child under the same signal must not run to its full budget on a call the
+/// dispatcher has already reported as cancelled.
+#[cfg(unix)]
+#[test]
+#[ignore = "integration"]
+fn a_cancel_consumed_by_one_child_refuses_the_next() {
+    let (signal, handle) = cancel_pair();
+    let (stream_tx, stream_rx) = crossbeam_channel::unbounded();
+    // Scoped, so the signal outlives the child it stopped: the second run below is
+    // the same call, and its whole point is the state the first one left behind.
+    let first = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let mut cmd = sh("echo ready $$; sleep 60");
+            spawn_with_streaming(
+                &mut cmd,
+                CALL_BUDGET,
+                Some(&signal),
+                RecordFraming::none(),
+                stream_tx,
+            )
+        });
+        // Readiness first, so the cancel lands on a running child rather than
+        // racing the spawn.
+        let mut text = String::new();
+        await_stream_line(&stream_rx, &mut text, "ready ")
+            .expect("the child must report readiness");
+        handle.send();
+        worker
+            .join()
+            .expect("the child's run thread must not panic")
+    })
+    .map_err(|e| e.to_string());
+    let (_output, stop) = first.expect("the cancelled child must return");
+    assert_eq!(
+        stop,
+        Some(Stop::Cancelled),
+        "the first child must be stopped by the cancel"
+    );
+
+    // The one wakeup is gone; the call is not. A second child of the same call must
+    // be refused, and refused *as a cancellation* — not as a spawn failure.
+    let mut second = sh("echo should-not-run");
+    let (sink, _sink_rx) = crossbeam_channel::unbounded();
+    let refused = spawn_with_streaming(
+        &mut second,
+        CALL_BUDGET,
+        Some(&signal),
+        RecordFraming::none(),
+        sink,
+    );
+    let Err(error) = refused else {
+        panic!("a cancelled call must not start another child");
+    };
+    assert!(
+        error.to_string().contains("cancelled"),
+        "the refusal must name the cancel: {error}"
+    );
 }
 
 /// Run real `git` in `repo` (used to build the fixture before the shim takes

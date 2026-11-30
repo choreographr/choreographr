@@ -36,6 +36,15 @@
 //! and [`RUSTFMT_BUDGET`] for the two helpers), honours the call's cancel signal,
 //! and is stopped as a whole process group — so a cancelled or over-budget
 //! `run_riscv` leaves neither a compiler nor a linker behind.
+//!
+//! The three run **in sequence under one signal**, which is why the cancel has to
+//! be sticky: a wakeup consumed by `rustfmt` is gone for the build. `compile`
+//! re-reads the signal's latch before each child it starts
+//! ([`VmRun::ensure_not_cancelled`]), so a call cancelled while the source was
+//! being formatted never reaches the compiler at all, and every cancel in the
+//! sequence reports the same `compilation was cancelled` text
+//! ([`compilation_cancelled`]) rather than a compile failure the user did not
+//! cause.
 
 use super::cancel::CancelSignal;
 use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
@@ -764,6 +773,21 @@ impl<'a> VmRun<'a> {
             cancel: None,
         }
     }
+
+    /// `Err` with this call's cancellation message once its cancel has fired.
+    ///
+    /// The gate in front of every child of the compile sequence, and the
+    /// re-check on a child that failed to start: the signal is a one-message
+    /// queue, so the first child to be waiting consumes the wakeup, and a latch
+    /// read from the signal is what tells the *next* step that the call is over
+    /// (see [`super::cancel`]). A non-blocking atomic read — never a wait.
+    fn ensure_not_cancelled(&self) -> Result<(), String> {
+        if self.cancel.is_some_and(CancelSignal::is_cancelled) {
+            Err(compilation_cancelled(*self))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// The model-facing message for a child that did not exit on its own, or `None`
@@ -780,6 +804,23 @@ fn stopped_message(stop: Option<Stop>, step: &str, budget: Duration) -> Option<S
         Some(Stop::TimedOut) => Some(format!("{step} timed out after {}s", budget.as_secs())),
         Some(Stop::Cancelled) => Some(format!("{step} was cancelled")),
     }
+}
+
+/// The model-facing message for a compile sequence whose call was cancelled.
+///
+/// One message covers all of it: a cancel that landed while `rustfmt` ran, while
+/// the `--version` probe ran, while the build ran, and one that arrived before any
+/// of them. The three children are a single "compilation" step as far as the
+/// caller is concerned — naming an internal helper (`rustc +stable --version`)
+/// would describe scaffolding the model never asked for, and reporting the build
+/// as failed would be plain wrong: nothing failed, the user stopped the call.
+///
+/// The wording comes from [`stopped_message`] so this is the same text a stop that
+/// landed mid-build already produces; there is one vocabulary for "the call was
+/// cancelled", not two.
+fn compilation_cancelled(run: VmRun<'_>) -> String {
+    // `Some(Stop::Cancelled)` always maps to a message; the default is unreachable.
+    stopped_message(Some(Stop::Cancelled), "compilation", run.budget).unwrap_or_default()
 }
 
 /// Format `source` with `rustfmt`, falling back to the source as given.
@@ -805,6 +846,13 @@ pub fn format_rust_source_for_test(source: &str) -> String {
 /// call being cancelled) — because formatting is best-effort and the guest is
 /// compiled from whatever this returns.
 ///
+/// A cancel reaches here in either shape: [`run_child`] refuses the spawn (an
+/// `Err`) when the call was already cancelled by the time this step ran, and
+/// reports `Stop::Cancelled` when the cancel landed on the running formatter. Both
+/// fall back like any other failure — formatting is not worth reporting — and
+/// [`compile`] then surfaces the cancellation before it starts anything else, so a
+/// cancelled call still says it was cancelled instead of quietly proceeding.
+///
 /// The source reaches `rustfmt` as its stdin, from a temp file opened as the
 /// child's stdin rather than a pipe this caller writes: [`run_child`] owns the
 /// spawn, so nothing here may touch the child's pipes once it starts, and a pipe
@@ -827,9 +875,11 @@ fn format_rust_source(source: &str, run: VmRun<'_>) -> String {
         // rustfmt explains any refusal on stderr; the fallback is the original
         // source either way, so nothing reads them.
         .stderr(Stdio::null());
-    // `Ok` with a stop is the "killed" case, which falls back like any other
-    // failure: a stop is deliberately NOT reported, because the unformatted
-    // source compiles just as well.
+    // Any failure falls back to the source. `run_child` uses two shapes for a
+    // cancel — `Err` when the call was cancelled before the spawn, `Ok` with a stop
+    // when it landed on the running formatter — and neither is reported here: the
+    // unformatted source compiles just as well, and the next step refuses to run on
+    // a cancelled call.
     let Ok((output, _stop)) = run_child(SpawnSpec {
         cmd: &mut cmd,
         budget: RUSTFMT_BUDGET,
@@ -1158,6 +1208,12 @@ impl Syscalls<DefaultCoreMachine<u64, FlatMemory<u64>>> for ChoreographrSyscall 
 fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
     let target = "riscv64imac-unknown-none-elf";
 
+    // A cancelled call compiles nothing. `rustfmt` is the child a cancel most
+    // often lands on (it runs first), and its own stop is deliberately discarded
+    // below — so without this gate the probe and the build would carry on and
+    // spend the call's whole budget on work nothing is waiting for.
+    run.ensure_not_cancelled()?;
+
     // The toolchain probe comes first: a missing or broken `rustc` is the common
     // failure, and this is the check whose message names the fix instead of
     // surfacing a linker error from the build below. Only the exit status is
@@ -1170,20 +1226,31 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let (version, probe_stop) = run_child(SpawnSpec {
+    let (version, probe_stop) = match run_child(SpawnSpec {
         cmd: &mut probe,
         budget: RUSTC_PROBE_BUDGET,
         // A `--version` probe has nothing to flush and never reads the call's
         // signal: a cancel is observed by the build, which is the step that can
-        // actually be slow.
+        // actually be slow. What the latch still does is keep the probe from
+        // starting at all once the call is cancelled.
         cancel: None,
         kill: KillPolicy::hard(),
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
-    })
-    // A spawn failure is the "toolchain is missing" case, and this is the message
-    // that tells the model how to install one.
-    .map_err(|e| format!("rustc not found: {e}\nInstall from https://rustup.rs"))?;
+    }) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // `run_child` refuses to start a child for a cancelled call, so a
+            // failure to spawn here may be the cancellation rather than a missing
+            // toolchain — and telling the model to install rustup over a cancel it
+            // asked for would be a wrong diagnosis. The latch is the
+            // discriminator.
+            run.ensure_not_cancelled()?;
+            return Err(format!(
+                "rustc not found: {e}\nInstall from https://rustup.rs"
+            ));
+        }
+    };
     if let Some(message) =
         stopped_message(probe_stop, "rustc +stable --version", RUSTC_PROBE_BUDGET)
     {
@@ -1193,6 +1260,11 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
         let stderr = String::from_utf8_lossy_owned(version.stderr);
         return Err(format!("rustc +stable check failed: {stderr}"));
     }
+
+    // The probe is bounded by its own ceiling and carries no signal, so a cancel
+    // that landed while it ran is observed here. The build is the child that would
+    // spend the call's budget, so it is the one this gate has to stop.
+    run.ensure_not_cancelled()?;
 
     let dir = tempdir().map_err(|e| format!("failed to create temp dir: {e}"))?;
     let input_path = dir.path().join("main.rs");
@@ -1230,7 +1302,7 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (output, stop) = run_child(SpawnSpec {
+    let (output, stop) = match run_child(SpawnSpec {
         cmd: &mut build,
         budget: run.budget,
         cancel: run.cancel,
@@ -1240,8 +1312,15 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
         kill: KillPolicy::cancellable(VM_CANCEL_GRACE),
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
-    })
-    .map_err(|e| format!("failed to run the compiler: {e}"))?;
+    }) {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            // Same discrimination as the probe: a refused spawn on a cancelled
+            // call is the cancellation, not a compiler that would not run.
+            run.ensure_not_cancelled()?;
+            return Err(format!("failed to run the compiler: {e}"));
+        }
+    };
 
     if let Some(message) = stopped_message(stop, "compilation", run.budget) {
         warn!(

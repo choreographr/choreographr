@@ -30,6 +30,23 @@
 //! channel is not a cancel (only a received `()` is), and a dead completion
 //! channel is reported as a failed wait rather than waited on forever.
 //!
+//! # A cancelled call starts nothing
+//!
+//! The wait arms stop a child that is already running; they cannot stop a child
+//! that does not exist yet. That gap matters because one call runs several
+//! children in sequence (`run_riscv` formats, probes, then builds) and the call's
+//! signal is a one-message queue: the child waiting when the cancel fires consumes
+//! the message, so the next child would start with an empty queue and run to its
+//! full budget on a call the dispatcher had already reported as cancelled.
+//!
+//! [`run_child`] therefore reads the signal's latch before it spawns anything and
+//! refuses outright when the call is already cancelled (see
+//! [`CancelSignal::is_cancelled`]). The two halves are complementary and leave no
+//! window between them: [`CancelHandle::send`](super::cancel::CancelHandle::send)
+//! latches *before* it sends, so a cancel that has happened is always visible to
+//! the pre-spawn latch read, and a cancel that has not happened yet is delivered
+//! to the wait through the channel.
+//!
 //! # The safety precondition: this module owns the spawn
 //!
 //! Killing a process group is only correct for a child that *is* that group's
@@ -240,9 +257,18 @@ pub struct SpawnSpec<'a> {
 ///
 /// # Errors
 ///
-/// Returns `Err` when the child cannot be spawned, the platform kill switch
-/// cannot be installed, a streamed run's pipes were not piped, or waiting for
-/// the child fails.
+/// Returns `Err` when the call is **already cancelled** — the latch is read before
+/// anything is spawned, so a child that must not run never exists — and when the
+/// child cannot be spawned, the platform kill switch cannot be installed, a
+/// streamed run's pipes were not piped, or waiting for the child fails.
+///
+/// The cancellation refusal deliberately returns no [`Output`]. A caller that
+/// renders a [`Stop`] never reads the status, and a call cancelled this early is
+/// reported as cancelled by the dispatcher itself (`tool '<name>' cancelled`), so
+/// a synthesized exit status would be a value nothing consumes — and a fabricated
+/// success code would be the one shape a caller could mistake for a real result.
+/// A cancel that arrives *after* the spawn keeps the other shape: the wait arms,
+/// the tree is killed, and `Stop::Cancelled` comes back with the captured output.
 pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), ToolExecError> {
     let SpawnSpec {
         cmd,
@@ -252,6 +278,17 @@ pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), ToolExec
         output,
         framing,
     } = spec;
+    // First, before anything is spawned: a call that has already been cancelled
+    // must not start a child at all (see "A cancelled call starts nothing"). The
+    // latch — not the queue — is what answers this, because an earlier child of
+    // the same call has consumed the single wakeup while the call stayed
+    // cancelled.
+    if cancel.is_some_and(CancelSignal::is_cancelled) {
+        debug!("refusing to spawn a child for an already-cancelled tool call");
+        return Err(ToolExecError(
+            "the call was cancelled before this step started".to_string(),
+        ));
+    }
     // This module owns the spawn so the group kill is always safe: the child
     // becomes its own group's leader here, and only a leader's `killpg` targets
     // the tree rather than whatever group the child happened to inherit.
@@ -2004,6 +2041,34 @@ mod tests {
         assert!(matches!(wake, Wake::Cancelled));
     }
 
+    /// A cancel that fires once the child is already running keeps the post-spawn
+    /// shape: the wait reports a cancel, the tree is killed, and `run_child`
+    /// returns `Some(Stop::Cancelled)` with the captured output. The pre-spawn
+    /// latch gate must not take that path over — a running child is stopped, never
+    /// refused — which is why the gate is read before the spawn only and the wait
+    /// stays purely channel-driven. (The end-to-end version, with a real process
+    /// killed and reaped, is `tests/it/tool_subprocess_cancel.rs`'s
+    /// `a_cancelled_shell_call_kills_its_process_group`.)
+    #[test]
+    fn a_cancel_that_fires_mid_run_is_still_reported_as_a_stop() {
+        let (_done_tx, done_rx) = crossbeam_channel::bounded::<std::io::Result<ExitStatus>>(1);
+        let (signal, handle) = cancel_pair();
+        handle.send();
+        let wake = await_wake(
+            &done_rx,
+            Some(&signal),
+            Duration::from_secs(600),
+            Instant::now(),
+        );
+        assert!(
+            matches!(wake, Wake::Cancelled),
+            "a latched signal whose wakeup is queued must still stop the running child"
+        );
+        // The latch and the wakeup are the same event: whichever of the two a
+        // caller consults, it learns the call is cancelled.
+        assert!(signal.is_cancelled());
+    }
+
     #[test]
     fn a_dead_reaper_is_reported_as_a_failed_wait() {
         // A reaper thread that exited without reporting must not hang the wait:
@@ -2012,6 +2077,113 @@ mod tests {
         drop(done_tx);
         let wake = await_wake(&done_rx, None, Duration::from_secs(600), Instant::now());
         assert!(matches!(wake, Wake::Done(Err(_))));
+    }
+
+    // ── the pre-spawn cancel gate ────────────────────────────────────────
+    //
+    // `run_child` refuses to start a child for a call that is already cancelled.
+    // The program below cannot exist, so an *attempted* spawn fails with the OS's
+    // "not found" and a *refused* spawn fails with the cancel message — which is
+    // what lets these tests tell the two apart without starting a process.
+
+    /// Run [`run_child`] against a program that cannot exist, so the returned
+    /// error names which path was taken: the cancel gate or the OS.
+    fn run_unspawnable(
+        cancel: Option<&CancelSignal>,
+    ) -> Result<(Output, Option<Stop>), ToolExecError> {
+        let mut cmd = std::process::Command::new("/nonexistent/choreo-test-program-3f9a2");
+        run_child(SpawnSpec {
+            cmd: &mut cmd,
+            budget: Duration::from_secs(5),
+            cancel,
+            kill: KillPolicy::hard(),
+            output: OutputMode::Buffered,
+            framing: RecordFraming::none(),
+        })
+    }
+
+    /// A call cancelled before the step starts must not spawn anything, and the
+    /// error must say so.
+    ///
+    /// The unspawnable program is the proof of the refusal: had the gate been
+    /// missed, the error would be the OS's ENOENT for that path instead of the
+    /// cancellation, and the tool would have reported a broken binary for a call
+    /// the user stopped.
+    #[test]
+    fn a_latched_cancel_refuses_to_spawn() {
+        let (signal, handle) = cancel_pair();
+        handle.send();
+
+        let Err(error) = run_unspawnable(Some(&signal)) else {
+            panic!("a latched cancel must refuse the spawn");
+        };
+        assert!(
+            error.to_string().contains("cancelled"),
+            "the error must name the cancel: {error}"
+        );
+        assert!(
+            !error.to_string().contains("nonexistent"),
+            "the program path must never appear in a cancellation message: {error}"
+        );
+        assert!(
+            !error.to_string().contains("No such file"),
+            "the spawn must not have been attempted: {error}"
+        );
+    }
+
+    /// The gate reads the latch, not the queue — the case that swallowed a
+    /// cancel: the first child of the call consumed the wakeup, so the queue is
+    /// empty while the call stays cancelled. A second child must still be refused.
+    #[test]
+    fn a_cancel_survives_being_consumed_still_refuses_the_next_child() {
+        let (signal, handle) = cancel_pair();
+        handle.send();
+        // The earlier child's wait takes the one wakeup.
+        assert_eq!(signal.receiver().try_recv(), Ok(()));
+
+        let Err(error) = run_unspawnable(Some(&signal)) else {
+            panic!("a consumed cancel must still refuse the next child");
+        };
+        assert!(
+            error.to_string().contains("cancelled"),
+            "the latch, not the empty queue, must answer for the call: {error}"
+        );
+    }
+
+    /// The gate is not a blanket refusal: with a live call the spawn is attempted
+    /// and the OS error surfaces unchanged, so a broken binary still reports as a
+    /// broken binary.
+    #[test]
+    fn a_live_call_attempts_the_spawn() {
+        let (signal, _handle) = cancel_pair();
+
+        let Err(error) = run_unspawnable(Some(&signal)) else {
+            panic!("a program that cannot exist must fail to spawn");
+        };
+        assert!(
+            !error.to_string().contains("cancelled"),
+            "the spawn must have been attempted: {error}"
+        );
+        // The OS's own failure, not the gate's message: `std` renders a spawn
+        // failure as the platform error text plus its code.
+        assert!(
+            error.to_string().contains("os error"),
+            "a live call's failure must be the spawn's: {error}"
+        );
+        assert!(!signal.is_cancelled(), "a live call stays live");
+    }
+
+    /// A call with no signal at all (a direct or test call) has nothing to
+    /// consult, so the spawn always proceeds — `None` is not "cancelled".
+    #[test]
+    fn a_call_with_no_signal_attempts_the_spawn() {
+        let Err(error) = run_unspawnable(None) else {
+            panic!("a program that cannot exist must fail to spawn");
+        };
+        assert!(
+            !error.to_string().contains("cancelled"),
+            "a missing signal must not read as a cancel: {error}"
+        );
     }
 
     // ── the kill policy ──────────────────────────────────────────────────

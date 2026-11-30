@@ -174,6 +174,16 @@ impl<'a> GitRun<'a> {
             cancel: ctx.and_then(|c| c.cancel.as_ref()),
         }
     }
+
+    /// Has this call been cancelled?
+    ///
+    /// The signal's latch, not its queue: the queue holds one message, so a wakeup
+    /// consumed by another step of the call leaves nothing to receive while the
+    /// call stays cancelled (see [`super::cancel`]). A non-blocking atomic read,
+    /// never a wait — this only ever asks whether the invocation may start.
+    fn is_cancelled(self) -> bool {
+        self.cancel.is_some_and(CancelSignal::is_cancelled)
+    }
 }
 
 /// Run one `git` invocation in the repository's work tree and capture its
@@ -182,14 +192,16 @@ impl<'a> GitRun<'a> {
 /// The command goes through [`run_child`], so it is bounded by `run.budget`,
 /// stopped when `run.cancel` fires, and its whole process group is killed — the
 /// same primitive every shell tool uses. A stopped run is an error, never a
-/// partial result a caller could render as a completed push.
+/// partial result a caller could render as a completed push. An invocation that
+/// the call's latch refuses to start is that same error rather than a "failed to
+/// run git" one: the binary is fine, the call was cancelled.
 pub(crate) fn run_git_command(
     repo: &gix::Repository,
     args: &[String],
     run: GitRun<'_>,
 ) -> Result<std::process::Output, ToolError> {
     let mut cmd = git_command(repo_work_dir(repo), args);
-    let (output, stop) = run_child(SpawnSpec {
+    let (output, stop) = match run_child(SpawnSpec {
         cmd: &mut cmd,
         budget: run.budget,
         cancel: run.cancel,
@@ -202,8 +214,14 @@ pub(crate) fn run_git_command(
         // Nothing is streamed: the caller formats a push result from the
         // captured stdout/stderr once the command is over.
         framing: RecordFraming::none(),
-    })
-    .map_err(|error| ToolError::Other(format!("failed to run git: {error}")))?;
+    }) {
+        Ok(outcome) => outcome,
+        // [`run_child`] refuses to spawn for a latched cancel, so this failure can
+        // be the cancellation itself. Reporting it as a failure to run git would
+        // tell the model the binary is broken when the user simply cancelled.
+        Err(_) if run.is_cancelled() => return Err(cancelled_error()),
+        Err(error) => return Err(ToolError::Other(format!("failed to run git: {error}"))),
+    };
     if let Some(error) = stopped_error(stop, run.budget) {
         return Err(error);
     }
@@ -246,10 +264,19 @@ fn stopped_error(stop: Option<Stop>, budget: Duration) -> Option<ToolError> {
             "git command timed out after {}s and was stopped",
             budget.as_secs()
         ))),
-        Some(Stop::Cancelled) => Some(ToolError::Other(
-            "git command was cancelled and stopped".to_string(),
-        )),
+        Some(Stop::Cancelled) => Some(cancelled_error()),
     }
+}
+
+/// The error a cancelled invocation is reported as.
+///
+/// One message for both shapes a cancel takes: one that landed on a running
+/// command (which the tree kill stops) and one that arrives before the invocation
+/// starts (which is refused rather than run). Two wordings would give the model
+/// two vocabularies for one user action, and only one of them would be true in
+/// each case.
+fn cancelled_error() -> ToolError {
+    ToolError::Other("git command was cancelled and stopped".to_string())
 }
 
 pub(crate) fn normalize_nonempty_argument<'a>(

@@ -235,6 +235,11 @@ impl RecordFraming {
 /// A cancel reaches the whole tree through [`SHELL_CANCEL_GRACE`] (`SIGTERM`,
 /// then `SIGKILL`), so a command may flush and clean up before it dies; an
 /// expired deadline kills at once.
+///
+/// A cancel that arrives **before** the spawn is a different shape: [`run_child`]
+/// refuses to start the command for an already-cancelled call, so this returns
+/// `Err` naming the cancellation instead of an `Output` carrying a stop — nothing
+/// ran, so there is no command output to frame.
 pub(crate) fn spawn_with_watchdog(
     cmd: &mut Command,
     budget: Duration,
@@ -276,8 +281,8 @@ pub(crate) fn spawn_with_watchdog(
 ///
 /// # Errors
 ///
-/// Returns Err if the child cannot be spawned, its pipes were not piped, or
-/// waiting for it fails.
+/// Returns Err if the call is already cancelled (nothing is spawned at all), the
+/// child cannot be spawned, its pipes were not piped, or waiting for it fails.
 pub fn spawn_with_streaming(
     cmd: &mut Command,
     budget: Duration,
@@ -370,7 +375,10 @@ pub fn run_shell_streaming(
 /// marker: the tool is the only layer that knows the child died from a signal
 /// rather than on its own, and a half-written line from a killed process would
 /// otherwise read as output that succeeded. `Finished` is not a stop trigger, so
-/// it renders like a normal exit.
+/// it renders like a normal exit. `Stop::Cancelled` here always describes a
+/// cancel that landed on the *running* command; one that arrived before it
+/// started never reaches this function, because the spawn itself was refused
+/// (see [`spawn_with_watchdog`]).
 pub(crate) fn format_shell_output(
     display_cmd: &str,
     output: &Output,
