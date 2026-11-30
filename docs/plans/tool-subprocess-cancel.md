@@ -359,10 +359,15 @@ Ordered so each step is reviewable and the gate stays green:
 
 ## 11. Open questions
 
-1. **`git` at 600 s** — is ten minutes the right ceiling, or should `git push`/
-   `fetch` get their own larger value?
-2. **Graceful on Windows** — acceptable to degrade to a hard job termination
-   (recommended), or is CTRL_BREAK worth the complexity?
+None — both were settled before implementation:
+
+1. **`git` budget** — one flat 600 s for every git invocation. A per-subcommand
+   split buys nothing: `stage`/`commit`/`diff` finish in milliseconds, and a
+   slow `push`/`fetch` is exactly the case the large ceiling exists for.
+2. **Graceful on Windows** — `Graceful` degrades to `ChildJob::terminate()`
+   after the grace. `GenerateConsoleCtrlEvent` addresses a console process
+   group, not a job, so it would not reach the tree the job already covers and
+   would add a code path that cannot be tested on this machine.
 
 ## 12. Prior art
 
