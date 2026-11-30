@@ -41,7 +41,7 @@ use crate::providers::InferenceProvider;
 use crate::reasoning::chains_via_response_id;
 use crate::sessions::{AssistantResponse, RequestContext, SessionCommand, SessionState};
 use crate::tools::ToolRegistry;
-use crate::tools::context::ToolContext;
+use crate::tools::context::ToolContextSeed;
 use crate::tools::tool_call_is_unrunnable;
 
 use super::recovery::{
@@ -55,7 +55,7 @@ use super::{
     broadcast_turn_appended, concurrent_tool_status_label, determine_tool_timeout,
     execute_tool_with_timeout, is_cancelled_once, is_session_config_tool, missing_calls,
     panic_tool_handle, pending_config_change, persist_turn_checkpoint, record_tool_completion,
-    spawn_single_tool,
+    spawn_single_tool, tool_budget,
 };
 
 /// Whether a provider's catalog protocol is the Anthropic Messages wire
@@ -649,24 +649,27 @@ pub(crate) fn handle_tool_use_turn(
             concurrent.len(),
         );
 
-        let cancel_flag = Arc::new(AtomicBool::new(false));
+        // One cooperative flag per dispatched call: the tool context is built
+        // per call (each owns its own cancel signal), so the batch cannot share
+        // a single flag. Captured here so the cancel arm below can set EVERY
+        // call's flag before killing its wait-loop.
+        let mut call_cancel_flags: Vec<Arc<AtomicBool>> = Vec::with_capacity(concurrent.len());
 
-        let tool_ctx = ToolContext {
-            session_id: ctx.session_id,
-            db: Arc::clone(&ctx.db),
-            daemon_tx: ctx.daemon_tx.clone(),
-            active_tool_groups: session.config.active_tool_groups.clone(),
-            reasoning_effort: session.config.reasoning_effort.clone(),
-            selected_model: session.config.selected_model.clone(),
-            working_dir: session.config.working_dir.clone(),
-            cancelled: Arc::clone(&cancel_flag),
-            account_name: session.config.account_name.clone(),
+        // The immutable per-session half every call's context is built from;
+        // each call then gets a fresh flag, a fresh cancel pair, and its own
+        // budget from it.
+        let tool_ctx_seed = ToolContextSeed::new(
+            ctx.session_id,
+            Arc::clone(&ctx.db),
+            ctx.daemon_tx.clone(),
+            &session.config,
+            session.config.working_dir.clone(),
             // Share the session's discovered-skill snapshot with the
             // tool so `load_skill` resolves against the SAME list the
             // system-prompt listing used (one resolution, no
             // divergence between the returned and persisted body).
-            discovered_skills: session.discovered_skills.clone().map(std::sync::Arc::new),
-        };
+            session.discovered_skills.clone().map(std::sync::Arc::new),
+        );
 
         let cmd_tx = ctx.cmd_tx.clone();
         let reg = Arc::clone(tool_registry);
@@ -688,7 +691,14 @@ pub(crate) fn handle_tool_use_turn(
         // of wait-loop threads that died before delivering.
         let mut call_infos: Vec<CallInfo> = Vec::with_capacity(concurrent.len());
         for tool_call in concurrent {
+            // One table, two readers: the outer wait below gets this call's
+            // budget plus the teardown grace, and the per-call context below
+            // gets the budget itself for the tool's own watchdog.
+            let budget = tool_budget(&tool_call.name, &tool_call.arguments_json);
             let timeout = determine_tool_timeout(&tool_call.name, &tool_call.arguments_json);
+            let (call_ctx, cancel) = tool_ctx_seed.for_call(budget);
+            // Retain this call's flag so the batch cancel arm can set it.
+            call_cancel_flags.push(Arc::clone(&call_ctx.cancelled));
             let invocation_description = description_by_call
                 .get(&tool_call.id)
                 .cloned()
@@ -725,7 +735,8 @@ pub(crate) fn handle_tool_use_turn(
                 // replaces it.
                 x_credentials: ctx.substrate_credential.clone(),
                 working_dir: session.config.working_dir.clone(),
-                ctx: tool_ctx.clone(),
+                ctx: call_ctx,
+                cancel,
                 invocation_description: invocation_description.clone(),
                 started_at,
                 result_tx: batch_tx.clone(),
@@ -811,7 +822,16 @@ pub(crate) fn handle_tool_use_turn(
                 recv(batch_rx) -> msg => (false, Some(msg)),
             };
             if cancelled_now {
-                cancel_flag.store(true, Ordering::Relaxed);
+                // Set every dispatched call's flag BEFORE killing its wait-loop:
+                // the kill only stops the waiter (and makes it deliver a
+                // "cancelled" result), while the flag is what lets a
+                // still-running tool stop itself. One flag per call means the
+                // whole captured set must be set here, or a sibling call whose
+                // wait loop has already seen the stop would still be running
+                // against a flag that says "keep going".
+                for flag in &call_cancel_flags {
+                    flag.store(true, Ordering::Relaxed);
+                }
                 cancelled = true;
                 // Relay the cancel to the warmer too (see the shared-
                 // receiver note at the spawn site): it must not share

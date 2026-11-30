@@ -23,6 +23,7 @@ use crate::requests::system_content::{
     ToolResultSideEffectsParams, apply_tool_result_side_effects,
 };
 use crate::sessions::{RequestContext, SessionCommand, SessionState, turn_for_client};
+use crate::tools::cancel::CancelHandle;
 use crate::tools::context::ToolContext;
 use crate::tools::{
     PreparedImage, STREAMING_CHANNEL_CAPACITY, ToolError, ToolOutput, ToolOutputFormat,
@@ -34,11 +35,23 @@ use choreo_proto::{
     DaemonMessageType, DisplayedImageRecord, ImageMetadata, SessionEvent, TokenUsage,
 };
 
-/// Extra time added on top of a tool's requested `timeout` when raising the
-/// outer deadline: the inner watchdog kills the child at exactly the
-/// requested instant, and the grace covers killing the (possibly deep)
-/// process tree, draining buffered output, and serializing the result.
+/// Extra time added on top of a tool's budget to form the outer wait's
+/// deadline: the tool's own watchdog stops it at exactly the budget, and the
+/// grace covers killing the (possibly deep) process tree, draining buffered
+/// output, and serializing the result.
 pub(crate) const TOOL_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
+
+/// The generic budget for a tool with no reason to run longer: the guard that
+/// eventually stops a hanging tool instead of pinning its worker forever.
+const DEFAULT_TOOL_BUDGET: Duration = Duration::from_secs(60);
+
+/// Budget for one `git` invocation.
+///
+/// Large on purpose: a fetch or push over a slow link is exactly the case the
+/// ceiling exists for, while the budget's real job — bounding a command that is
+/// wedged rather than progressing — is served just as well at ten minutes as at
+/// one.
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Headroom added on top of the image adapters' computed worst case when
 /// deriving the `generate_image` tool timeout: covers the inter-attempt
@@ -65,7 +78,7 @@ use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
@@ -348,31 +361,34 @@ pub(crate) fn concurrent_tool_status_label(tools: &[ChatToolCall]) -> String {
     }
 }
 
-/// Resolve the execution timeout for a tool by name and arguments.
+/// The budget a tool call is dispatched with: how long the tool itself may run
+/// before it is stopped, or `None` when it runs unbounded.
 ///
-/// Returns `None` for sub-sessions (run indefinitely) and `Some(duration)`
-/// for all other tools so that hanging tools are eventually killed.
-///
-/// The name-based defaults act as a FLOOR, not a cap: shell tools accept a
-/// per-invocation `timeout` argument in milliseconds, and long legitimate
-/// commands (full workspace builds, release packaging) exceed the 300s
-/// shell default. When the tool's arguments request a larger timeout, the
-/// outer deadline is raised to cover it plus [`TOOL_TIMEOUT_GRACE`] — the
-/// inner watchdog kills the child at the requested instant; the grace only
-/// covers result serialization and teardown after that kill. A missing,
-/// malformed, or zero `timeout` argument falls back to the name-based
-/// default, so the guard always exists.
-pub(crate) fn determine_tool_timeout(name: &str, arguments_json: &str) -> Option<Duration> {
-    if name == "spawn_subsession" {
-        // Sub-sessions run their own agent loop which may need many
-        // turns across multiple LLM calls — no wall-clock timeout.
-        return None;
-    }
-    let base = if matches!(name, "sh" | "nushell" | "fish" | "exec") {
+/// This is the ONE table for tool budgets. The tool's own watchdog reads it
+/// through `ToolContext::budget`, and the dispatcher's outer wait reads the same
+/// number plus [`TOOL_TIMEOUT_GRACE`] through [`determine_tool_timeout`], so the
+/// "turn gave up" and "process died" decisions cannot drift apart.
+pub(crate) fn tool_budget(name: &str, args_json: &str) -> Option<Duration> {
+    match name {
+        // Sub-sessions run their own agent loop, which may need many turns
+        // across multiple LLM calls — no wall-clock budget.
+        "spawn_subsession" => None,
         // Shell commands may involve compilation, tests, or long-running
-        // processes that need more time than the default.
-        Duration::from_secs(300)
-    } else if matches!(name, "generate_image" | "edit_image") {
+        // processes, so the model's own `timeout` argument (milliseconds) IS the
+        // budget: a missing, malformed, or zero value falls back to the shared
+        // default, so the guard always exists. ONLY the shell group accepts a
+        // `timeout` argument — a stray field sent to a tool whose schema lacks
+        // it must not extend that tool's life.
+        "sh" | "exec" | "fish" | "nushell" | "powershell" => Some(
+            serde_json::from_str::<serde_json::Value>(args_json)
+                .ok()
+                .and_then(|args| args.get("timeout").and_then(serde_json::Value::as_u64))
+                .filter(|ms| *ms > 0)
+                .map_or(
+                    Duration::from_millis(crate::tools::SHELL_DEFAULT_TIMEOUT_MS),
+                    Duration::from_millis,
+                ),
+        ),
         // Image generation/editing is slow BY PROVIDER CONTRACT, not slow
         // because the process is stuck: the tool's adapters own a bounded worst
         // case the generic 60 s default cannot cover without discarding a
@@ -383,42 +399,27 @@ pub(crate) fn determine_tool_timeout(name: &str, arguments_json: &str) -> Option
         // per-attempt deadline via the shared agent), with a small headroom
         // margin for the inter-attempt backoffs. See [`IMAGE_TIMEOUT`]:
         // because it is computed from the adapters' own budget, an adapter
-        // policy change automatically keeps the outer deadline in sync.
-        IMAGE_TIMEOUT
-    } else {
-        Duration::from_secs(60)
-    };
-    // The tool's own requested timeout raises the outer deadline when (and
-    // only when) it exceeds the base: parse the `timeout` field out of the
-    // raw args JSON without deserializing the tool's full arg type (this
-    // function runs before dispatch and must not depend on any tool's
-    // schema). ONLY shell tools accept a `timeout` argument — a stray field
-    // sent to a tool whose schema lacks it must not raise that tool's
-    // deadline, so the raise is gated on the shell-tool set.
-    let requested = if matches!(name, "sh" | "nushell" | "fish" | "exec") {
-        serde_json::from_str::<serde_json::Value>(arguments_json)
-            .ok()
-            .and_then(|args| args.get("timeout").and_then(serde_json::Value::as_u64))
-            .filter(|ms| *ms > 0)
-            .map(Duration::from_millis)
-    } else {
-        None
-    };
-    let effective = requested
-        .map(|r| r + TOOL_TIMEOUT_GRACE)
-        .map_or(base, |raised| raised.max(base));
-    if effective > base {
-        // u128→u64: tool timeouts are seconds-to-minutes; no truncation in practice.
-        #[expect(clippy::cast_possible_truncation)]
-        let requested_ms = requested.map(|r| r.as_millis() as u64);
-        debug!(
-            tool = name,
-            requested_ms,
-            effective_secs = effective.as_secs(),
-            "outer tool deadline raised to cover the requested timeout"
-        );
+        // policy change automatically keeps the budget in sync.
+        "generate_image" | "edit_image" => Some(IMAGE_TIMEOUT),
+        // `git` reaches the network, and a large fetch or push legitimately
+        // outlasts the generic default. The budget bounds a WEDGED invocation
+        // (a credential prompt, an index lock, a dead remote), not a slow but
+        // progressing one, so it is deliberately generous.
+        "git" => Some(GIT_TIMEOUT),
+        // Everything else: the generic guard that stops a hanging tool.
+        _ => Some(DEFAULT_TOOL_BUDGET),
     }
-    Some(effective)
+}
+
+/// The outer wait's deadline for a tool: its [`tool_budget`] plus
+/// [`TOOL_TIMEOUT_GRACE`].
+///
+/// Returns `None` for sub-sessions (run unbounded). The grace is the only
+/// difference between this and the number the tool's own watchdog arms from, so
+/// the outer wait always gives the tool its full budget plus the time it needs
+/// to die, drain, and serialize its result.
+pub(crate) fn determine_tool_timeout(name: &str, arguments_json: &str) -> Option<Duration> {
+    tool_budget(name, arguments_json).map(|budget| budget + TOOL_TIMEOUT_GRACE)
 }
 
 /// Aggregated result of a single concurrent tool execution, including any
@@ -448,6 +449,11 @@ pub(crate) struct SpawnToolArgs {
     pub(crate) x_credentials: Option<ServiceCredential>,
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) ctx: ToolContext,
+    /// Sending side of this call's cancel signal. It travels to the wait-loop
+    /// thread and is held there for the call's lifetime, because that thread is
+    /// the one that decides the call must stop; dropping it early would only
+    /// disconnect the signal.
+    pub(crate) cancel: CancelHandle,
     pub(crate) invocation_description: String,
     /// Dispatch-time instant, threaded through the wait-loop thread onto the
     /// handle so the collector logs per-tool elapsed from dispatch (not from
@@ -677,16 +683,20 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
         x_credentials,
         working_dir,
         ctx,
+        cancel,
         invocation_description,
         started_at,
         result_tx,
     } = args;
-    // Cooperative cancellation flag shared with the tool's context: set when
-    // this wait-loop observes a kill (or the deadline expires), so a tool
-    // that consults `ToolContext.cancelled` can stop early.  This is the one
-    // sanctioned shared-state exception to the repo's channel-only thread-
-    // communication rule (see AGENTS.md): a channel message cannot interrupt
-    // a blocking tool call, so the flag is a best-effort, data-free stop hint.
+    // This call's cooperative cancellation flag (the same one its context
+    // carries): set when this wait-loop observes a kill or the deadline
+    // expires, so a tool that consults `ToolContext.cancelled` can stop early.
+    // The flag is per call — its context is built per call — so the collector
+    // keeps one per dispatched call rather than a single batch-wide one. This is
+    // the one sanctioned shared-state exception to the repo's channel-only
+    // thread-communication rule (see AGENTS.md): a channel message cannot
+    // interrupt a blocking tool call, so the flag is a best-effort, data-free
+    // stop hint.
     let cancel_flag = Arc::clone(&ctx.cancelled);
 
     // Kill signal for *this wait-loop* — sent by the collector when the
@@ -737,6 +747,11 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
             Kill,
             Deadline,
         }
+
+        // The call's cancel sender lives with this wait: this thread owns the
+        // call for as long as it can be stopped, so the signal stays connected
+        // here rather than being dropped before the tool has finished.
+        let _cancel_handle = cancel;
 
         // Dispatch-time instant captured by the caller (not when this thread
         // happened to start), carried on the handle so the collector can log
@@ -1249,28 +1264,32 @@ pub(crate) fn execute_tool_with_timeout(
     // Capture start time for tool execution metrics.
     let exec_start = std::time::Instant::now();
 
-    // Cooperative cancellation flag shared with the tool's context: set when
-    // this wait observes a cancel (or the deadline expires), so a tool
-    // that consults `ToolContext.cancelled` can stop early.  The concurrent
-    // path mirrors this with `cancel_flag` in the collector; the serial path
-    // owns its flag here because it builds the tool context per call.
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    let tool_ctx = crate::tools::context::ToolContext {
-        session_id: ctx.session_id,
-        db: Arc::clone(&ctx.db),
-        daemon_tx: ctx.daemon_tx.clone(),
-        active_tool_groups: session.config.active_tool_groups.clone(),
-        reasoning_effort: session.config.reasoning_effort.clone(),
-        selected_model: session.config.selected_model.clone(),
-        working_dir: working_dir.map(std::path::Path::to_path_buf),
-        cancelled: Arc::clone(&cancel_flag),
-        account_name: session.config.account_name.clone(),
+    // This call's context: the immutable per-session half, plus a fresh
+    // cooperative flag and a fresh cancel pair for THIS call alone — a shared
+    // signal would split a single wakeup between concurrent calls.
+    //
+    // The budget is the same one `timeout_dur` was derived from
+    // (`determine_tool_timeout` is this budget plus the teardown grace), so the
+    // outer wait and the tool's own watchdog read one number, not two.
+    let budget = tool_budget(&tool_call.name, &tool_call.arguments_json);
+    let seed = crate::tools::context::ToolContextSeed::new(
+        ctx.session_id,
+        Arc::clone(&ctx.db),
+        ctx.daemon_tx.clone(),
+        &session.config,
+        working_dir.map(std::path::Path::to_path_buf),
         // Share the session's discovered-skill snapshot with the tool so
         // `load_skill` resolves against the SAME list the system-prompt listing
         // used (one resolution, no divergence between the returned and
         // persisted body).
-        discovered_skills: session.discovered_skills.clone().map(std::sync::Arc::new),
-    };
+        session.discovered_skills.clone().map(std::sync::Arc::new),
+    );
+    let (tool_ctx, cancel_handle) = seed.for_call(budget);
+    // The wait below is this call's canceller: holding the handle keeps the
+    // signal connected for as long as the call can be stopped. The flag the
+    // stop arms set is the one the tool sees on its context.
+    let _cancel_handle = cancel_handle;
+    let cancel_flag = Arc::clone(&tool_ctx.cancelled);
 
     // Shared channel wiring: forwarding thread + execution thread + the
     // channels between them (see [`spawn_tool_execution`]).  The wait below

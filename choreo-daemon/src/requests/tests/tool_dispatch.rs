@@ -329,18 +329,26 @@ fn determine_tool_timeout_subsession_none() {
 }
 
 #[test]
-fn determine_tool_timeout_shell_300() {
+fn determine_tool_timeout_shell_uses_the_requested_budget() {
+    // A shell call with no `timeout` argument runs under the shared shell
+    // default, and the outer wait gives it exactly that budget plus the
+    // teardown grace. The kill timing is unchanged from the days when the
+    // outer deadline was a separate 300 s floor: the command still dies at its
+    // own budget, it is the outer wait that now tracks that number instead of
+    // waiting five minutes for a process that is already gone.
     for name in &["sh", "nushell", "fish", "exec"] {
         assert_eq!(
             determine_tool_timeout(name, "{}"),
-            Some(Duration::from_secs(300)),
-            "tool {name} should have 300s timeout",
+            Some(
+                Duration::from_millis(crate::tools::SHELL_DEFAULT_TIMEOUT_MS) + TOOL_TIMEOUT_GRACE
+            ),
+            "tool {name} should run under the shell default budget",
         );
     }
 }
 
 #[test]
-fn determine_tool_timeout_default_60() {
+fn determine_tool_timeout_default_budget_plus_grace() {
     for name in &[
         "read_file",
         "write_file",
@@ -350,27 +358,29 @@ fn determine_tool_timeout_default_60() {
     ] {
         assert_eq!(
             determine_tool_timeout(name, "{}"),
-            Some(Duration::from_secs(60)),
-            "tool {name} should have 60s timeout",
+            Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
+            "tool {name} should have the 60s default budget",
         );
     }
 }
 
 #[test]
-fn determine_tool_timeout_requested_below_base_keeps_base() {
-    // The name-based default is a FLOOR: a shell tool requesting its default
-    // (or anything below it) still gets the full 300s outer deadline.
+fn determine_tool_timeout_uses_the_requested_value() {
+    // The requested `timeout` IS the budget, for every value: the shell tool's
+    // watchdog always armed from it, so a request below the old name-based
+    // floor never bought the command extra life — it only bought the outer
+    // wait five idle minutes.
     assert_eq!(
         determine_tool_timeout("sh", r#"{"timeout": 30000}"#),
-        Some(Duration::from_secs(300)),
+        Some(Duration::from_secs(30) + TOOL_TIMEOUT_GRACE),
     );
 }
 
 #[test]
-fn determine_tool_timeout_requested_above_base_raises_deadline() {
+fn determine_tool_timeout_requested_above_the_default_raises_the_deadline() {
     // A long legitimate command (a full workspace build) must be allowed to
-    // run to its requested timeout: the outer deadline is raised to the
-    // request plus the teardown grace (5s).
+    // run to its requested timeout: the outer deadline is the request plus the
+    // teardown grace (5s).
     assert_eq!(
         determine_tool_timeout("sh", r#"{"timeout": 1800000}"#),
         Some(Duration::from_mins(30) + TOOL_TIMEOUT_GRACE),
@@ -378,14 +388,16 @@ fn determine_tool_timeout_requested_above_base_raises_deadline() {
 }
 
 #[test]
-fn determine_tool_timeout_missing_or_malformed_falls_back_to_base() {
+fn determine_tool_timeout_missing_or_malformed_falls_back_to_the_default() {
     // Missing field, non-numeric, zero, and non-JSON args all fall back to
-    // the name-based default — the guard always exists.
+    // the shell default — the guard always exists.
     for args in ["{}", r#"{"timeout": 0}"#, r#"{"timeout": "big"}"#, "oops"] {
         assert_eq!(
             determine_tool_timeout("sh", args),
-            Some(Duration::from_secs(300)),
-            "args {args} should fall back to the 300s default",
+            Some(
+                Duration::from_millis(crate::tools::SHELL_DEFAULT_TIMEOUT_MS) + TOOL_TIMEOUT_GRACE
+            ),
+            "args {args} should fall back to the shell default",
         );
     }
 }
@@ -396,7 +408,7 @@ fn determine_tool_timeout_ignored_for_non_shell_tools() {
     // (if a model ever sends one) must not raise their deadline.
     assert_eq!(
         determine_tool_timeout("grep", r#"{"timeout": 999999999}"#),
-        Some(Duration::from_secs(60)),
+        Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
     );
 }
 
@@ -418,7 +430,7 @@ fn determine_tool_timeout_generate_image_covers_adapter_worst_case() {
     let derived = Duration::from_secs(adapter_worst_case + 60);
     assert_eq!(
         determine_tool_timeout("generate_image", "{}"),
-        Some(derived),
+        Some(derived + TOOL_TIMEOUT_GRACE),
     );
     // Non-shell tools still cannot raise their deadline via a stray
     // `timeout` argument, generate_image included (no raise path). And
@@ -426,11 +438,11 @@ fn determine_tool_timeout_generate_image_covers_adapter_worst_case() {
     // the branches are name-exact, not prefix-matched.
     assert_eq!(
         determine_tool_timeout("generate_image", r#"{"timeout": 999999999}"#),
-        Some(derived),
+        Some(derived + TOOL_TIMEOUT_GRACE),
     );
     assert_eq!(
         determine_tool_timeout("display_image", "{}"),
-        Some(Duration::from_secs(60)),
+        Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
     );
 }
 
@@ -480,6 +492,12 @@ fn concurrent_tools_deliver_in_completion_order() {
     // slowest tool the model listed before it.
     let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
     let (ctx, cmd_tx) = spawn_test_ctx();
+    // Each dispatched call owns its own context and cancel signal, so the
+    // second call gets a fresh pair rather than a clone of the first's (the
+    // type is deliberately not `Clone` — see `ToolContextSeed::for_call`).
+    let (_fast_signal, fast_cancel) = crate::tools::cancel::cancel_pair();
+    let fast_ctx = ToolContext::new(ctx.session_id, Arc::clone(&ctx.db), ctx.daemon_tx.clone());
+    let (_slow_signal, slow_cancel) = crate::tools::cancel::cancel_pair();
 
     let mut registry = ToolRegistry::new();
     registry.register(BlockingTestTool {
@@ -523,7 +541,8 @@ fn concurrent_tools_deliver_in_completion_order() {
         cmd_tx: cmd_tx.clone(),
         x_credentials: None,
         working_dir: None,
-        ctx: ctx.clone(),
+        ctx,
+        cancel: slow_cancel,
         invocation_description: String::new(),
         started_at: Instant::now(),
         result_tx: batch_tx.clone(),
@@ -538,7 +557,8 @@ fn concurrent_tools_deliver_in_completion_order() {
         cmd_tx,
         x_credentials: None,
         working_dir: None,
-        ctx,
+        ctx: fast_ctx,
+        cancel: fast_cancel,
         invocation_description: String::new(),
         started_at: Instant::now(),
         result_tx: batch_tx,
@@ -573,6 +593,7 @@ fn wait_loop_honors_kill_while_tool_is_still_running() {
     // tool's result channel forever.
     let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
     let (ctx, cmd_tx) = spawn_test_ctx();
+    let (_cancel_signal, cancel) = crate::tools::cancel::cancel_pair();
     let cancel_flag = Arc::clone(&ctx.cancelled);
 
     let mut registry = ToolRegistry::new();
@@ -600,6 +621,7 @@ fn wait_loop_honors_kill_while_tool_is_still_running() {
         x_credentials: None,
         working_dir: None,
         ctx,
+        cancel,
         invocation_description: String::new(),
         started_at: Instant::now(),
         result_tx,

@@ -754,6 +754,12 @@ struct ChoreographrSyscall {
     working_dir: Option<PathBuf>,
     output_tx: crossbeam_channel::Sender<Vec<u8>>,
     write_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
+    /// The dispatching call's context, derived once by
+    /// [`ToolContext::for_nested_call`](crate::tools::context::ToolContext::for_nested_call)
+    /// because a guest's tool call runs inline in the tool call that started the
+    /// VM. It shares that call's cooperative cancel flag and budget, and owns no
+    /// cancel signal of its own: the nested work cannot be cancelled
+    /// separately from the VM it runs in.
     ctx: Option<crate::tools::context::ToolContext>,
     /// Shared byte budget for guest WRITE output (accumulated and streamed
     /// copies both draw from it). Keeps the first [`MAX_TOOL_OUTPUT_BYTES`]
@@ -1191,7 +1197,7 @@ fn run_riscv_impl(
     working_dir: Option<&Path>,
     write_tx: Option<crossbeam_channel::Sender<Vec<u8>>>,
     registry: Arc<ToolRegistry>,
-    ctx: Option<crate::tools::context::ToolContext>,
+    ctx: Option<&crate::tools::context::ToolContext>,
 ) -> ToolOutput {
     // Format the user's Rust source with rustfmt before compiling.
     // When rustfmt is unavailable or the file is already well-formatted the
@@ -1263,13 +1269,18 @@ fn run_riscv_impl(
     // reads it after the machine exits to decide whether the finish footer
     // carries the `...[truncated]` marker (see the syscall struct docs).
     let (trunc_tx, trunc_rx) = mpsc::channel::<()>();
+    // The VM's syscall owns a context derived from the dispatching call's: a
+    // guest's tool call is part of that call, so it must see the same
+    // cooperative cancel flag and the same budget, and must not hold a second
+    // cancel receiver (that would split the parent's wakeup).
+    let nested_ctx = ctx.map(crate::tools::context::ToolContext::for_nested_call);
     let syscall = ChoreographrSyscall {
         registry,
         x_credentials: x_credentials.cloned(),
         working_dir: working_dir.map(std::path::Path::to_path_buf),
         output_tx,
         write_tx,
-        ctx,
+        ctx: nested_ctx,
         budget: ByteBudget::new(MAX_TOOL_OUTPUT_BYTES),
         trunc_tx,
     };
@@ -1528,14 +1539,7 @@ impl Tool for RunRiscV {
             .registry
             .upgrade()
             .ok_or_else(|| ToolExecError("ToolRegistry no longer available".to_string()))?;
-        let output = run_riscv_impl(
-            &args,
-            x_credentials,
-            working_dir,
-            None,
-            registry,
-            ctx.cloned(),
-        );
+        let output = run_riscv_impl(&args, x_credentials, working_dir, None, registry, ctx);
         if output.is_error {
             Err(ToolExecError(output.content))
         } else {
@@ -1561,7 +1565,7 @@ impl Tool for RunRiscV {
             working_dir,
             Some(output_tx),
             registry,
-            ctx.cloned(),
+            ctx,
         );
         if output.is_error {
             Err(ToolExecError(output.content))

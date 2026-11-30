@@ -1,5 +1,5 @@
 use super::{
-    Tool, ToolExecError,
+    SHELL_DEFAULT_TIMEOUT_MS, Tool, ToolExecError,
     context::ToolContext,
     shell_util::{format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog},
 };
@@ -76,7 +76,7 @@ impl Tool for NuShell {
         _ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let command = &args.command;
-        let timeout_ms = args.timeout.unwrap_or(30000);
+        let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = std::process::Command::new("nu");
@@ -101,7 +101,7 @@ impl Tool for NuShell {
 /// command exits non-zero.
 pub fn execute_nu_tool(args: &NuArgs, working_dir: Option<&Path>) -> Result<String, ToolExecError> {
     let command = &args.command;
-    let timeout_ms = args.timeout.unwrap_or(30000);
+    let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
 
     let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 

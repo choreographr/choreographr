@@ -86,6 +86,8 @@ fn spawn_subsession_happy_path() {
         cancelled: Arc::new(AtomicBool::new(false)),
         account_name: None,
         discovered_skills: None,
+        cancel: None,
+        budget: None,
     };
 
     // ── Execute the tool ─────────────────────────────────────────────
@@ -145,6 +147,8 @@ fn spawn_subsession_daemon_rejects_creation() {
         cancelled: Arc::new(AtomicBool::new(false)),
         account_name: None,
         discovered_skills: None,
+        cancel: None,
+        budget: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -192,6 +196,8 @@ fn spawn_subsession_daemon_disconnected() {
         cancelled: Arc::new(AtomicBool::new(false)),
         account_name: None,
         discovered_skills: None,
+        cancel: None,
+        budget: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -299,6 +305,8 @@ fn spawn_subsession_inherits_categories() {
         cancelled: Arc::new(AtomicBool::new(false)),
         account_name: None,
         discovered_skills: None,
+        cancel: None,
+        budget: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -368,6 +376,8 @@ fn spawn_subsession_overrides_categories() {
         cancelled: Arc::new(AtomicBool::new(false)),
         account_name: None,
         discovered_skills: None,
+        cancel: None,
+        budget: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -437,6 +447,8 @@ fn spawn_subsession_inherits_selected_model() {
         cancelled: Arc::new(AtomicBool::new(false)),
         account_name: None,
         discovered_skills: None,
+        cancel: None,
+        budget: None,
     };
 
     let result = SpawnSubsession.execute(

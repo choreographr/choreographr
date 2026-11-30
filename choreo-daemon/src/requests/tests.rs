@@ -57,7 +57,7 @@ use choreo_proto::{ChatReasoningField, ReasoningArtifact, ToolCallCaller};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -640,18 +640,7 @@ fn spawn_test_ctx() -> (ToolContext, crossbeam_channel::Sender<SessionCommand>) 
     let db = Arc::new(Store::from_db(
         redb::Database::create(dir.path().join("test.redb")).expect("Database"),
     ));
-    let ctx = ToolContext {
-        session_id: 1,
-        db,
-        daemon_tx,
-        active_tool_groups: std::collections::HashSet::new(),
-        reasoning_effort: None,
-        selected_model: None,
-        working_dir: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        account_name: None,
-        discovered_skills: None,
-    };
+    let ctx = ToolContext::new(1, db, daemon_tx);
     (ctx, cmd_tx)
 }
 
@@ -679,6 +668,9 @@ fn run_spawn_single_tool(
         .unwrap_or_default();
 
     let (result_tx, result_rx) = crossbeam_channel::unbounded::<ToolHandle>();
+    // A test call has no request behind it: the signal is never fired, and the
+    // wait-loop thread it travels to holds the handle for the call's lifetime.
+    let (_cancel_signal, cancel) = crate::tools::cancel::cancel_pair();
     // Hold the kill sender for the duration of this wait — dropping it
     // would disconnect the kill channel and stop the wait-loop early.
     let _kill_tx = spawn_single_tool(SpawnToolArgs {
@@ -692,6 +684,7 @@ fn run_spawn_single_tool(
         x_credentials: None,
         working_dir: None,
         ctx,
+        cancel,
         invocation_description,
         started_at: Instant::now(),
         result_tx,

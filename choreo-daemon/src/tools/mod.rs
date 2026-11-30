@@ -138,6 +138,16 @@ impl From<choreo_content::ContentError> for ToolExecError {
 /// (`SSE_CHANNEL_CAPACITY` in choreo-ai-protocols).
 pub(crate) const STREAMING_CHANNEL_CAPACITY: usize = 64;
 
+/// Default wall-clock budget for a shell-group tool that requests no `timeout`,
+/// in milliseconds.
+///
+/// The model-facing `timeout` argument (milliseconds) overrides it. Both the
+/// shell tools' own watchdog and the dispatcher's budget table
+/// (`requests::tool_execution::tool_budget`) read this constant, so the inner
+/// kill and the outer deadline cannot disagree about how long a shell command
+/// may run.
+pub(crate) const SHELL_DEFAULT_TIMEOUT_MS: u64 = 30_000;
+
 /// Tool arguments for tools that take no parameters.
 ///
 /// Accepts both `null` and `{}` from JSON (`serde_json` deserializes `()` only
@@ -174,6 +184,9 @@ impl<'de> Deserialize<'de> for EmptyArgs {
     }
 }
 
+/// The per-call cancel signal: the wakeup a running tool's wait selects on,
+/// alongside the cooperative `ToolContext.cancelled` flag.
+pub mod cancel;
 /// The session-level [`ToolContext`](context::ToolContext) and configuration
 /// threaded through tool execution.
 pub mod context;

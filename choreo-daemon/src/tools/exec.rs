@@ -1,5 +1,5 @@
 use super::{
-    Tool, ToolExecError,
+    SHELL_DEFAULT_TIMEOUT_MS, Tool, ToolExecError,
     context::ToolContext,
     shell_util::{format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog},
 };
@@ -93,7 +93,7 @@ impl Tool for Exec {
         validate_exec_invocation(&args, working_dir)?;
         let program = &args.command;
         let prog_args = &args.args;
-        let timeout_ms = args.timeout.unwrap_or(30000);
+        let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = std::process::Command::new(program);
@@ -234,7 +234,7 @@ pub fn execute_exec_tool(
 ) -> Result<String, ToolExecError> {
     let program = &args.command;
     let prog_args = &args.args;
-    let timeout_ms = args.timeout.unwrap_or(30000);
+    let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
 
     let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
