@@ -1,3 +1,4 @@
+use choreo_daemon::tools::child::Stop;
 use choreo_daemon::tools::shell_util::{RecordFraming, run_shell_streaming, spawn_with_streaming};
 use choreo_daemon::{ShArgs, execute_sh_tool};
 use std::path::Path;
@@ -20,10 +21,9 @@ fn spawn_with_streaming_produces_stdout() {
     let mut c = cmd("bash", "echo hello world", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, was_killed) =
-        spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
+    let (output, stop) = spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
     drop(rx);
-    assert!(!was_killed, "should not have been killed by timeout");
+    assert!(stop.is_none(), "should not have been stopped");
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("hello world"), "stdout: {stdout}");
@@ -37,12 +37,11 @@ fn spawn_with_streaming_stderr_is_streamed_into_the_body() {
     let mut c = cmd("bash", "echo errmsg >&2", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, was_killed) =
-        spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
+    let (output, stop) = spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
     // The channel is unbounded, so every forwarded chunk is buffered by the
     // time the tool returns — collect them all.
     let streamed: String = rx.try_iter().map(String::from_utf8_lossy_owned).collect();
-    assert!(!was_killed);
+    assert!(stop.is_none());
 
     // stderr content lands in the interleaved body (returned as stdout)…
     let body = String::from_utf8_lossy(&output.stdout);
@@ -62,8 +61,7 @@ fn spawn_with_streaming_interleaves_stdout_and_stderr() {
     let mut c = cmd("bash", "echo out1; echo err1 >&2; echo out2", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, _was_killed) =
-        spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
+    let (output, _stop) = spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
     let streamed: String = rx.try_iter().map(String::from_utf8_lossy_owned).collect();
 
     let body = String::from_utf8_lossy(&output.stdout);
@@ -123,10 +121,12 @@ fn spawn_with_streaming_timeout_kills() {
     let mut c = cmd("bash", "sleep 10", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, was_killed) =
-        spawn_with_streaming(&mut c, 500, RecordFraming::none(), tx).unwrap();
+    let (output, stop) = spawn_with_streaming(&mut c, 500, RecordFraming::none(), tx).unwrap();
     drop(rx);
-    assert!(was_killed, "should have been killed by timeout");
+    assert!(
+        matches!(stop, Some(Stop::TimedOut)),
+        "should have been stopped by the deadline: {stop:?}"
+    );
     assert!(!output.status.success(), "should have non-zero exit");
 }
 
@@ -207,7 +207,7 @@ fn spawn_with_streaming_caps_total_forwarded_bytes() {
     // record framing is reserved), so the accumulated stdout may carry the
     // marker on top of the budget — see the assertion below.
     let (output_tx, output_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-    let (output, _was_killed) =
+    let (output, _stop) =
         spawn_with_streaming(&mut cmd, 30_000, RecordFraming::none(), output_tx).expect("spawn");
 
     let mut forwarded = 0usize;

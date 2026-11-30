@@ -187,6 +187,10 @@ impl<'de> Deserialize<'de> for EmptyArgs {
 /// The per-call cancel signal: the wakeup a running tool's wait selects on,
 /// alongside the cooperative `ToolContext.cancelled` flag.
 pub mod cancel;
+/// The one way a tool spawns a subprocess: child hardening, the platform
+/// process-tree kill switches, bounded pipe drains, and the wait over
+/// done/cancel/deadline (`run_child`).
+pub mod child;
 /// The session-level [`ToolContext`](context::ToolContext) and configuration
 /// threaded through tool execution.
 pub mod context;
@@ -254,8 +258,8 @@ pub(crate) mod session_inspect;
 pub(crate) mod sh;
 // Startup POSIX-shell resolution for the `sh` tool (tier-major, cached).
 pub(crate) mod shell_resolver;
-/// Shared shell-tool helpers: process spawn/drain, byte budgeting, and
-/// binary-existence probes used by tool registration.
+/// The shell tools' own half of execution: shell records (framing, formatting,
+/// byte budgeting) and their thin wrappers over [`child::run_child`].
 pub mod shell_util;
 pub mod subsession;
 pub(crate) mod time;
