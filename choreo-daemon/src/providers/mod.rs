@@ -748,7 +748,7 @@ mod tests {
         let provider = InferenceProvider::from_anthropic(client);
         let models = provider.list_models().unwrap();
         assert_ne!(models, [] as [std::string::String; 0]);
-        assert!(models.contains(&"claude-sonnet-4-20250514".to_string()));
+        assert!(models.iter().any(|m| m == "claude-sonnet-4-20250514"));
     }
 
     #[test]

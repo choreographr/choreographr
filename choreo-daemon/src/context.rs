@@ -701,11 +701,13 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         write_file(tmp.path(), "AGENTS.md", "version 1");
 
-        filetime::set_file_mtime(
-            tmp.path().join("AGENTS.md"),
-            filetime::FileTime::from_unix_time(0, 0),
-        )
-        .unwrap();
+        // Pin the mtime into the past so the rewrite below is guaranteed to
+        // move it: `recheck_context` compares mtimes, and a same-second
+        // rewrite is not a reliable change.
+        std::fs::File::open(tmp.path().join("AGENTS.md"))
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
 
         let config = ContextConfig::default();
         let bundle = discover_context(tmp.path(), &config).unwrap();

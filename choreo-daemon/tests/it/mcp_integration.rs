@@ -747,7 +747,8 @@ fn untrusted_project_does_not_suppress_daemon_per_session_server() {
     assert!(
         overlay
             .ignored_project_servers
-            .contains(&"stateful".to_string()),
+            .iter()
+            .any(|s| s == "stateful"),
         "the untrusted project's slug must be reported as ignored: {:?}",
         overlay.ignored_project_servers
     );

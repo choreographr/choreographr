@@ -717,8 +717,8 @@ fn google_client_list_models() {
     .unwrap();
     let models = client.validate_and_list_models().unwrap();
     assert_ne!(models, [] as [String; 0]);
-    assert!(models.contains(&"gemini-2.5-pro".to_string()));
-    assert!(models.contains(&"gemini-2.5-flash".to_string()));
+    assert!(models.iter().any(|m| m == "gemini-2.5-pro"));
+    assert!(models.iter().any(|m| m == "gemini-2.5-flash"));
 }
 
 // ── SSE reader tests ──────────────────────────────────────────────────

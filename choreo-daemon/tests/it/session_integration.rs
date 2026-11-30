@@ -181,7 +181,7 @@ fn session_config_tools_mutate_authoritative_state_and_persist() {
         .unwrap();
     let summary = summary_rx.recv().unwrap();
     assert_eq!(summary.working_dir.as_deref(), Some("/tmp/new-wd"));
-    assert!(summary.active_tool_groups.contains(&"x".to_string()));
+    assert!(summary.active_tool_groups.iter().any(|g| g == "x"));
 
     // Shut down cleanly; the handlers persist via write_session so the
     // record survives a daemon restart.
@@ -193,5 +193,5 @@ fn session_config_tools_mutate_authoritative_state_and_persist() {
     // lost-update bug silently reverted.
     let record = db::read_session(&db, 1).unwrap().expect("session record");
     assert_eq!(record.working_dir.as_deref(), Some("/tmp/new-wd"));
-    assert!(record.active_tool_groups.contains(&"x".to_string()));
+    assert!(record.active_tool_groups.iter().any(|g| g == "x"));
 }

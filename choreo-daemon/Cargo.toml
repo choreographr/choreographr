@@ -173,7 +173,6 @@ avif = ["image/avif-native"]
 test-utils = []
 
 [dev-dependencies]
-filetime = "0.2"
 serial_test.workspace = true
 # Enable the `test-utils` feature when building tests/examples/benchmarks for
 # this package (a package may depend on itself in dev-dependencies).
