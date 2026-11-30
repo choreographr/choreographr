@@ -15,10 +15,12 @@ and `README.md`. **No wire change** — the TUI already sends
 > while its process keeps running. The fix is one spawn primitive
 > (`tools/child.rs`) that always isolates the child in its own process group
 > (Job Object on Windows), waits on `done | cancel | deadline` in one
-> `select_biased!`, and kills the tree with a per-tool policy
-> (`Kill::Hard` / `Kill::Graceful`). Budgets are declared once and consumed by
-> both the dispatcher's wait and the tool's watchdog, so "the turn gave up" and
-> "the process died" cannot drift apart.
+> `select_biased!`, and kills the tree with a policy split by **trigger**: a
+> cancel gets SIGTERM and a short grace before SIGKILL, a deadline that expired
+> gets SIGKILL at once. Budgets are declared once and consumed by both the
+> dispatcher's wait and the tool's watchdog, so "the turn gave up" and "the
+> process died" cannot drift apart, and `PR_SET_PDEATHSIG` gives Unix the orphan
+> protection Windows already has.
 
 ---
 
@@ -27,11 +29,14 @@ and `README.md`. **No wire change** — the TUI already sends
 | Question | Decision |
 |---|---|
 | Kill scope | **Process group**, for every per-call subprocess — tree kill is the default, direct-child kill is not offered |
-| Kill signal | **Tailored per tool**: `Kill::Hard` (SIGKILL the group) for the shell group and trivial probes; `Kill::Graceful { grace }` (SIGTERM the group, then SIGKILL) for `git` and the `vm` compiler |
+| Kill signal | **Tailored by trigger, not by tool**: a cancel signals the group with `SIGTERM`, waits a short grace, then `SIGKILL`; an expired deadline signals `SIGKILL` at once, because the command already ignored its budget. Only the grace length varies per tool (1 s shells and compiler, 2 s `git`). |
 | `git` budget | A **large fixed budget** — 600 s — declared once and applied to both the outer wait and the inner watchdog |
 | Scope of the change | **Everything** in one run: primitive + all eight spawn sites |
 | `retrieve_webpage` | **Excluded** from the primitive — the browser crate kills its own child on `Browser` drop; the tool only needs a cancel check at its boundaries so the drop happens early |
 | MCP stdio servers | **Excluded** — they are long-lived per-connection children shared by every call; a call cancel is a protocol message (`notifications/cancelled`, already implemented), not a kill |
+| Orphan safety (Unix) | `PR_SET_PDEATHSIG(SIGTERM)` armed in `setup_child`, so a daemon that dies takes its shell children with it — the Unix counterpart of the Windows Job Object's `KILL_ON_JOB_CLOSE` |
+| Background / async tools | **Out of scope here, planned separately.** A later change adds an explicit `background: true` flag with a handle and a kill tool — the shape §12 finds across the surveyed agents. Until then `setsid`/`nohup` remain the escape hatch |
+| Foreground-timeout handoff | **Deferred deliberately.** Handing an overran foreground command to a background manager instead of killing it (what two of the surveyed agents do) conflicts with "the deadline kills the tree" and needs its own design |
 
 ## 2. What exists today
 
@@ -75,12 +80,29 @@ One function is the only way a tool spawns a subprocess.
 /// Why the child stopped. `None` on a normal exit.
 pub enum Stop { Finished, TimedOut, Cancelled }
 
-/// How to kill the tree. Chosen per tool: a command that owns durable state
-/// (`git`'s `index.lock`) needs the chance to clean up; a shell already gets
-/// today's hard kill, so its observable behaviour does not change.
+/// One kill style. The tree is always signalled as a process group; only the
+/// signal differs.
 pub enum Kill {
     Hard,                          // SIGKILL the group
     Graceful { grace: Duration },  // SIGTERM the group, SIGKILL after `grace`
+}
+
+/// Both triggers, because they mean different things. A cancel is a request to
+/// stop now, so the tree gets SIGTERM and a short grace to flush and clean up;
+/// a deadline that has already expired means the command ignored its budget, so
+/// there is nothing left to be polite about.
+pub struct KillPolicy {
+    pub on_cancel: Kill,
+    pub on_deadline: Kill,
+}
+
+impl KillPolicy {
+    /// The policy every real tool uses: graceful on cancel, hard on deadline.
+    pub const fn cancellable(grace: Duration) -> Self;
+    /// Probes and other throwaway processes.
+    pub const fn hard() -> Self;
+    /// The style this stop reason calls for.
+    pub const fn for_reason(&self, stop: Stop) -> Kill;
 }
 
 pub enum OutputMode {
@@ -94,7 +116,8 @@ pub struct SpawnSpec<'a> {
     /// dispatcher computed from the same table — one number, two consumers.
     pub budget: Duration,
     pub cancel: Option<&'a CancelSignal>,
-    pub kill: Kill,
+    /// How to stop it, per trigger — see [`KillPolicy`].
+    pub kill: KillPolicy,
     pub output: OutputMode,
     /// Streamed only: reserves `format_shell_output`'s framing bytes inside the
     /// stream budget so the recorded body equals the streamed bytes.
@@ -127,9 +150,10 @@ let stop = loop {
     }
 };
 if !matches!(stop, Stop::Finished) {
-    // Hard: one SIGKILL. Graceful: SIGTERM, then the same kill after `grace`,
-    // gated on the leader still being alive (see §7).
-    kill_tree(&kill);
+    // `policy.on_cancel` is graceful: SIGTERM the group, then SIGKILL after the
+    // grace, gated on the leader still being alive (see §7).
+    // `policy.on_deadline` is hard: one SIGKILL, as the timeout path does today.
+    kill_tree(spec.kill.for_reason(stop));
     let _ = abort_tx.send(());   // unwedge a stalled streaming merger
 }
 ```
@@ -138,7 +162,19 @@ if !matches!(stop, Stop::Finished) {
 own group's leader, and that is a property of the spawn, not of the kill. The
 primitive therefore always calls `setup_child`; a tool never passes a
 pre-configured `Command` around it. `kill_child_tree`'s existing leader check
-(`shell_util.rs:291`) and pidfd pin stay exactly as they are.
+(`shell_util.rs:291`) and pidfd pin stay exactly as they are. §12 records two
+surveyed agents that had to learn this the hard way: one refuses `kill(-pid)`
+unless it launched the process itself, and another carries a comment about a
+`killpg` that reached its own parent.
+
+`setup_child` also gains `PR_SET_PDEATHSIG(SIGTERM)` (Linux), with the
+fork/exec re-check (`getppid()` after arming, `raise(SIGTERM)` if it already
+changed) — the Unix answer to "the daemon died and left a build running", which
+the Windows Job Object already provides via `KILL_ON_JOB_CLOSE`. Note the Linux
+semantics: the signal fires when the **thread that created the child** exits, so
+the spawn must happen on a thread that outlives the child — true here, since the
+tool execution thread blocks inside `run_child` until the child is reaped.
+Non-Linux Unix has no equivalent and is left with the group kill alone.
 
 ## 4. One budget, declared once
 
@@ -204,15 +240,18 @@ Both also send on the deadline arm: an overrun tool should stop.
 
 ## 6. Migration
 
-| Site | Budget | Kill | Notes |
+`Policy` reads `cancel → deadline`: what a cancel signals, then what an expired
+deadline signals. Every real tool is `G → H`; only the grace varies.
+
+| Site | Budget | Policy | Notes |
 |---|---|---|---|
-| `run_shell_streaming` (`shell_util.rs:1700`) | model `timeout`, default 30 s | `Hard` | streamed; framing math and the recorded-body-equals-stream invariant unchanged |
-| `execute_{sh,exec,fish,nu,powershell}_with` (buffered) | same | `Hard` | `OutputMode::Buffered` |
-| `shell_resolver` probe (`:253`) | 5 s | `Hard` | no cancel signal |
-| `run_git_command` (`git/mod.rs:119`) | 600 s | `Graceful { grace: 2 s }` | must keep stdin closed, as `.output()` does today, so a credential prompt fails fast instead of hanging |
-| `vm::compile` → `rustc` (`vm.rs:1050`) | 60 s | `Graceful { grace: 1 s }` | deletes the 50 ms `try_wait` poll loop |
-| `vm::compile` → `rustc --version` (`vm.rs:1026`) | 30 s | `Hard` | trivial probe |
-| `vm::format_rust_source` → `rustfmt` (`vm.rs:690`) | 30 s | `Graceful { grace: 1 s }` | keeps the "fall back to the original source" behaviour on any failure |
+| `run_shell_streaming` (`shell_util.rs:1700`) | model `timeout`, default 30 s | `G 1 s → H` | streamed; framing math and the recorded-body-equals-stream invariant unchanged |
+| `execute_{sh,exec,fish,nu,powershell}_with` (buffered) | same | `G 1 s → H` | `OutputMode::Buffered` |
+| `shell_resolver` probe (`:253`) | 5 s | `H → H` | no cancel signal; a `--version` probe has nothing to flush |
+| `run_git_command` (`git/mod.rs:119`) | 600 s | `G 2 s → H` | must keep stdin closed, as `.output()` does today, so a credential prompt fails fast instead of hanging |
+| `vm::compile` → `rustc` (`vm.rs:1050`) | 60 s | `G 1 s → H` | deletes the 50 ms `try_wait` poll loop |
+| `vm::compile` → `rustc --version` (`vm.rs:1026`) | 30 s | `H → H` | trivial probe |
+| `vm::format_rust_source` → `rustfmt` (`vm.rs:690`) | 30 s | `G 1 s → H` | keeps the "fall back to the original source" behaviour on any failure |
 | `retrieve_webpage` | crate timeouts | crate drop | **not** migrated: check `cancel`/`budget` at the boundaries (after launch, between navigation and capture) and return early so `Browser`'s drop kills its tree |
 
 `run_shell_streaming` shrinks to: build `SpawnSpec`, call `run_child`, format
@@ -232,6 +271,15 @@ from the context) and gains the `cancel` reference.
   SIGTERM after its leader exited is therefore orphaned rather than at risk of
   hitting an unrelated group — the safe side of the trade, and rare, since
   SIGTERM already reached the whole group.
+- **A cancel is not free of latency.** The stop returns as soon as the child is
+  reaped, which a `SIGTERM`-ignoring command only does after the grace. One
+  second is chosen so Esc still feels immediate; the surveyed implementations
+  range from 50 ms to 5 s, and anything longer belongs to a background-tool
+  design, not here.
+- **`PR_SET_PDEATHSIG` covers Linux only.** It fires on the exit of the thread
+  that spawned the child, so it must be armed from `run_child`'s own thread — it
+  is — and it is a no-op on macOS/BSD, where a daemon killed with `SIGKILL`
+  still orphans its tree. The Windows Job Object has no such gap.
 - **Disconnect is not a cancel.** Only `Ok(())` stops; a dropped sender is a
   finished request.
 - **Late kill.** A child that exits in the same instant makes `kill_tree()`
@@ -255,8 +303,11 @@ Deterministic unit tests (no sleeps, no timers):
   simultaneous cancel; a cancel after `done` is a no-op; a **disconnected**
   cancel channel does not stop the wait; the timer fires via
   `after(Duration::ZERO)`.
-- `Kill::Graceful` ordering against a recording kill sink: SIGTERM landed, then
-  SIGKILL only after the grace, and no SIGKILL when the child finished.
+- `KillPolicy` ordering against a recording kill sink: a cancel lands SIGTERM
+  then SIGKILL only after the grace; a deadline lands SIGKILL with no SIGTERM;
+  and neither fires when the child finished first.
+- `setup_child` arms `PR_SET_PDEATHSIG` (Linux): a child spawned from a thread
+  that is then dropped receives SIGTERM while the test process lives on.
 - `tool_budget` table: every tool, the default, the raise from `args.timeout`,
   malformed/zero fallbacks.
 - `format_shell_output`: `TimedOut` byte-identical to today; `Cancelled` renders
@@ -296,8 +347,9 @@ Ordered so each step is reviewable and the gate stays green:
    drop `Clone` — no behaviour change.
 2. `tool_budget` table; `determine_tool_timeout` = budget + grace; thread the
    budget through the dispatcher — no behaviour change yet.
-3. `tools/child.rs` with `Stop`, `Kill`, `run_child`; port the shell group onto
-   it (behaviour identical: `Hard`, same budget).
+3. `tools/child.rs` with `Stop`, `KillPolicy`, `run_child`, and the
+   `PR_SET_PDEATHSIG` arm in `setup_child`; port the shell group onto it
+   (behaviour on a deadline unchanged: hard kill, same budget).
 4. Send the cancel from both wait loops; add the cancel checks to
    `retrieve_webpage`'s boundaries.
 5. Port `git` (600 s, graceful) and delete `.output()`.
@@ -309,8 +361,38 @@ Ordered so each step is reviewable and the gate stays green:
 
 1. **`git` at 600 s** — is ten minutes the right ceiling, or should `git push`/
    `fetch` get their own larger value?
-2. **Shell kill policy** — `Hard` keeps today's timeout behaviour exactly. If a
-   cancelled `cargo`/`make` should be allowed to clean up, flipping the shell
-   group to `Graceful { grace: 1-2 s }` is a one-line change.
-3. **Graceful on Windows** — acceptable to degrade to a hard job termination
+2. **Graceful on Windows** — acceptable to degrade to a hard job termination
    (recommended), or is CTRL_BREAK worth the complexity?
+
+## 12. Prior art
+
+Thirteen of the sixteen reference implementations surveyed for this plan spawn
+shells of their own. Eleven isolate the child in its own process group (or a
+Job Object / `taskkill /T` tree) and signal the group; the two that signal only
+the direct child leak grandchildren and say so in their own issue trackers.
+Five specific findings shaped the design above.
+
+- **Graceful on cancel, hard on deadline.** codex (`core/src/exec.rs`), zero
+  (`internal/background/process_posix.go`), opencode (`core/src/shell.ts`), and
+  turnstone's MCP path all escalate `SIGTERM → grace → SIGKILL`; codex reserves
+  the immediate `SIGKILL` for the timeout arm. The graces measured: 50 ms
+  (codex, cancel), 3 s (zero, opencode), 5 s (pi). This is why `KillPolicy`
+  splits by trigger instead of by tool.
+- **The leader check is a precondition.** zero refuses `kill(-pid)` unless it
+  launched the child with `Setpgid` at `Pgid == 0`, with the comment that a
+  non-leader's group is "possibly OUR OWN"; hermes-agent records the same hazard
+  in `agent/lsp/client.py` after a sweeper `killpg` reached its TUI parent.
+  Hence the primitive owns both spawn and kill.
+- **Orphan protection is a separate layer.** codex arms
+  `PR_SET_PDEATHSIG(SIGTERM)`; mercury-agent installs a `process.on('exit')`
+  hook that `SIGTERM`s every live group "since a detached group no longer
+  receives the terminal's Ctrl+C". Our Windows Job Object is already the
+  equivalent; Unix gains the `PDEATHSIG` arm.
+- **Nobody relies on a dropped handle.** Two implementations set
+  `kill_on_drop(true)` (goose, jcode) and both still signal explicitly on
+  cancel — the handle is a backstop, never the mechanism.
+- **Backgrounding is an explicit escape hatch, not an accident.** turnstone
+  documents that killing the group when a call returns removed the ability to
+  keep a dev server alive, then added an opt-in background-shell registry with
+  a handle, a delta reader, and a kill tool. That is the shape the deferred
+  background-tool change (§1) should take.
