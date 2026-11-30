@@ -324,6 +324,58 @@ fn forwarding_thread_honors_kill_while_output_is_still_alive() {
 // -- determine_tool_timeout tests ----------------------------------
 
 #[test]
+fn tool_budget_git_push_is_ten_minutes_and_its_siblings_are_generic() {
+    // `git_push` is the only git tool that spawns a child, so it is the only one
+    // that gets the large ceiling: a push over a slow link is exactly the case
+    // that ceiling exists for. The rest of the group are in-process `gix` calls
+    // with nothing to bound, so the generic guard is right for them.
+    assert_eq!(
+        crate::requests::tool_budget("git_push", "{}"),
+        Some(Duration::from_secs(600)),
+        "git_push must run under the git budget",
+    );
+    assert_eq!(
+        crate::requests::tool_budget("git_status", "{}"),
+        Some(Duration::from_secs(60)),
+        "an in-process git tool keeps the generic budget",
+    );
+}
+
+#[test]
+fn determine_tool_timeout_git_push_uses_the_git_budget() {
+    // The git group's constant is shared with the tool itself, so the outer wait
+    // is the dispatched budget plus the teardown grace — never a second number.
+    assert_eq!(
+        determine_tool_timeout("git_push", "{}"),
+        Some(crate::tools::git::GIT_TIMEOUT + TOOL_TIMEOUT_GRACE),
+    );
+    // A stray `timeout` argument must not move it: only the shell group's
+    // schema carries one, and its value IS that group's budget.
+    assert_eq!(
+        determine_tool_timeout("git_push", r#"{"timeout": 1000}"#),
+        Some(crate::tools::git::GIT_TIMEOUT + TOOL_TIMEOUT_GRACE),
+    );
+}
+
+#[test]
+fn determine_tool_timeout_other_git_tools_keep_the_generic_budget() {
+    for name in [
+        "git_add",
+        "git_commit",
+        "git_diff",
+        "git_log",
+        "git_show",
+        "git_status",
+    ] {
+        assert_eq!(
+            determine_tool_timeout(name, "{}"),
+            Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
+            "tool {name} must keep the generic budget",
+        );
+    }
+}
+
+#[test]
 fn determine_tool_timeout_subsession_none() {
     assert!(determine_tool_timeout("spawn_subsession", "{}").is_none());
 }

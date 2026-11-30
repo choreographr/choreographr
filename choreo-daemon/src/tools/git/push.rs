@@ -4,9 +4,10 @@ use serde::Deserialize;
 use std::fmt::Write as _;
 
 use super::{
-    append_command_output, current_branch_name, describe_head, normalize_nonempty_argument,
+    GitRun, append_command_output, current_branch_name, describe_head, normalize_nonempty_argument,
     open_repo, repo_work_dir_display, run_git_command, yes_no,
 };
+use crate::tools::context::ToolContext;
 
 /// Arguments for the `git_push` tool ([`execute_git_push_tool`]).
 ///
@@ -42,20 +43,28 @@ pub struct GitPushArgs {
 /// # Errors
 ///
 /// Returns Err if the repository cannot be opened, the remote/branch names
-/// are invalid, or the push command fails.
+/// are invalid, the push command fails, or the push is stopped (its budget
+/// expired, or the call was cancelled).
 pub fn execute_git_push_tool(
     args: &GitPushArgs,
     working_dir: Option<&std::path::Path>,
 ) -> Result<String, ToolError> {
-    let output = git_push_impl(
-        args.repo_path.as_deref(),
-        &args.remote,
-        args.branch.as_deref(),
-        args.set_upstream.unwrap_or(false),
-        args.force_with_lease.unwrap_or(false),
-        args.dry_run.unwrap_or(false),
-        working_dir,
-    )?;
+    execute_git_push_with(args, working_dir, None)
+}
+
+/// [`execute_git_push_tool`] for a dispatched call, with the call's context so
+/// the `git` child runs under the dispatcher's budget and is stopped when the
+/// call is cancelled.
+///
+/// The [`GitPush`] tool passes the context; the public entry point above calls
+/// with `None`, because a direct call has no dispatcher behind it to resolve a
+/// budget or raise a cancel.
+pub(crate) fn execute_git_push_with(
+    args: &GitPushArgs,
+    working_dir: Option<&std::path::Path>,
+    ctx: Option<&ToolContext>,
+) -> Result<String, ToolError> {
+    let output = git_push_impl(args, working_dir, GitRun::from_context(ctx))?;
     Ok(truncate_tool_output(&output))
 }
 
@@ -90,25 +99,30 @@ fn build_push_args(
     args
 }
 
+/// Run the push and format its result: the repository, HEAD, and the flags as
+/// resolved, then whatever the command wrote.
+///
+/// A failed push is reported as an error whose body carries the command's own
+/// stdout/stderr, so the model sees git's reason (a rejected non-fast-forward, a
+/// missing remote) instead of a bare "push failed".
 fn git_push_impl(
-    repo_path: Option<&str>,
-    remote: &str,
-    branch: Option<&str>,
-    set_upstream: bool,
-    force_with_lease: bool,
-    dry_run: bool,
+    args: &GitPushArgs,
     working_dir: Option<&std::path::Path>,
+    run: GitRun<'_>,
 ) -> Result<String, ToolError> {
-    let repo = open_repo(repo_path, working_dir)?;
-    let remote = normalize_nonempty_argument(remote, "remote")?;
-    let branch = match branch {
+    let repo = open_repo(args.repo_path.as_deref(), working_dir)?;
+    let remote = normalize_nonempty_argument(&args.remote, "remote")?;
+    let branch = match args.branch.as_deref() {
         Some(branch) => normalize_nonempty_argument(branch, "branch")?.to_string(),
         None => current_branch_name(&repo)?,
     };
+    let dry_run = args.dry_run.unwrap_or(false);
+    let set_upstream = args.set_upstream.unwrap_or(false);
+    let force_with_lease = args.force_with_lease.unwrap_or(false);
 
-    let args = build_push_args(remote, &branch, dry_run, set_upstream, force_with_lease);
+    let argv = build_push_args(remote, &branch, dry_run, set_upstream, force_with_lease);
 
-    let output = run_git_command(&repo, &args)?;
+    let output = run_git_command(&repo, &argv, run)?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
 
@@ -170,11 +184,11 @@ pub fn describe_git_push_invocation(args: &GitPushArgs) -> String {
 pub(crate) struct GitPush;
 
 define_tool!(
-    GitPush,
+    ctx GitPush,
     "git_push",
     "Push to a Git remote branch.",
     GitPushArgs,
-    execute_git_push_tool,
+    execute_git_push_with,
     "git",
     describe_git_push_invocation
 );

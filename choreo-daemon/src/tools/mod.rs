@@ -49,10 +49,66 @@ pub(crate) fn encode_outer<R: Serialize, E: Serialize>(
 
 /// Simplified tool-definition macro.
 ///
-/// Covers the common case (`Return = String`, no credentials/context).
+/// Two forms. The plain form covers the common case (`Return = String`, no
+/// credentials, no context):
+///
+/// ```text
+/// define_tool!(ReadFile, "read_file", "…", ReadFileArgs, execute_read_file_tool,
+///              "core", describe_read_file_invocation);
+/// ```
+///
+/// The **`ctx` form** passes the call's
+/// [`ToolContext`](context::ToolContext) to the exec function as a third
+/// argument, for a tool that has to read its budget or its cancel signal —
+/// `git_push` does, to bound and stop the `git` child it spawns:
+///
+/// ```text
+/// define_tool!(ctx GitPush, "git_push", "…", GitPushArgs, execute_git_push_with,
+///              "git", describe_git_push_invocation);
+/// ```
+///
+/// The two arms generate the same `impl Tool`; only `execute`'s forwarding
+/// differs, and the duplicated body is the price of a `macro_rules!` arm that
+/// cannot bind a parameter in one arm and use it in another (hygiene).
+///
 /// For tools that need custom `output_schema`, `allowed_callers`, non-`String`
 /// returns, or `use_credentials`, write `impl Tool` manually.
 macro_rules! define_tool {
+    // The ctx form is listed first: the marker token can only be `ctx`, so the
+    // plain arm's `$struct:ident` can never swallow it (the comma after the
+    // struct name is what tells the two apart).
+    (ctx $struct:ident, $name:literal, $desc:literal, $args_ty:ty,
+     $exec_fn:path, $group:literal, $invoke_fn:path) => {
+        impl $crate::tools::Tool for $struct {
+            type Args = $args_ty;
+            type Return = String;
+            type Error = $crate::tools::ToolExecError;
+            fn name(&self) -> &'static str {
+                $name
+            }
+            fn group(&self) -> &'static str {
+                $group
+            }
+            fn description(&self) -> &'static str {
+                $desc
+            }
+            fn execute(
+                &self,
+                args: Self::Args,
+                _x_credentials: Option<&$crate::tools::ServiceCredential>,
+                working_dir: Option<&std::path::Path>,
+                ctx: Option<&$crate::tools::context::ToolContext>,
+            ) -> Result<Self::Return, Self::Error> {
+                $exec_fn(&args, working_dir, ctx).map_err(Into::into)
+            }
+            fn return_string(ret: &Self::Return) -> String {
+                ret.clone()
+            }
+            fn describe_invocation(&self, args: &Self::Args) -> String {
+                $invoke_fn(args)
+            }
+        }
+    };
     ($struct:ident, $name:literal, $desc:literal, $args_ty:ty,
      $exec_fn:path, $group:literal, $invoke_fn:path) => {
         impl $crate::tools::Tool for $struct {
@@ -2169,5 +2225,86 @@ mod tests {
         symlink(target_name, dir.path().join("link")).expect("symlink");
         let label = symlink_target_label(&dir.path().join("link"));
         assert_eq!(label, "evil\\ntarget.txt");
+    }
+
+    // ── the define_tool! arms ────────────────────────────────────────────
+
+    /// A tool declared through the macro's `ctx` form.
+    struct CtxArmProbe;
+
+    /// A tool declared through the macro's plain form.
+    struct PlainArmProbe;
+
+    /// The `ctx` form's exec fn: it errors when it was not handed a context, so
+    /// a macro arm that dropped the context could never pass for a working one.
+    fn execute_ctx_probe(
+        _args: &EmptyArgs,
+        _working_dir: Option<&std::path::Path>,
+        ctx: Option<&context::ToolContext>,
+    ) -> Result<String, ToolError> {
+        ctx.map(|ctx| format!("ctx:{}", ctx.session_id))
+            .ok_or_else(|| ToolError::Other("no context".to_string()))
+    }
+
+    /// The plain form's exec fn: its signature has no context parameter at all,
+    /// and it reads the working directory both forms forward.
+    fn execute_plain_probe(
+        _args: &EmptyArgs,
+        working_dir: Option<&std::path::Path>,
+    ) -> Result<String, ToolError> {
+        working_dir
+            .map(|dir| format!("plain:{}", dir.display()))
+            .ok_or_else(|| ToolError::Other("no working dir".to_string()))
+    }
+
+    fn describe_probe(_args: &EmptyArgs) -> String {
+        "probe".to_string()
+    }
+
+    define_tool!(
+        ctx CtxArmProbe,
+        "_test_ctx_arm",
+        "ctx arm probe",
+        EmptyArgs,
+        execute_ctx_probe,
+        "core",
+        describe_probe
+    );
+
+    define_tool!(
+        PlainArmProbe,
+        "_test_plain_arm",
+        "plain arm probe",
+        EmptyArgs,
+        execute_plain_probe,
+        "core",
+        describe_probe
+    );
+
+    #[test]
+    fn define_tool_ctx_arm_forwards_the_call_context() {
+        // `git_push` reads its budget and cancel signal inside its exec fn, so
+        // the ctx arm must hand the call's context through. The plain arm must
+        // keep ignoring one — a tool that never asked for a context cannot
+        // start depending on it by accident.
+        let (daemon_tx, _daemon_rx) =
+            crossbeam_channel::unbounded::<crate::daemon::DaemonCommand>();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(crate::db::Store::from_db(
+            redb::Database::create(dir.path().join("test.redb")).expect("Database"),
+        ));
+        let ctx = context::ToolContext::new(7, db, daemon_tx);
+        let work = std::path::Path::new("/tmp/probe-workdir");
+
+        assert_eq!(
+            Tool::execute(&CtxArmProbe, EmptyArgs {}, None, Some(work), Some(&ctx))
+                .expect("the ctx probe succeeds"),
+            "ctx:7",
+        );
+        assert_eq!(
+            Tool::execute(&PlainArmProbe, EmptyArgs {}, None, Some(work), Some(&ctx))
+                .expect("the plain probe succeeds"),
+            "plain:/tmp/probe-workdir",
+        );
     }
 }

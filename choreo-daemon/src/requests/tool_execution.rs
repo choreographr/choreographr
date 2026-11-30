@@ -46,14 +46,6 @@ pub(crate) const TOOL_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 /// eventually stops a hanging tool instead of pinning its worker forever.
 const DEFAULT_TOOL_BUDGET: Duration = Duration::from_secs(60);
 
-/// Budget for one `git` invocation.
-///
-/// Large on purpose: a fetch or push over a slow link is exactly the case the
-/// ceiling exists for, while the budget's real job — bounding a command that is
-/// wedged rather than progressing — is served just as well at ten minutes as at
-/// one.
-pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(600);
-
 /// Headroom added on top of the image adapters' computed worst case when
 /// deriving the `generate_image` tool timeout: covers the inter-attempt
 /// retry backoffs (the shared agent's short initial backoff) and the small
@@ -402,11 +394,19 @@ pub(crate) fn tool_budget(name: &str, args_json: &str) -> Option<Duration> {
         // because it is computed from the adapters' own budget, an adapter
         // policy change automatically keeps the budget in sync.
         "generate_image" | "edit_image" => Some(IMAGE_TIMEOUT),
-        // `git` reaches the network, and a large fetch or push legitimately
+        // `git_push` reaches the network, and a large fetch or push legitimately
         // outlasts the generic default. The budget bounds a WEDGED invocation
         // (a credential prompt, an index lock, a dead remote), not a slow but
-        // progressing one, so it is deliberately generous.
-        "git" => Some(GIT_TIMEOUT),
+        // progressing one, so it is deliberately generous. The constant lives
+        // with the git group (`tools::git::GIT_TIMEOUT`) because the tool arms
+        // its own watchdog from it when no dispatcher resolved a budget; naming
+        // it in one place keeps the outer wait and the child's deadline equal.
+        //
+        // Only `git_push` is in this branch: it is the one git tool that spawns
+        // a child to bound. The rest of the group (`git_add`, `git_commit`,
+        // `git_diff`, `git_log`, `git_show`, `git_status`) are in-process `gix`
+        // calls, which the generic guard covers.
+        "git_push" => Some(crate::tools::git::GIT_TIMEOUT),
         // Everything else: the generic guard that stops a hanging tool.
         _ => Some(DEFAULT_TOOL_BUDGET),
     }

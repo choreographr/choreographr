@@ -1,3 +1,13 @@
+//! The Git tool group.
+//!
+//! Apart from `git_push`, every tool here is an in-process `gix` call: it opens
+//! the repository, reads or writes the index, and formats the result — no child
+//! process, so the dispatcher's generic budget is all the bound it needs.
+//! `git_push` is the one invocation that has to be the real `git` binary (it
+//! talks to a remote, and the transport is not something `gix` gives us), so it
+//! is also the one that runs through [`run_git_command`]: the shared spawn
+//! primitive, a ten-minute [`GIT_TIMEOUT`], and the call's cancel signal.
+
 use gix::{
     ObjectId,
     bstr::BString,
@@ -10,9 +20,15 @@ use std::{
     fmt::Write as _,
     io,
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
 
 use super::ToolError;
+use super::cancel::CancelSignal;
+use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
+use super::context::ToolContext;
+use super::shell_util::RecordFraming;
 use zlob::{ZlobFlags, ZlobPattern};
 
 mod commit;
@@ -112,15 +128,128 @@ pub(crate) fn append_command_output(out: &mut String, label: &str, content: &str
     let _ = writeln!(out, "{content}");
 }
 
+/// How long one `git` invocation may run: ten minutes.
+///
+/// Large on purpose: a fetch or push over a slow link is exactly the case the
+/// ceiling exists for, while the budget's real job — bounding a command that is
+/// wedged rather than progressing (a credential prompt, an index lock, a dead
+/// remote) — is served just as well at ten minutes as at one. The dispatcher's
+/// budget table reads this constant for `git_push`, so the outer wait and the
+/// invocation's own deadline cannot disagree about it.
+pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How long a cancelled `git` invocation's process group gets between `SIGTERM`
+/// and the `SIGKILL` that follows it.
+///
+/// Twice the shell group's grace, because `git` has real cleanup to do on the
+/// way out: it removes `.git/index.lock` and tears down the transport helpers it
+/// spawned (`git-remote-https`, `ssh`). Killed without that moment, a push that
+/// was cancelled mid-transfer leaves the lock behind and wedges the next
+/// invocation. The deadline path stays hard: a command that already overran its
+/// budget has nothing left to be polite about.
+const GIT_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// The budget and cancel signal one `git` invocation runs under.
+///
+/// Both are resolved once per call from the [`ToolContext`], so a dispatched
+/// push reads the same number the dispatcher's outer wait does: that budget came
+/// from `requests::tool_execution::tool_budget`, which is [`GIT_TIMEOUT`] for
+/// `git_push`. A direct call with no dispatcher behind it — the
+/// [`execute_git_push_tool`](push::execute_git_push_tool) entry point, tests —
+/// falls back to the same constant, and nothing can cancel it.
+#[derive(Clone, Copy)]
+pub(crate) struct GitRun<'a> {
+    /// How long the invocation may run before its deadline kill.
+    budget: Duration,
+    /// The call's cancel signal, borrowed from its context.
+    cancel: Option<&'a CancelSignal>,
+}
+
+impl<'a> GitRun<'a> {
+    /// Resolve a call's budget and signal from its context (`None` for a direct
+    /// call, which has neither).
+    pub(crate) fn from_context(ctx: Option<&'a ToolContext>) -> Self {
+        Self {
+            budget: ctx.and_then(|c| c.budget).unwrap_or(GIT_TIMEOUT),
+            cancel: ctx.and_then(|c| c.cancel.as_ref()),
+        }
+    }
+}
+
+/// Run one `git` invocation in the repository's work tree and capture its
+/// output.
+///
+/// The command goes through [`run_child`], so it is bounded by `run.budget`,
+/// stopped when `run.cancel` fires, and its whole process group is killed — the
+/// same primitive every shell tool uses. A stopped run is an error, never a
+/// partial result a caller could render as a completed push.
 pub(crate) fn run_git_command(
     repo: &gix::Repository,
     args: &[String],
+    run: GitRun<'_>,
 ) -> Result<std::process::Output, ToolError> {
-    std::process::Command::new("git")
-        .args(args)
-        .current_dir(repo_work_dir(repo))
-        .output()
-        .map_err(|error| ToolError::Other(format!("failed to run git {}: {error}", args.join(" "))))
+    let mut cmd = git_command(repo_work_dir(repo), args);
+    let (output, stop) = run_child(SpawnSpec {
+        cmd: &mut cmd,
+        budget: run.budget,
+        cancel: run.cancel,
+        // A cancel reaches the whole group through `GIT_CANCEL_GRACE` so `git`
+        // can drop `.git/index.lock` and tear down the transport helpers it
+        // spawned before the `SIGKILL`; the deadline is already too late for
+        // politeness and kills at once.
+        kill: KillPolicy::cancellable(GIT_CANCEL_GRACE),
+        output: OutputMode::Buffered,
+        // Nothing is streamed: the caller formats a push result from the
+        // captured stdout/stderr once the command is over.
+        framing: RecordFraming::none(),
+    })
+    .map_err(|error| ToolError::Other(format!("failed to run git: {error}")))?;
+    if let Some(error) = stopped_error(stop, run.budget) {
+        return Err(error);
+    }
+    Ok(output)
+}
+
+/// The `git` command for one invocation: the program, the argument vector, the
+/// repository's work tree as the working directory, and a closed stdin.
+///
+/// stdin is closed deliberately. `git` prompts for a credential on stdin, so a
+/// terminal inherited from the daemon — or a pipe nobody ever writes — makes a
+/// push to an unauthenticated remote block until its budget expires. With no
+/// stdin the prompt fails immediately and the push reports the failure it
+/// actually hit.
+fn git_command(work_dir: &Path, args: &[String]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.args(args)
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd
+}
+
+/// The error a stopped invocation is reported as, or `None` when it exited on
+/// its own.
+///
+/// [`run_child`] reports a stop only for a trigger that actually landed, so a
+/// timed-out or cancelled push must surface as an error: rendered as a success,
+/// a truncated exchange would read to the model as a completed push. The message
+/// names the reason and the budget, and nothing else — no arguments, no stderr,
+/// no remote URL, since a remote can carry a credential inline and the reason is
+/// all the model needs to know.
+fn stopped_error(stop: Option<Stop>, budget: Duration) -> Option<ToolError> {
+    match stop {
+        // `Finished` is the value a caller that carries a `Stop` by value needs;
+        // `run_child` never reports it, and a child that exited is a real result.
+        None | Some(Stop::Finished) => None,
+        Some(Stop::TimedOut) => Some(ToolError::Other(format!(
+            "git command timed out after {}s and was stopped",
+            budget.as_secs()
+        ))),
+        Some(Stop::Cancelled) => Some(ToolError::Other(
+            "git command was cancelled and stopped".to_string(),
+        )),
+    }
 }
 
 pub(crate) fn normalize_nonempty_argument<'a>(
@@ -392,6 +521,7 @@ pub(crate) fn worktree_summary_code(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::cancel::cancel_pair;
 
     /// Create a temporary git repository with a subdirectory at `sub_path`
     /// relative to the repo root, and return the tempdir, subdirectory path,
@@ -551,5 +681,96 @@ mod tests {
 
         let result = resolve_pathspec_prefix(&repo, None, None).unwrap();
         assert_eq!(result, None);
+    }
+
+    // ── the spawned push: command shape, budget, and stop mapping ────────
+
+    /// A [`ToolContext`] carrying `budget`, for the pieces that resolve an
+    /// invocation's parameters from the dispatcher's context.
+    fn context_with_budget(budget: Option<Duration>) -> (tempfile::TempDir, ToolContext) {
+        let (daemon_tx, _daemon_rx) =
+            crossbeam_channel::unbounded::<crate::daemon::DaemonCommand>();
+        let dir = tempfile::tempdir().unwrap();
+        let db = std::sync::Arc::new(crate::db::Store::from_db(
+            redb::Database::create(dir.path().join("test.redb")).unwrap(),
+        ));
+        let mut ctx = ToolContext::new(1, db, daemon_tx);
+        ctx.budget = budget;
+        (dir, ctx)
+    }
+
+    #[test]
+    fn git_command_keeps_the_argument_vector_verbatim() {
+        // The push argv (including its `--` separator) is built by
+        // `build_push_args`; nothing between there and the child may rewrite it.
+        // `Command` exposes no accessor for the configured stdin, so the closed
+        // stdin is left to the integration suite, which can observe a prompt
+        // failing fast.
+        let args: Vec<String> = ["push", "--", "origin", "main"]
+            .iter()
+            .map(|arg| (*arg).to_string())
+            .collect();
+        let cmd = git_command(Path::new("/repo/worktree"), &args);
+
+        assert_eq!(cmd.get_program(), "git");
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            ["push", "--", "origin", "main"]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(Path::new("/repo/worktree")));
+    }
+
+    #[test]
+    fn a_direct_push_runs_under_the_git_budget_and_cannot_be_cancelled() {
+        // No dispatcher behind the call: the tool's own constant is the budget
+        // (the same number the budget table dispatches for `git_push`), and
+        // there is no signal to fire.
+        let run = GitRun::from_context(None);
+        assert_eq!(run.budget, Duration::from_secs(600));
+        assert_eq!(run.budget, GIT_TIMEOUT);
+        assert!(run.cancel.is_none());
+    }
+
+    #[test]
+    fn a_dispatched_push_takes_its_budget_and_signal_from_the_context() {
+        // The dispatcher resolved both, so its numbers are authoritative — the
+        // tool must not re-derive either one.
+        let (signal, handle) = cancel_pair();
+        let (_dir, mut ctx) = context_with_budget(Some(Duration::from_secs(90)));
+        ctx.cancel = Some(signal);
+
+        let run = GitRun::from_context(Some(&ctx));
+        assert_eq!(run.budget, Duration::from_secs(90));
+        let cancel = run.cancel.expect("a dispatched call carries its signal");
+        // The signal is the one the dispatcher's handle fires — not a copy.
+        handle.send();
+        assert_eq!(cancel.receiver().try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_finished_run_is_a_real_result_and_a_stopped_one_is_an_error() {
+        // Only a stop that actually landed is reported, and it must never be
+        // rendered as a completed push.
+        assert!(stopped_error(None, GIT_TIMEOUT).is_none());
+        assert!(stopped_error(Some(Stop::Finished), GIT_TIMEOUT).is_none());
+
+        let timed_out = stopped_error(Some(Stop::TimedOut), Duration::from_secs(600))
+            .expect("a timed-out run is an error")
+            .to_string();
+        assert!(timed_out.contains("timed out"), "{timed_out}");
+        assert!(timed_out.contains("600s"), "{timed_out}");
+
+        let cancelled = stopped_error(Some(Stop::Cancelled), GIT_TIMEOUT)
+            .expect("a cancelled run is an error")
+            .to_string();
+        assert!(cancelled.contains("cancelled"), "{cancelled}");
+
+        // Payload-free: no argument vector (a remote can carry a credential
+        // inline) and no command output the child may have written.
+        for message in [&timed_out, &cancelled] {
+            assert!(!message.contains("push"), "{message}");
+            assert!(!message.contains("origin"), "{message}");
+            assert!(!message.contains("http"), "{message}");
+        }
     }
 }
