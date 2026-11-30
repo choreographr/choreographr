@@ -2,6 +2,7 @@ use choreo_daemon::tools::child::Stop;
 use choreo_daemon::tools::shell_util::{RecordFraming, run_shell_streaming, spawn_with_streaming};
 use choreo_daemon::{ShArgs, execute_sh_tool};
 use std::path::Path;
+use std::time::Duration;
 
 /// Helper: set up piped stdout/stderr on a Command for use with
 /// `spawn_with_streaming` / `run_shell_streaming`.
@@ -21,7 +22,14 @@ fn spawn_with_streaming_produces_stdout() {
     let mut c = cmd("bash", "echo hello world", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, stop) = spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
+    let (output, stop) = spawn_with_streaming(
+        &mut c,
+        Duration::from_secs(5),
+        None,
+        RecordFraming::none(),
+        tx,
+    )
+    .unwrap();
     drop(rx);
     assert!(stop.is_none(), "should not have been stopped");
 
@@ -37,7 +45,14 @@ fn spawn_with_streaming_stderr_is_streamed_into_the_body() {
     let mut c = cmd("bash", "echo errmsg >&2", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, stop) = spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
+    let (output, stop) = spawn_with_streaming(
+        &mut c,
+        Duration::from_secs(5),
+        None,
+        RecordFraming::none(),
+        tx,
+    )
+    .unwrap();
     // The channel is unbounded, so every forwarded chunk is buffered by the
     // time the tool returns — collect them all.
     let streamed: String = rx.try_iter().map(String::from_utf8_lossy_owned).collect();
@@ -61,7 +76,14 @@ fn spawn_with_streaming_interleaves_stdout_and_stderr() {
     let mut c = cmd("bash", "echo out1; echo err1 >&2; echo out2", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, _stop) = spawn_with_streaming(&mut c, 5000, RecordFraming::none(), tx).unwrap();
+    let (output, _stop) = spawn_with_streaming(
+        &mut c,
+        Duration::from_secs(5),
+        None,
+        RecordFraming::none(),
+        tx,
+    )
+    .unwrap();
     let streamed: String = rx.try_iter().map(String::from_utf8_lossy_owned).collect();
 
     let body = String::from_utf8_lossy(&output.stdout);
@@ -91,7 +113,7 @@ fn run_shell_streaming_final_body_matches_streamed_body() {
         s
     });
 
-    let result = run_shell_streaming(&mut c, "echo", 5000, tx).unwrap();
+    let result = run_shell_streaming(&mut c, "echo", Duration::from_secs(5), None, tx).unwrap();
     let streamed = collector.join().unwrap();
 
     // The final body is exactly `$ echo\n` + the streamed body (stdout and
@@ -121,7 +143,14 @@ fn spawn_with_streaming_timeout_kills() {
     let mut c = cmd("bash", "sleep 10", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let (output, stop) = spawn_with_streaming(&mut c, 500, RecordFraming::none(), tx).unwrap();
+    let (output, stop) = spawn_with_streaming(
+        &mut c,
+        Duration::from_millis(500),
+        None,
+        RecordFraming::none(),
+        tx,
+    )
+    .unwrap();
     drop(rx);
     assert!(
         matches!(stop, Some(Stop::TimedOut)),
@@ -137,7 +166,8 @@ fn run_shell_streaming_combines_output() {
     let mut c = cmd("bash", "echo hello", dir);
     let (tx, rx) = crossbeam_channel::unbounded::<Vec<u8>>();
 
-    let result = run_shell_streaming(&mut c, "echo hello", 5000, tx).unwrap();
+    let result =
+        run_shell_streaming(&mut c, "echo hello", Duration::from_secs(5), None, tx).unwrap();
     drop(rx);
 
     assert!(result.contains("hello"), "result: {result}");
@@ -160,7 +190,7 @@ fn run_shell_streaming_streams_lines_in_realtime() {
         chunks
     });
 
-    let result = run_shell_streaming(&mut c, "echo", 5000, tx).unwrap();
+    let result = run_shell_streaming(&mut c, "echo", Duration::from_secs(5), None, tx).unwrap();
     let streamed = handle.join().unwrap();
 
     assert!(result.contains("Exit code: 0"), "result: {result}");
@@ -207,8 +237,14 @@ fn spawn_with_streaming_caps_total_forwarded_bytes() {
     // record framing is reserved), so the accumulated stdout may carry the
     // marker on top of the budget — see the assertion below.
     let (output_tx, output_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-    let (output, _stop) =
-        spawn_with_streaming(&mut cmd, 30_000, RecordFraming::none(), output_tx).expect("spawn");
+    let (output, _stop) = spawn_with_streaming(
+        &mut cmd,
+        Duration::from_secs(30),
+        None,
+        RecordFraming::none(),
+        output_tx,
+    )
+    .expect("spawn");
 
     let mut forwarded = 0usize;
     let mut marker_count = 0usize;
@@ -264,7 +300,7 @@ fn run_shell_streaming_truncated_record_matches_streamed_body() {
         s
     });
 
-    let result = run_shell_streaming(&mut c, "sh", 30_000, tx).unwrap();
+    let result = run_shell_streaming(&mut c, "sh", Duration::from_secs(30), None, tx).unwrap();
     let streamed = collector.join().unwrap();
 
     // The recorded result is `$ sh\n` + the exact streamed body + the
@@ -321,7 +357,7 @@ fn run_shell_streaming_cf_heavy_record_matches_streamed_body() {
         s
     });
 
-    let result = run_shell_streaming(&mut c, "sh", 30_000, tx).unwrap();
+    let result = run_shell_streaming(&mut c, "sh", Duration::from_secs(30), None, tx).unwrap();
     let streamed = collector.join().unwrap();
 
     let body = result

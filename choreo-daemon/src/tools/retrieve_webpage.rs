@@ -9,6 +9,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -543,6 +545,25 @@ impl JsonSchema for RetrieveWebpageReturn {
     }
 }
 
+/// The error a call returns when its request has been cancelled, if it has.
+///
+/// `retrieve_webpage` deliberately stays off [`run_child`](super::child): the
+/// browser crate owns its own Chromium child and kills the tree when the
+/// `Browser` drops, so the tool's job is only to notice the cancel EARLY and
+/// return, letting that drop happen now instead of after a whole capture. What
+/// it reads is the cooperative [`ToolContext::cancelled`] flag, which the
+/// dispatcher sets the moment the request is cancelled: unlike a subprocess
+/// wait there is no channel to select on, because the crate's own calls
+/// (navigate, evaluate, capture) block and cannot be interrupted, so the
+/// boundaries between them are the only places a stop can be observed.
+fn cancelled_error(cancelled: &AtomicBool) -> Option<ToolExecError> {
+    if cancelled.load(Ordering::Relaxed) {
+        warn!("retrieve_webpage: cancelled; releasing the browser");
+        return Some(ToolExecError("retrieve_webpage was cancelled".to_string()));
+    }
+    None
+}
+
 /// A tool that renders a URL in a local headless Chromium/Chrome and returns
 /// page content (HTML), plain text, a screenshot, or a PDF.
 pub struct RetrieveWebpage {}
@@ -600,7 +621,7 @@ impl super::Tool for RetrieveWebpage {
         args: Self::Args,
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
-        _ctx: Option<&ToolContext>,
+        ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let action = args.action.unwrap_or(WebpageAction::Content);
         let url = args.url.trim();
@@ -648,6 +669,14 @@ impl super::Tool for RetrieveWebpage {
             .map_err(|e| ToolExecError(format!("failed to launch headless browser: {e:#}")))?;
         debug!(?mode, "launched headless browser");
 
+        // First boundary: a cancel that landed while the browser was starting
+        // is observed before any navigation, so the Chromium tree this call just
+        // launched is released by the drop below instead of rendering a page
+        // nobody is waiting for.
+        if let Some(err) = ctx.and_then(|c| cancelled_error(&c.cancelled)) {
+            return Err(err);
+        }
+
         // Run the whole capture in a closure so the `Browser` (and its Chromium
         // child process) is released on every path, success or error, when it
         // drops. Explicit `close()` is best-effort on top of that.
@@ -670,6 +699,13 @@ impl super::Tool for RetrieveWebpage {
                 std::thread::sleep(Duration::from_millis(ms));
             }
             debug!(timeout_ms, wait_ms, "page navigated; capturing");
+
+            // Second boundary: navigation is the longest blocking call in the
+            // capture, so the cancel is re-checked here — before the capture
+            // (and any `output_path` write) rather than after it.
+            if let Some(err) = ctx.and_then(|c| cancelled_error(&c.cancelled)) {
+                return Err(err);
+            }
 
             let mut result = Self::capture(&tab, &args, action, url, working_dir)?;
             // When WebGL was requested, report whether a context was actually
@@ -916,6 +952,20 @@ mod tests {
         assert!(desc.contains("screenshot"));
         assert!(desc.contains("#main"));
         assert!(desc.contains("shot.png"));
+    }
+
+    #[test]
+    fn cancelled_error_reports_a_cancelled_call_only() {
+        // The flag the dispatcher sets is the only stop signal this tool can
+        // see, so the check must be silent until it is set — and then must
+        // produce an error-shaped result, because the tool has no output to
+        // hand back.
+        let flag = AtomicBool::new(false);
+        assert!(cancelled_error(&flag).is_none());
+
+        flag.store(true, Ordering::Relaxed);
+        let err = cancelled_error(&flag).expect("a cancelled call must be reported");
+        assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
     #[test]

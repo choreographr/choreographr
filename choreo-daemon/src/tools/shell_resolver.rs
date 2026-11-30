@@ -242,15 +242,20 @@ const PROBE_TIMEOUT_MS: u64 = 5_000;
 /// `PROBE_TIMEOUT_MS` through the shared shell watchdog
 /// (`shell_util::spawn_with_watchdog`) — which also applies the child hardening
 /// (env sanitization, process-group isolation) and kills the whole process tree
-/// on timeout — so a candidate that never exits cannot hang resolution.
+/// on timeout — so a candidate that never exits cannot hang resolution. A probe
+/// has nothing to flush and no call to cancel it, so it carries no signal.
 fn run_program(program: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let (output, _was_killed) =
-        super::shell_util::spawn_with_watchdog(&mut cmd, PROBE_TIMEOUT_MS).ok()?;
+    let (output, _stop) = super::shell_util::spawn_with_watchdog(
+        &mut cmd,
+        std::time::Duration::from_millis(PROBE_TIMEOUT_MS),
+        None,
+    )
+    .ok()?;
     if !output.status.success() {
         return None;
     }

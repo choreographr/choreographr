@@ -1,7 +1,9 @@
 use super::{
-    SHELL_DEFAULT_TIMEOUT_MS, Tool, ToolExecError,
+    Tool, ToolExecError,
     context::ToolContext,
-    shell_util::{format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog},
+    shell_util::{
+        ShellRun, format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog,
+    },
 };
 use choreo_keystore::ServiceCredential;
 use crossbeam_channel;
@@ -72,14 +74,18 @@ impl Tool for Exec {
         args: Self::Args,
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
-        _ctx: Option<&ToolContext>,
+        ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         // Guard the model-facing path (not the low-level execute_exec_tool,
         // which the integration tests exercise directly for the subprocess
         // plumbing): reject shell syntax and unknown programs with actionable
         // errors before anything is spawned.
         validate_exec_invocation(&args, working_dir)?;
-        execute_exec_tool(&args, working_dir)
+        execute_exec_with(
+            &args,
+            working_dir,
+            ShellRun::from_context(ctx, args.timeout),
+        )
     }
 
     fn execute_streaming(
@@ -88,12 +94,12 @@ impl Tool for Exec {
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
         output_tx: crossbeam_channel::Sender<Vec<u8>>,
-        _ctx: Option<&ToolContext>,
+        ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         validate_exec_invocation(&args, working_dir)?;
         let program = &args.command;
         let prog_args = &args.args;
-        let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
+        let run = ShellRun::from_context(ctx, args.timeout);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = std::process::Command::new(program);
@@ -107,7 +113,7 @@ impl Tool for Exec {
             format!("{} {}", program, prog_args.join(" "))
         };
 
-        run_shell_streaming(&mut cmd, &display_cmd, timeout_ms, output_tx)
+        run_shell_streaming(&mut cmd, &display_cmd, run.budget, run.cancel, output_tx)
     }
 
     fn return_string(ret: &Self::Return) -> String {
@@ -224,17 +230,34 @@ fn validate_exec_invocation(
 
 /// Run an external program and return its combined output.
 ///
+/// A convenience entry point for callers with no dispatcher behind them: no
+/// cancel signal, and the budget is the model's own `timeout` argument. The
+/// tool's `execute` uses `execute_exec_with` with the call's context.
+///
 /// # Errors
 ///
 /// Returns Err if the program cannot be found on `PATH` or spawned, the
-/// process times out, or the process exits non-zero.
+/// process is stopped (timed out or cancelled), or the process exits non-zero.
 pub fn execute_exec_tool(
     args: &ExecArgs,
     working_dir: Option<&Path>,
 ) -> Result<String, ToolExecError> {
+    execute_exec_with(args, working_dir, ShellRun::direct(args.timeout))
+}
+
+/// Run an external program under the given budget and cancel signal.
+///
+/// # Errors
+///
+/// Returns Err if the program cannot be spawned, the process is stopped, or the
+/// process exits non-zero.
+fn execute_exec_with(
+    args: &ExecArgs,
+    working_dir: Option<&Path>,
+    run: ShellRun<'_>,
+) -> Result<String, ToolExecError> {
     let program = &args.command;
     let prog_args = &args.args;
-    let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
 
     let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
@@ -244,7 +267,7 @@ pub fn execute_exec_tool(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let (output, was_killed) = spawn_with_watchdog(&mut cmd, timeout_ms)?;
+    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget, run.cancel)?;
 
     // Build a display string like "$ program arg1 arg2"
     let display_cmd = if prog_args.is_empty() {
@@ -256,8 +279,8 @@ pub fn execute_exec_tool(
     Ok(format_shell_output(
         &display_cmd,
         &output,
-        timeout_ms,
-        was_killed,
+        run.budget_millis(),
+        stop,
     ))
 }
 

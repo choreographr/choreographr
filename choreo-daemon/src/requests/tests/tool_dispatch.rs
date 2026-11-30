@@ -652,6 +652,171 @@ fn wait_loop_honors_kill_while_tool_is_still_running() {
     drop(proceed_tx);
 }
 
+// -- the wait loops fire the call's cancel signal ---------------------
+//
+// The dispatcher is the only sender of a call's cancel signal, so these drive
+// `spawn_single_tool` end to end with a tool that waits on ITS OWN call's signal:
+// only the arm under test can wake it. Deterministic — the tool is blocked
+// before any arm can fire, so no arm wins by timing, and the bounded receive
+// below exists only so a broken implementation fails instead of hanging.
+
+/// Dispatch `CancelWatchingTool` and return the batch receiver, the signal's
+/// observation handles, and the collector's kill sender (dropping it would stop
+/// the wait loop, so the caller holds it).
+fn spawn_cancel_watcher(
+    timeout: Option<Duration>,
+) -> (
+    crossbeam_channel::Receiver<ToolHandle>,
+    crossbeam_channel::Receiver<()>,
+    crossbeam_channel::Sender<()>,
+    crossbeam_channel::Receiver<()>,
+) {
+    let CancelCtx {
+        ctx,
+        handle,
+        probe,
+        cmd_tx,
+    } = spawn_test_ctx_with_cancel();
+    let (woke_tx, woke_rx) = crossbeam_channel::unbounded::<()>();
+
+    let mut registry = ToolRegistry::new();
+    registry.register(CancelWatchingTool { woke: woke_tx });
+    let registry = registry.build();
+
+    let (result_tx, result_rx) = crossbeam_channel::unbounded::<ToolHandle>();
+    let kill_tx = spawn_single_tool(SpawnToolArgs {
+        tool_call: ChatToolCall {
+            id: "call_cancel".into(),
+            name: "_test_cancel_watch".into(),
+            arguments_json: "{}".into(),
+            caller: None,
+        },
+        timeout,
+        stream_id: 1,
+        session_id: 1,
+        registry,
+        session_tools: Arc::new(crate::mcp::ProjectToolSet::empty()),
+        cmd_tx,
+        x_credentials: None,
+        working_dir: None,
+        ctx,
+        cancel: handle,
+        invocation_description: String::new(),
+        started_at: Instant::now(),
+        result_tx,
+    });
+    (result_rx, woke_rx, kill_tx, probe)
+}
+
+/// The wait this test mirrors is bounded by a *event*, not by a clock: the tool
+/// only reports after the signal woke it, so a broken implementation fails the
+/// assertion rather than passing late.
+const CANCEL_WAKE_DEADLINE: Duration = Duration::from_secs(10);
+
+#[test]
+fn kill_arm_fires_the_calls_cancel_signal() {
+    // A collector kill stops the WAIT, which on its own leaves a subprocess
+    // tool blocked in its own wait until its budget expires. Firing the call's
+    // signal is what actually stops the child, so the tool must wake from the
+    // signal itself — not from the cooperative flag, which it never reads.
+    let (result_rx, woke_rx, kill_tx, _probe) = spawn_cancel_watcher(None);
+
+    kill_tx.send(()).expect("send the collector kill");
+
+    let handle = result_rx
+        .recv()
+        .expect("the killed call must still deliver a handle");
+    assert!(handle.output.is_error, "{}", handle.output.content);
+    assert!(
+        handle.output.content.contains("cancelled"),
+        "{}",
+        handle.output.content
+    );
+    woke_rx
+        .recv_timeout(CANCEL_WAKE_DEADLINE)
+        .expect("the kill arm must fire the call's cancel signal");
+}
+
+#[test]
+fn deadline_arm_fires_the_calls_cancel_signal() {
+    // An overrun tool must stop, not merely be reported as timed out: the
+    // deadline arm fires the signal exactly as the kill arm does. A zero budget
+    // makes the exact timer immediately ready in the biased fast path, so no
+    // time passes.
+    let (result_rx, woke_rx, _kill_tx, _probe) = spawn_cancel_watcher(Some(Duration::ZERO));
+
+    let handle = result_rx
+        .recv()
+        .expect("the timed-out call must still deliver a handle");
+    assert!(handle.output.is_error, "{}", handle.output.content);
+    assert!(
+        handle.output.content.contains("timed out"),
+        "{}",
+        handle.output.content
+    );
+    woke_rx
+        .recv_timeout(CANCEL_WAKE_DEADLINE)
+        .expect("the deadline arm must fire the call's cancel signal");
+}
+
+#[test]
+fn a_finished_call_fires_no_cancel() {
+    // The completion arm must never fire the signal: a tool that produced a
+    // real result keeps it, and a signal that fired for a finished call would
+    // make the result look cancelled to everything downstream. The probe is a
+    // clone of the call's receiver, read after the handle arrived, so it
+    // observes the whole life of the channel.
+    let CancelCtx {
+        ctx,
+        handle,
+        probe,
+        cmd_tx,
+    } = spawn_test_ctx_with_cancel();
+
+    let mut registry = ToolRegistry::new();
+    registry.register(FastTestTool);
+    let registry = registry.build();
+
+    let (result_tx, result_rx) = crossbeam_channel::unbounded::<ToolHandle>();
+    // Held for the call's lifetime: dropping the kill sender would stop the
+    // wait-loop through the disconnect path instead of the completion path.
+    let _kill_tx = spawn_single_tool(SpawnToolArgs {
+        tool_call: ChatToolCall {
+            id: "call_fast".into(),
+            name: "_test_fast".into(),
+            arguments_json: "{}".into(),
+            caller: None,
+        },
+        // No timer at all: only the completion arm can end this wait.
+        timeout: None,
+        stream_id: 1,
+        session_id: 1,
+        registry,
+        session_tools: Arc::new(crate::mcp::ProjectToolSet::empty()),
+        cmd_tx,
+        x_credentials: None,
+        working_dir: None,
+        ctx,
+        cancel: handle,
+        invocation_description: String::new(),
+        started_at: Instant::now(),
+        result_tx,
+    });
+
+    let delivered = result_rx.recv().expect("the fast tool must deliver");
+    assert!(!delivered.output.is_error, "{}", delivered.output.content);
+    assert!(
+        delivered.output.content.contains("fast result"),
+        "{}",
+        delivered.output.content
+    );
+    assert_ne!(
+        probe.try_recv(),
+        Ok(()),
+        "a finished call must not fire the call's cancel signal"
+    );
+}
+
 // -- missing_calls tests ------------------------------------------------
 
 #[test]

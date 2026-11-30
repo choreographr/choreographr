@@ -693,6 +693,106 @@ fn run_spawn_single_tool(
     result_rx.recv().expect("tool did not deliver a result")
 }
 
+/// A dispatched call's context, built the way `ToolContextSeed::for_call` builds
+/// one, plus the pieces a test needs to observe its cancellation.
+struct CancelCtx {
+    ctx: ToolContext,
+    /// The dispatcher's side of the call's signal.
+    handle: crate::tools::cancel::CancelHandle,
+    /// A CLONE of the call's receiver, for assertions made after the call
+    /// finished. It never competes with the tool for a wakeup: the tests that
+    /// use it either assert that nothing was ever sent, or drive a tool that
+    /// does not read its own signal.
+    probe: crossbeam_channel::Receiver<()>,
+    cmd_tx: crossbeam_channel::Sender<SessionCommand>,
+}
+
+fn spawn_test_ctx_with_cancel() -> CancelCtx {
+    let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded::<SessionCommand>();
+    let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded::<DaemonCommand>();
+    drop(daemon_rx);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = Arc::new(Store::from_db(
+        redb::Database::create(dir.path().join("test.redb")).expect("Database"),
+    ));
+    let (signal, handle) = crate::tools::cancel::cancel_pair();
+    let probe = signal.receiver().clone();
+    let mut ctx = ToolContext::new(1, db, daemon_tx);
+    ctx.cancel = Some(signal);
+    CancelCtx {
+        ctx,
+        handle,
+        probe,
+        cmd_tx,
+    }
+}
+
+/// A tool that waits on ITS OWN call's cancel signal and reports when the signal
+/// wakes it.
+///
+/// This is the shape a subprocess tool has: blocked in a wait that only the
+/// dispatcher's wakeup can end. The wakeup is reported on a channel because the
+/// tool's return value is discarded — once the wait loop has delivered its
+/// outcome, the execution thread's result has nowhere to go.
+struct CancelWatchingTool {
+    woke: crossbeam_channel::Sender<()>,
+}
+
+impl Tool for CancelWatchingTool {
+    type Args = serde_json::Value;
+    type Return = String;
+    type Error = ToolExecError;
+
+    fn name(&self) -> &'static str {
+        "_test_cancel_watch"
+    }
+    fn group(&self) -> &'static str {
+        "test"
+    }
+    fn description(&self) -> &'static str {
+        "test tool that waits for its call's cancel signal"
+    }
+    fn describe_invocation(&self, _args: &Self::Args) -> String {
+        self.description().to_string()
+    }
+    fn return_string(ret: &Self::Return) -> String {
+        ret.clone()
+    }
+    fn schema(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn execute(
+        &self,
+        _args: Self::Args,
+        _xc: Option<&ServiceCredential>,
+        _working_dir: Option<&Path>,
+        _ctx: Option<&ToolContext>,
+    ) -> Result<Self::Return, Self::Error> {
+        Ok("ignored".into())
+    }
+    fn execute_streaming(
+        &self,
+        _args: Self::Args,
+        _xc: Option<&ServiceCredential>,
+        _working_dir: Option<&Path>,
+        _output_tx: crossbeam_channel::Sender<Vec<u8>>,
+        ctx: Option<&ToolContext>,
+    ) -> Result<Self::Return, Self::Error> {
+        let signal = ctx
+            .and_then(|c| c.cancel.as_ref())
+            .expect("a dispatched call carries its cancel signal");
+        match signal.receiver().recv() {
+            Ok(()) => {
+                let _ = self.woke.send(());
+                Ok("cancel observed".into())
+            }
+            // A disconnected signal is not a cancel (see `tools::cancel`), so
+            // this is a failure of the wiring, not a stop.
+            Err(e) => Err(ToolExecError(format!("cancel signal disconnected: {e}"))),
+        }
+    }
+}
+
 fn setup_build_system_content_session() -> (SessionState, Arc<ToolRegistry>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("AGENTS.md"), "Project rules").unwrap();

@@ -1,7 +1,9 @@
 use super::{
-    SHELL_DEFAULT_TIMEOUT_MS, Tool, ToolExecError,
+    Tool, ToolExecError,
     context::ToolContext,
-    shell_util::{format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog},
+    shell_util::{
+        ShellRun, format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog,
+    },
 };
 use choreo_keystore::ServiceCredential;
 use crossbeam_channel;
@@ -62,9 +64,13 @@ impl Tool for FishShell {
         args: Self::Args,
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
-        _ctx: Option<&ToolContext>,
+        ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
-        execute_fish_tool(&args, working_dir)
+        execute_fish_with(
+            &args,
+            working_dir,
+            ShellRun::from_context(ctx, args.timeout),
+        )
     }
 
     fn execute_streaming(
@@ -73,10 +79,10 @@ impl Tool for FishShell {
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
         output_tx: crossbeam_channel::Sender<Vec<u8>>,
-        _ctx: Option<&ToolContext>,
+        ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let command = &args.command;
-        let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
+        let run = ShellRun::from_context(ctx, args.timeout);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = std::process::Command::new("fish");
@@ -85,7 +91,7 @@ impl Tool for FishShell {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
-        run_shell_streaming(&mut cmd, command, timeout_ms, output_tx)
+        run_shell_streaming(&mut cmd, command, run.budget, run.cancel, output_tx)
     }
 
     fn return_string(ret: &Self::Return) -> String {
@@ -95,16 +101,33 @@ impl Tool for FishShell {
 
 /// Run a command in `fish` and return its output.
 ///
+/// A convenience entry point for callers with no dispatcher behind them: no
+/// cancel signal, and the budget is the model's own `timeout` argument. The
+/// tool's `execute` uses `execute_fish_with` with the call's context.
+///
 /// # Errors
 ///
-/// Returns Err if fish cannot be spawned, the command times out, or the
-/// command exits non-zero.
+/// Returns Err if fish cannot be spawned, the command is stopped (timed out or
+/// cancelled), or the command exits non-zero.
 pub fn execute_fish_tool(
     args: &FishArgs,
     working_dir: Option<&Path>,
 ) -> Result<String, ToolExecError> {
+    execute_fish_with(args, working_dir, ShellRun::direct(args.timeout))
+}
+
+/// Run a command in `fish` under the given budget and cancel signal.
+///
+/// # Errors
+///
+/// Returns Err if fish cannot be spawned, the command is stopped, or the command
+/// exits non-zero.
+fn execute_fish_with(
+    args: &FishArgs,
+    working_dir: Option<&Path>,
+    run: ShellRun<'_>,
+) -> Result<String, ToolExecError> {
     let command = &args.command;
-    let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
 
     let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
@@ -114,10 +137,13 @@ pub fn execute_fish_tool(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let (output, was_killed) = spawn_with_watchdog(&mut cmd, timeout_ms)?;
+    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget, run.cancel)?;
 
     Ok(format_shell_output(
-        command, &output, timeout_ms, was_killed,
+        command,
+        &output,
+        run.budget_millis(),
+        stop,
     ))
 }
 

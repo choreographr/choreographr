@@ -141,11 +141,13 @@ pub(crate) const STREAMING_CHANNEL_CAPACITY: usize = 64;
 /// Default wall-clock budget for a shell-group tool that requests no `timeout`,
 /// in milliseconds.
 ///
-/// The model-facing `timeout` argument (milliseconds) overrides it. Both the
-/// shell tools' own watchdog and the dispatcher's budget table
-/// (`requests::tool_execution::tool_budget`) read this constant, so the inner
-/// kill and the outer deadline cannot disagree about how long a shell command
-/// may run.
+/// The model-facing `timeout` argument (milliseconds) overrides it. The shell
+/// tools reach it through `shell_util::ShellRun`, which takes the dispatcher's
+/// resolved budget when a call has one and falls back to this value otherwise;
+/// the dispatcher's own budget table
+/// (`requests::tool_execution::tool_budget`) uses it as the shell default, so the
+/// inner kill and the outer deadline cannot disagree about how long a shell
+/// command may run.
 pub(crate) const SHELL_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 /// Tool arguments for tools that take no parameters.

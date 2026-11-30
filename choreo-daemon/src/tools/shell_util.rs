@@ -10,13 +10,22 @@
 //! and then format the output; nothing in this module spawns, signals, or drains
 //! a child itself.
 //!
+//! `ShellRun` carries the two numbers a shell call runs under — its budget and
+//! its cancel signal — resolved once per call from the tool's context
+//! ([`context::ToolContext`](super::context::ToolContext)), so all five shell
+//! tools (buffered and streaming) agree on both. The policy is the same
+//! everywhere: `SIGTERM` with a one-second grace on a cancel, `SIGKILL` at once
+//! on an expired deadline.
+//!
 //! [`RecordFraming`] is the bridge between the two halves: it is derived from the
 //! *shell record's* own framing (`$ {cmd}` header, exit-code footer, truncation
 //! markers) and handed to [`child`](super::child) so the streamed budget excludes
 //! exactly the bytes the record will add.
 
+use super::cancel::CancelSignal;
 use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
-use super::{ToolExecError, finish_tool_output_sanitized};
+use super::context::ToolContext;
+use super::{SHELL_DEFAULT_TIMEOUT_MS, ToolExecError, finish_tool_output_sanitized};
 use choreo_sanitize::TRUNCATION_SUFFIX;
 use crossbeam_channel;
 use std::{
@@ -24,6 +33,78 @@ use std::{
     process::{Command, Output},
     time::Duration,
 };
+
+/// How long a cancelled shell command's process group gets between `SIGTERM`
+/// and the `SIGKILL` that follows it.
+///
+/// Short on purpose: Esc must still feel immediate, while a command that handles
+/// `SIGTERM` — or a wrapper that forwards it — gets a moment to flush and drop
+/// its lock files. A command that ignores the signal is killed a second later.
+/// The deadline path stays hard: a command that already overran its budget has
+/// nothing left to be polite about.
+const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+/// How one shell call runs: the budget its watchdog arms from, and the call's
+/// cancel signal.
+///
+/// Both are resolved once per call from the [`ToolContext`], so the five shell
+/// tools cannot drift on either. The dispatcher's budget is authoritative when a
+/// context is present: it was derived from the same model-facing `timeout`
+/// argument (see `requests::tool_execution::tool_budget`), so the dispatcher's
+/// outer wait and the tool's own watchdog read one number. A direct call with no
+/// dispatcher behind it — the `execute_*_tool` convenience entry points, tests —
+/// falls back to that argument, and to the shared shell default when it is
+/// absent.
+///
+/// A plain pair of `Copy` values — a budget and a borrowed signal — so it can be
+/// handed to each helper without threading two parameters through every
+/// signature.
+#[derive(Clone, Copy)]
+pub(crate) struct ShellRun<'a> {
+    /// How long the child may run before its deadline kill.
+    pub(crate) budget: Duration,
+    /// The call's cancel signal, borrowed from its context. `None` for direct
+    /// and test calls, which nothing can cancel.
+    pub(crate) cancel: Option<&'a CancelSignal>,
+}
+
+impl<'a> ShellRun<'a> {
+    /// Resolve a dispatched call's budget and signal from its context.
+    pub(crate) fn from_context(ctx: Option<&'a ToolContext>, timeout_ms: Option<u64>) -> Self {
+        Self {
+            budget: ctx
+                .and_then(|c| c.budget)
+                .unwrap_or_else(|| Self::requested_budget(timeout_ms)),
+            cancel: ctx.and_then(|c| c.cancel.as_ref()),
+        }
+    }
+
+    /// A call with no dispatcher behind it: nothing can cancel it, and its
+    /// budget is the model's own `timeout` argument.
+    pub(crate) fn direct(timeout_ms: Option<u64>) -> Self {
+        Self {
+            budget: Self::requested_budget(timeout_ms),
+            cancel: None,
+        }
+    }
+
+    /// The budget a caller asked for, defaulting to the shared shell budget.
+    fn requested_budget(timeout_ms: Option<u64>) -> Duration {
+        Duration::from_millis(timeout_ms.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS))
+    }
+
+    /// The budget in whole milliseconds — the unit the shell record's timeout
+    /// line is rendered in.
+    pub(crate) fn budget_millis(&self) -> u64 {
+        budget_millis(self.budget)
+    }
+}
+
+/// The budget in whole milliseconds, saturating rather than truncating: a
+/// budget beyond `u64::MAX` milliseconds is not worth a lossy label.
+fn budget_millis(budget: Duration) -> u64 {
+    u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)
+}
 
 /// Candidate file names PATH lookup would consider for `name`.
 ///
@@ -142,32 +223,31 @@ impl RecordFraming {
     }
 }
 
-/// Spawn the command, run its watchdog budget, and return the process output
-/// along with a flag indicating whether the budget's kill landed.
+/// Spawn the command, run it under its budget, and return the process output
+/// along with why it stopped (`None` = it exited on its own).
 ///
 /// The process side is [`run_child`]'s: child hardening, process-tree isolation
 /// (a pidfd on Linux, a Job Object on Windows), and bounded drains, so a
-/// surviving grandchild cannot hang the tool past the budget. `was_killed` is
-/// true only when the timeout's signal actually landed — a command that finished
-/// in the same instant keeps its real result.
+/// surviving grandchild cannot hang the tool past the budget. The stop is only
+/// reported when a signal actually landed — a command that finished in the same
+/// instant keeps its real result.
 ///
-/// `KillPolicy::hard` and no cancel signal are the caller contract until the
-/// dispatcher wires one up: a shell tool has nothing to flush on a cancel that a
-/// deadline kill does not cover, and the model-facing `timeout` argument *is* the
-/// budget.
+/// A cancel reaches the whole tree through [`SHELL_CANCEL_GRACE`] (`SIGTERM`,
+/// then `SIGKILL`), so a command may flush and clean up before it dies; an
+/// expired deadline kills at once.
 pub(crate) fn spawn_with_watchdog(
     cmd: &mut Command,
-    timeout_ms: u64,
-) -> Result<(Output, bool), ToolExecError> {
-    let (output, stop) = run_child(SpawnSpec {
+    budget: Duration,
+    cancel: Option<&CancelSignal>,
+) -> Result<(Output, Option<Stop>), ToolExecError> {
+    run_child(SpawnSpec {
         cmd,
-        budget: Duration::from_millis(timeout_ms),
-        cancel: None,
-        kill: KillPolicy::hard(),
+        budget,
+        cancel,
+        kill: KillPolicy::cancellable(SHELL_CANCEL_GRACE),
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
-    })?;
-    Ok((output, matches!(stop, Some(Stop::TimedOut))))
+    })
 }
 
 /// Spawn the command with piped stdout/stderr and stream their lines through
@@ -190,7 +270,7 @@ pub(crate) fn spawn_with_watchdog(
 /// computes it via [`RecordFraming::shell`]; direct callers that format the output
 /// themselves pass [`RecordFraming::none`].
 ///
-/// A stop (a deadline here, a cancel once the dispatcher wires one) unwedges the
+/// A stop — an expired deadline or the call's cancel signal — unwedges the
 /// merger through its abort channel, so a stalled subscriber can never wedge the
 /// tool past it.
 ///
@@ -200,15 +280,16 @@ pub(crate) fn spawn_with_watchdog(
 /// waiting for it fails.
 pub fn spawn_with_streaming(
     cmd: &mut Command,
-    timeout_ms: u64,
+    budget: Duration,
+    cancel: Option<&CancelSignal>,
     framing: RecordFraming,
     output_tx: crossbeam_channel::Sender<Vec<u8>>,
 ) -> Result<(Output, Option<Stop>), ToolExecError> {
     run_child(SpawnSpec {
         cmd,
-        budget: Duration::from_millis(timeout_ms),
-        cancel: None,
-        kill: KillPolicy::hard(),
+        budget,
+        cancel,
+        kill: KillPolicy::cancellable(SHELL_CANCEL_GRACE),
         output: OutputMode::Streamed(output_tx),
         framing,
     })
@@ -254,7 +335,8 @@ fn shell_output_framing_reservation(display_cmd: &str) -> usize {
 pub fn run_shell_streaming(
     cmd: &mut Command,
     display_cmd: &str,
-    timeout_ms: u64,
+    budget: Duration,
+    cancel: Option<&CancelSignal>,
     output_tx: crossbeam_channel::Sender<Vec<u8>>,
 ) -> Result<String, ToolExecError> {
     // `RecordFraming::shell` derives the reservation from the SAME display command
@@ -262,15 +344,16 @@ pub fn run_shell_streaming(
     // cannot drift.
     let (output, stop) = spawn_with_streaming(
         cmd,
-        timeout_ms,
+        budget,
+        cancel,
         RecordFraming::shell(display_cmd),
         output_tx,
     )?;
     Ok(format_shell_output(
         display_cmd,
         &output,
-        timeout_ms,
-        matches!(stop, Some(Stop::TimedOut)),
+        budget_millis(budget),
+        stop,
     ))
 }
 
@@ -282,19 +365,36 @@ pub fn run_shell_streaming(
 /// `record_tool_completion`, which re-applies the cap after `sanitize_transcript`
 /// (escaping expands Cf chars, so a raw near-cap body could otherwise push past
 /// the budget and lose its tail).
+///
+/// A stopped command's captured output is discarded in favour of the stop
+/// marker: the tool is the only layer that knows the child died from a signal
+/// rather than on its own, and a half-written line from a killed process would
+/// otherwise read as output that succeeded. `Finished` is not a stop trigger, so
+/// it renders like a normal exit.
 pub(crate) fn format_shell_output(
     display_cmd: &str,
     output: &Output,
     timeout_ms: u64,
-    was_killed: bool,
+    stop: Option<Stop>,
 ) -> String {
-    if was_killed {
-        return finish_tool_output_sanitized(
-            &format!("$ {display_cmd}"),
-            Some(format!(
-                "\n[command timed out after {timeout_ms}ms]\n\nExit code: -1"
-            )),
-        );
+    match stop {
+        // The timeout text is a stable part of the record: clients and tests
+        // match on it, so its wording and byte layout do not change.
+        Some(Stop::TimedOut) => {
+            return finish_tool_output_sanitized(
+                &format!("$ {display_cmd}"),
+                Some(format!(
+                    "\n[command timed out after {timeout_ms}ms]\n\nExit code: -1"
+                )),
+            );
+        }
+        Some(Stop::Cancelled) => {
+            return finish_tool_output_sanitized(
+                &format!("$ {display_cmd}"),
+                Some("\n[command cancelled]\n\nExit code: -1".to_string()),
+            );
+        }
+        None | Some(Stop::Finished) => {}
     }
     // The streaming path folds stderr into `output.stdout` (see
     // `spawn_with_streaming`), so no copy is needed there; the buffered path
@@ -316,7 +416,24 @@ pub(crate) fn format_shell_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::cancel::cancel_pair;
     use std::os::unix::process::ExitStatusExt;
+
+    /// A `ToolContext` whose database is a throwaway temp file: the shell tools
+    /// read only `budget` and `cancel` from it, so nothing else matters here.
+    fn test_context(budget: Option<Duration>, cancel: Option<CancelSignal>) -> ToolContext {
+        let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded();
+        // Dropped on purpose: no shell path sends on the daemon channel.
+        drop(daemon_rx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = std::sync::Arc::new(crate::db::Store::from_db(
+            redb::Database::create(dir.path().join("test.redb")).expect("Database"),
+        ));
+        let mut ctx = ToolContext::new(1, db, daemon_tx);
+        ctx.budget = budget;
+        ctx.cancel = cancel;
+        ctx
+    }
 
     #[test]
     fn executable_candidate_names_unix_is_exact() {
@@ -355,45 +472,105 @@ mod tests {
         );
     }
 
-    #[test]
-    fn format_shell_output_was_killed_shows_timeout() {
-        let output = Output {
-            stdout: b"some output".to_vec(),
-            stderr: b"".to_vec(),
-            status: std::process::ExitStatus::from_raw(0),
-        };
-        let result = format_shell_output("sleep 10", &output, 5000, true);
-        assert!(result.contains("timed out after 5000ms"));
-        assert!(result.contains("Exit code: -1"));
+    /// A command's output as the shell tools hand it to `format_shell_output`.
+    fn shell_output(stdout: &[u8], stderr: &[u8], status: std::process::ExitStatus) -> Output {
+        Output {
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+            status,
+        }
     }
 
     #[test]
-    fn format_shell_output_not_killed_shows_exit_code() {
-        let output = Output {
-            stdout: b"hello\nworld".to_vec(),
-            stderr: b"".to_vec(),
-            status: std::process::ExitStatus::from_raw(0),
-        };
-        let result = format_shell_output("echo hello", &output, 5000, false);
-        assert!(!result.contains("timed out"));
-        assert!(result.contains("hello"));
-        assert!(result.contains("world"));
-        assert!(result.contains("Exit code: 0"));
+    fn format_shell_output_timed_out_is_the_pinned_timeout_record() {
+        // Byte-identical to the record the timeout has always produced: the
+        // captured partial output is dropped, the marker names the budget, and
+        // the exit code is the sentinel -1. Clients and tests match on this
+        // text, so it must not drift.
+        let output = shell_output(b"some output", b"", std::process::ExitStatus::from_raw(0));
+        assert_eq!(
+            format_shell_output("sleep 10", &output, 5000, Some(Stop::TimedOut)),
+            "$ sleep 10\n\n[command timed out after 5000ms]\n\nExit code: -1",
+        );
+    }
+
+    #[test]
+    fn format_shell_output_cancelled_renders_the_cancel_record() {
+        // Same shape as the timeout record — the stop marker is the whole
+        // result, because a killed command's captured bytes are a half-written
+        // line that would otherwise read as output that succeeded.
+        let output = shell_output(
+            b"some output",
+            b"",
+            std::process::ExitStatus::from_raw(1 << 8),
+        );
+        assert_eq!(
+            format_shell_output("sleep 10", &output, 5000, Some(Stop::Cancelled)),
+            "$ sleep 10\n\n[command cancelled]\n\nExit code: -1",
+        );
+    }
+
+    #[test]
+    fn format_shell_output_finished_shows_exit_code() {
+        // No stop trigger (and `Finished`, which is never a trigger) renders the
+        // command's real body and exit code.
+        for stop in [None, Some(Stop::Finished)] {
+            let output = shell_output(b"hello\nworld", b"", std::process::ExitStatus::from_raw(0));
+            let result = format_shell_output("echo hello", &output, 5000, stop);
+            assert!(!result.contains("timed out"), "{result}");
+            assert!(!result.contains("cancelled"), "{result}");
+            assert!(result.contains("hello"), "{result}");
+            assert!(result.contains("world"), "{result}");
+            assert!(result.contains("Exit code: 0"), "{result}");
+        }
     }
 
     #[test]
     fn format_shell_output_includes_stderr() {
         // On Linux, the raw status encodes the exit code in bits 8-15.
         // `from_raw(1 << 8)` means exit code 1 (normal exit).
-        let output = Output {
-            stdout: b"stdout".to_vec(),
-            stderr: b"stderr".to_vec(),
-            status: std::process::ExitStatus::from_raw(1 << 8),
-        };
-        let result = format_shell_output("cmd", &output, 1000, false);
+        let output = shell_output(
+            b"stdout",
+            b"stderr",
+            std::process::ExitStatus::from_raw(1 << 8),
+        );
+        let result = format_shell_output("cmd", &output, 1000, None);
         assert!(result.contains("stdout"));
         assert!(result.contains("stderr"));
         assert!(result.contains("Exit code: 1"));
+    }
+
+    #[test]
+    fn shell_run_takes_the_budget_and_signal_from_the_context() {
+        // The dispatcher resolved the budget from the same `timeout` argument
+        // and owns the call's cancel pair, so its numbers are authoritative —
+        // the tool must not re-derive either one.
+        let (signal, handle) = cancel_pair();
+        let ctx = test_context(Some(Duration::from_secs(90)), Some(signal));
+        let run = ShellRun::from_context(Some(&ctx), Some(5_000));
+
+        assert_eq!(run.budget, Duration::from_secs(90));
+        assert_eq!(run.budget_millis(), 90_000);
+        let cancel = run.cancel.expect("a dispatched call carries its signal");
+        // The signal is the one the dispatcher's handle fires — not a copy.
+        handle.send();
+        assert_eq!(cancel.receiver().try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn shell_run_without_a_context_uses_the_requested_timeout() {
+        // Direct calls (the `execute_*_tool` entry points, tests) have no
+        // dispatcher: the model's own `timeout` argument is the budget, and
+        // nothing can cancel them.
+        let requested = ShellRun::from_context(None, Some(2_500));
+        assert_eq!(requested.budget, Duration::from_millis(2_500));
+        assert!(requested.cancel.is_none());
+
+        let defaulted = ShellRun::direct(None);
+        assert_eq!(
+            defaulted.budget,
+            Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
+        );
     }
 
     #[test]

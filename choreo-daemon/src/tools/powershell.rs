@@ -1,7 +1,9 @@
 use super::{
-    SHELL_DEFAULT_TIMEOUT_MS, Tool, ToolExecError,
+    Tool, ToolExecError,
     context::ToolContext,
-    shell_util::{format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog},
+    shell_util::{
+        ShellRun, format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog,
+    },
 };
 use base64::Engine as _;
 use choreo_keystore::ServiceCredential;
@@ -107,9 +109,13 @@ impl Tool for PowerShell {
         args: Self::Args,
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
-        _ctx: Option<&ToolContext>,
+        ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
-        execute_ps_tool(&args, working_dir)
+        execute_ps_with(
+            &args,
+            working_dir,
+            ShellRun::from_context(ctx, args.timeout),
+        )
     }
 
     fn execute_streaming(
@@ -118,14 +124,14 @@ impl Tool for PowerShell {
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
         output_tx: crossbeam_channel::Sender<Vec<u8>>,
-        _ctx: Option<&ToolContext>,
+        ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let command = &args.command;
-        let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
+        let run = ShellRun::from_context(ctx, args.timeout);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = build_ps_command(args.shell, command, &resolved);
-        run_shell_streaming(&mut cmd, command, timeout_ms, output_tx)
+        run_shell_streaming(&mut cmd, command, run.budget, run.cancel, output_tx)
     }
 
     fn return_string(ret: &Self::Return) -> String {
@@ -182,28 +188,36 @@ pub(crate) fn build_ps_command(
 }
 
 pub fn execute_ps_tool(args: &PsArgs, working_dir: Option<&Path>) -> Result<String, ToolExecError> {
+    execute_ps_with(args, working_dir, ShellRun::direct(args.timeout))
+}
+
+/// Run a command under `args.shell` with the given budget and cancel signal.
+///
+/// # Errors
+///
+/// Returns Err if PowerShell cannot be spawned, the command is stopped, or the
+/// command exits non-zero.
+fn execute_ps_with(
+    args: &PsArgs,
+    working_dir: Option<&Path>,
+    run: ShellRun<'_>,
+) -> Result<String, ToolExecError> {
     let command = &args.command;
-    // The shell tool's own timeout (default 30s) governs execution; the
-    // dispatcher's budget table derives the same number from the same argument
-    // (see `SHELL_DEFAULT_TIMEOUT_MS`), and its outer wait is that budget plus
-    // teardown grace.
-    let timeout_ms = args.timeout.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS);
+    let budget_ms = run.budget_millis();
 
     let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
     tracing::debug!(
         shell = ?args.shell,
-        timeout_ms,
+        budget_ms,
         workdir = %resolved.display(),
         "executing powershell tool"
     );
 
     let mut cmd = build_ps_command(args.shell, command, &resolved);
 
-    let (output, was_killed) = spawn_with_watchdog(&mut cmd, timeout_ms)?;
+    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget, run.cancel)?;
 
-    Ok(format_shell_output(
-        command, &output, timeout_ms, was_killed,
-    ))
+    Ok(format_shell_output(command, &output, budget_ms, stop))
 }
 
 #[cfg(test)]

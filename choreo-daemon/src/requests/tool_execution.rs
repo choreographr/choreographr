@@ -1,6 +1,7 @@
 //! Tool-dispatch and execution machinery for one agent-loop turn: channel
-//! wiring, per-tool timeout resolution, the wait loops, the streaming
-//! forwarder, and per-tool result recording — shared by the serial
+//! wiring, per-tool timeout resolution, the wait loops (which also fire each
+//! call's cancel signal so the tool can stop the child it spawned), the
+//! streaming forwarder, and per-tool result recording — shared by the serial
 //! (`execute_tool_with_timeout`) and concurrent (`spawn_single_tool`) paths.
 //!
 //! The system-prompt / tool-result side-effect helpers (`build_system_content`,
@@ -450,9 +451,10 @@ pub(crate) struct SpawnToolArgs {
     pub(crate) working_dir: Option<PathBuf>,
     pub(crate) ctx: ToolContext,
     /// Sending side of this call's cancel signal. It travels to the wait-loop
-    /// thread and is held there for the call's lifetime, because that thread is
-    /// the one that decides the call must stop; dropping it early would only
-    /// disconnect the signal.
+    /// thread and is fired there when that thread decides the call must stop
+    /// (a collector kill or an expired deadline) — that thread is the one that
+    /// knows the stop, and dropping the handle early would only disconnect the
+    /// signal.
     pub(crate) cancel: CancelHandle,
     pub(crate) invocation_description: String,
     /// Dispatch-time instant, threaded through the wait-loop thread onto the
@@ -478,7 +480,8 @@ pub(crate) struct CallInfo {
     pub(crate) started_at: Instant,
     /// Collector-side sender of the per-tool kill channel.  Held for the
     /// whole batch drain and sent to on cancel, so a still-running wait-loop
-    /// stops its forwarder, sets the cooperative `ToolContext.cancelled`
+    /// stops its forwarder, fires the call's cancel signal (which stops the
+    /// child the tool spawned), sets the cooperative `ToolContext.cancelled`
     /// flag, and delivers a "cancelled" result instead of waiting for the
     /// tool to finish.  Dropping this sender (the batch drain ended) is
     /// itself a stop signal to any wait-loop still blocked on the channel.
@@ -748,10 +751,9 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
             Deadline,
         }
 
-        // The call's cancel sender lives with this wait: this thread owns the
+        // The call's cancel sender fires from this wait: this thread owns the
         // call for as long as it can be stopped, so the signal stays connected
         // here rather than being dropped before the tool has finished.
-        let _cancel_handle = cancel;
 
         // Dispatch-time instant captured by the caller (not when this thread
         // happened to start), carried on the handle so the collector can log
@@ -802,8 +804,10 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
                 // the same instant is still a real result — drain it
                 // (non-blocking) before reporting the timeout, closing the
                 // finish-vs-deadline race as far as a deadline-based wait
-                // can.  The tool is still running past its budget, so flag
-                // its context to let it stop if it can.
+                // can.  The tool is still running past its budget, so fire
+                // its cancel signal (which stops the child it spawned) and
+                // flag its context (which stops a tool that polls).
+                cancel.send();
                 cancel_flag.store(true, Ordering::Relaxed);
                 drain_queued_or_synthesize(
                     &tool_call.name,
@@ -821,17 +825,20 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
             }
             WaitOutcome::Kill => {
                 // The collector killed this wait-loop (or dropped the kill
-                // sender, e.g. the batch drain ended).  Stop the forwarder so
-                // streaming halts promptly, flag the tool so it can stop
-                // early, and deliver a "cancelled" result: the collector's
-                // post-cancel drain always collects this handle, so the
-                // transcript records the cancelled outcome deterministically
-                // (it is never dropped by a race with the placeholder sweep).
-                // The tool's *execution thread* keeps
+                // sender, e.g. the batch drain ended).  Fire this call's own
+                // cancel signal FIRST, so the tool starts killing the child it
+                // spawned while the transcript below settles; then stop the
+                // forwarder so streaming halts promptly, flag the tool so a
+                // polling tool can stop early, and deliver a "cancelled"
+                // result: the collector's post-cancel drain always collects
+                // this handle, so the transcript records the cancelled outcome
+                // deterministically (it is never dropped by a race with the
+                // placeholder sweep).  The tool's *execution thread* keeps
                 // running (Rust threads cannot be interrupted mid-call) but
                 // every channel it would send to — exec, streaming output,
                 // image — has been dropped by this exit, so its late result
                 // is discarded harmlessly.
+                cancel.send();
                 cancel_flag.store(true, Ordering::Relaxed);
                 let _ = kill_tx.send(());
                 let image = image_rx.try_recv().ok();
@@ -1284,11 +1291,10 @@ pub(crate) fn execute_tool_with_timeout(
         // persisted body).
         session.discovered_skills.clone().map(std::sync::Arc::new),
     );
+    // This wait is the call's canceller: holding the handle keeps the signal
+    // connected for as long as the call can be stopped. The flag the stop arms
+    // set is the one the tool sees on its context.
     let (tool_ctx, cancel_handle) = seed.for_call(budget);
-    // The wait below is this call's canceller: holding the handle keeps the
-    // signal connected for as long as the call can be stopped. The flag the
-    // stop arms set is the one the tool sees on its context.
-    let _cancel_handle = cancel_handle;
     let cancel_flag = Arc::clone(&tool_ctx.cancelled);
 
     // Shared channel wiring: forwarding thread + execution thread + the
@@ -1346,6 +1352,12 @@ pub(crate) fn execute_tool_with_timeout(
             // consumed, so without the sticky flag a mid-tool cancel would be
             // silently swallowed.  The tool's context flag is set too, so a
             // tool that checks `ToolContext.cancelled` can stop early.
+            //
+            // The call's own signal is fired FIRST, before the drain: a tool
+            // blocked in a subprocess wait cannot read the flag, so this is
+            // what makes it kill the child it spawned — while the transcript
+            // is still settling.
+            cancel_handle.send();
             cancel_flag.store(true, Ordering::Relaxed);
             drain_queued_or_synthesize(
                 &tool_call.name,
@@ -1363,8 +1375,11 @@ pub(crate) fn execute_tool_with_timeout(
         // instant is still a real result — drain it (non-blocking) before
         // reporting the timeout, closing the finish-vs-deadline race as far
         // as a deadline-based wait can.  The tool is still running past its
-        // budget, so flag its context to let it stop if it can.
+        // budget, so flag its context AND fire its cancel signal, so the child
+        // it spawned dies now rather than whatever the tool's own watchdog
+        // eventually decides.
         recv(crossbeam_channel::after(remaining)) -> _ => {
+            cancel_handle.send();
             cancel_flag.store(true, Ordering::Relaxed);
             drain_queued_or_synthesize(
                 &tool_call.name,
