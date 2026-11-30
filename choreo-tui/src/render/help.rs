@@ -71,7 +71,7 @@ pub(super) fn help_lines(platform: Platform) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
 
     lines.push(Line::from(Span::styled("turn control", heading_style())));
-    lines.push(row("Esc", "stop the running request"));
+    lines.push(row("Esc", "stop the request and the command it runs"));
     lines.push(row(&shortcut("continue", platform), "continue the session"));
     lines.push(row(
         &format!(

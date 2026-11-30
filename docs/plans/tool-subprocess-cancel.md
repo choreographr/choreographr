@@ -1,6 +1,7 @@
 # Plan: terminate a tool's subprocess tree when its request is cancelled
 
-**Status:** proposed — decisions taken, nothing implemented.
+**Status:** implemented on `master` (2026-12-01) — see *Implementation status*
+below for the commits, and *Still open* for the three gaps that remain.
 **Date:** 2026-11-27
 **Supersedes:** `shell-tool-cancel.md` (renamed; the scope grew from the shell
 group to every tool subprocess).
@@ -21,6 +22,35 @@ and `README.md`. **No wire change** — the TUI already sends
 > dispatcher's wait and the tool's watchdog, so "the turn gave up" and "the
 > process died" cannot drift apart, and `PR_SET_PDEATHSIG` gives Unix the orphan
 > protection Windows already has.
+
+## Implementation status
+
+Shipped on `master`, in this order:
+
+- `c3a3fd1e` — give each tool call its own cancel signal and budget
+- `4f85d33a` — run every tool child through one spawn primitive
+- `cee80b64` — stop a cancelled tool's command, not just its wait
+- `cb7e9e31` — bound and cancel the `git push` subprocess
+- `60e675de` — bound and cancel the RISC-V tool's compiler children
+- `0c39430b` — prove a cancelled tool kills its process tree
+- `dceba709` — keep a cancelled tool call cancelled
+
+### Still open
+
+- **A guest's tool call inside the RISC-V VM has no signal of its own.** It runs
+  inline in the dispatching call under `ToolContext::for_nested_call`, which
+  shares that call's cooperative `cancelled` flag and budget but hands out no
+  cancel signal — a second receiver would only split the parent's wakeup. A
+  parent cancel therefore reaches a guest's own subprocess only through the
+  budget, not as a cancel.
+- **`run_riscv`'s invocation description spawns `rustfmt` before dispatch.**
+  `describe_invocation` formats the guest source through `VmRun::direct()`, so
+  that one child has neither a budget nor a cancel signal; a cancel during the
+  formatting step is observed only once the call reaches dispatch.
+- **`run_series` steps share the parent call's one cancel signal.** Once it
+  latches, a later step that would spawn a process is refused before it starts,
+  and nothing runs after the cancel — but the aggregate error still reads
+  `step N ('tool') failed: …`, which reports a refusal as a failure.
 
 ---
 
