@@ -782,6 +782,21 @@ fn stopped_message(stop: Option<Stop>, step: &str, budget: Duration) -> Option<S
     }
 }
 
+/// Format `source` with `rustfmt`, falling back to the source as given.
+///
+/// Test-only seam over [`format_rust_source`], compiled under the crate's
+/// `test-utils` feature (the crate's own dev-dependency enables it for test
+/// builds) so it never reaches the published API. The integration suite uses it
+/// because formatting spawns a real `rustfmt`, and AGENTS.md's test discipline
+/// keeps subprocess-spawning tests out of the unit suite — see
+/// `tests/it/tool_subprocess_cancel.rs`.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+#[must_use]
+pub fn format_rust_source_for_test(source: &str) -> String {
+    format_rust_source(source, VmRun::direct())
+}
+
 /// Pipe Rust source through `rustfmt` and return the formatted output.
 ///
 /// Falls back to the original source on **any** failure — `rustfmt` not
@@ -1749,55 +1764,6 @@ pub fn execute_run_riscv_tool(
 mod tests {
     use super::*;
     use choreo_sanitize::TRUNCATION_SUFFIX;
-
-    #[test]
-    fn format_rust_source_returns_input_when_rustfmt_unavailable() {
-        // When rustfmt is not in PATH, the function should return the source
-        // unchanged rather than panicking or erroring.
-        let src = "fn main() { let x = 1; }";
-        let result = format_rust_source(src, VmRun::direct());
-        // The function either formats (rustfmt available) or returns the
-        // original; either way it must not panic and must contain the fn.
-        assert!(result.contains("fn main()"), "must contain fn main()");
-        assert!(!result.is_empty(), "result must not be empty");
-    }
-
-    #[test]
-    fn format_rust_source_formats_when_rustfmt_available() {
-        // Only test actual formatting if rustfmt is installed.
-        let has_rustfmt = Command::new("rustfmt")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !has_rustfmt {
-            return;
-        }
-
-        let src = "fn main(){let x=1;}";
-        let result = format_rust_source(src, VmRun::direct());
-        assert!(result.contains("fn main()"), "must contain fn main()");
-        // If formatting succeeded, there should be spaces around braces.
-        assert!(
-            !result.contains("fn main(){"),
-            "formatted source should not lack spaces: {result}"
-        );
-    }
-
-    #[test]
-    fn format_rust_source_preserves_valid_code() {
-        let has_rustfmt = Command::new("rustfmt")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success());
-        if !has_rustfmt {
-            return;
-        }
-
-        // Already well-formatted code should not be mangled.
-        let src = "fn main() {\n    let x = 1;\n}\n";
-        let result = format_rust_source(src, VmRun::direct());
-        assert_eq!(result, "fn main() {\n    let x = 1;\n}");
-    }
 
     /// The resolver reads both per-call values off the dispatching context: the
     /// budget the dispatcher resolved for THIS call and this call's own cancel

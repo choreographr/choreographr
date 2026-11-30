@@ -85,6 +85,12 @@ pub use crate::tools::git::{
 };
 pub use crate::tools::grep::{GrepArgs, GrepOutputMode, execute_grep_tool};
 pub use crate::tools::nu::{NuArgs, execute_nu_tool};
+// The `rustfmt` seam the integration suite needs (it spawns a real formatter, so
+// its tests belong under `tests/`): compiled only for test builds, like the
+// session-shutdown seam above.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use crate::tools::vm::format_rust_source_for_test;
 // PDF tools — feature-gated (see tools/mod.rs's `mod pdf` comment).
 #[cfg(feature = "pdf")]
 pub use crate::tools::pdf::{

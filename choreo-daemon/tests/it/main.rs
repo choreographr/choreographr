@@ -57,6 +57,7 @@ mod socket_permissions;
 mod spawn_subsession_integration;
 mod store_latch;
 mod stream_integrity;
+mod tool_subprocess_cancel;
 mod vm_integration;
 mod warm;
 mod write_file_integration;
