@@ -407,6 +407,15 @@ pub(crate) fn tool_budget(name: &str, args_json: &str) -> Option<Duration> {
         // `git_diff`, `git_log`, `git_show`, `git_status`) are in-process `gix`
         // calls, which the generic guard covers.
         "git_push" => Some(crate::tools::git::GIT_TIMEOUT),
+        // `run_riscv` builds a guest with a real `rustc` invocation when it is
+        // given inline source, so its budget is that build's deadline. The
+        // constant lives with the tool (`tools::vm::VM_COMPILE_BUDGET`) for the
+        // same reason the git one does: the compiler arms its own watchdog from
+        // it when no dispatcher resolved a budget, so naming it here keeps the
+        // outer wait and the child's deadline equal. The tool's two helper
+        // children (the toolchain probe and `rustfmt`) carry smaller local
+        // bounds of their own; this number is the build's.
+        "run_riscv" => Some(crate::tools::vm::VM_COMPILE_BUDGET),
         // Everything else: the generic guard that stops a hanging tool.
         _ => Some(DEFAULT_TOOL_BUDGET),
     }

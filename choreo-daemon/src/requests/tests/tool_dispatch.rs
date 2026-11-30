@@ -358,6 +358,28 @@ fn determine_tool_timeout_git_push_uses_the_git_budget() {
 }
 
 #[test]
+fn tool_budget_run_riscv_is_the_compile_budget() {
+    // `run_riscv` builds the guest with a real `rustc` invocation, so the budget
+    // it dispatches with IS that child's deadline. Naming the tool's own constant
+    // here is what keeps the outer wait and the compiler from disagreeing.
+    assert_eq!(
+        crate::requests::tool_budget("run_riscv", "{}"),
+        Some(crate::tools::vm::VM_COMPILE_BUDGET),
+        "run_riscv must run under the guest-compile budget",
+    );
+    assert_eq!(
+        determine_tool_timeout("run_riscv", "{}"),
+        Some(crate::tools::vm::VM_COMPILE_BUDGET + TOOL_TIMEOUT_GRACE),
+    );
+    // A stray `timeout` argument must not move it: only the shell group's schema
+    // carries one.
+    assert_eq!(
+        determine_tool_timeout("run_riscv", r#"{"timeout": 1000}"#),
+        Some(crate::tools::vm::VM_COMPILE_BUDGET + TOOL_TIMEOUT_GRACE),
+    );
+}
+
+#[test]
 fn determine_tool_timeout_other_git_tools_keep_the_generic_budget() {
     for name in [
         "git_add",
