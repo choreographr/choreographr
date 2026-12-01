@@ -20,7 +20,6 @@ use choreo_keystore::ServiceCredential;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use tracing::{info, warn};
 
 /// Arguments for `generate_image`.
@@ -123,7 +122,7 @@ impl super::Tool for GenerateImage {
         // completes and its cost is sunk, but the result is discarded
         // instead of being decoded, persisted, and displayed.
         if let Some(ctx) = ctx
-            && ctx.cancelled.load(Ordering::Relaxed)
+            && ctx.is_cancelled()
         {
             warn!("generate_image: session cancelled before sending request");
             return Err(ToolExecError("image generation cancelled".to_string()));
@@ -170,21 +169,22 @@ impl super::Tool for GenerateImage {
         };
 
         // `None` cancel_rx: the blocking client accepts no mid-flight
-        // cancel, and the pre-send flag check below is the authoritative
-        // gate. Post-send abort IS still detected — the flag is re-checked
-        // as soon as the round-trip returns, before any decode/display work
-        // happens on the (possibly money-costing) result.
+        // cancel, and the pre-send cancellation check above is the
+        // authoritative gate. Post-send abort IS still detected — the call's
+        // cancellation state is re-read as soon as the round-trip returns,
+        // before any decode/display work happens on the (possibly
+        // money-costing) result.
         let result = handle
             .client
             .generate_image(&request, None)
             .map_err(|e| ToolExecError(format!("image generation failed: {e}")))?;
 
-        // Post-generation cancel check: the flag is re-tested before the
+        // Post-generation cancel check: the call is asked again before the
         // result is processed. A cancel issued while the (up to 180 s)
         // generation was in flight must not trigger a decode, validation,
         // persistence, or client display of the image — the generation cost
         // is sunk either way, but the downstream pipeline stays silent.
-        if ctx.cancelled.load(Ordering::Relaxed) {
+        if ctx.is_cancelled() {
             warn!(
                 "generate_image: session cancelled while generation was in flight — discarding result"
             );

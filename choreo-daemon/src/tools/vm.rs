@@ -38,16 +38,16 @@
 //! `run_riscv` leaves neither a compiler nor a linker behind.
 //!
 //! The three run **in sequence under one signal**, which is why the cancel has to
-//! be sticky: a wakeup consumed by `rustfmt` is gone for the build. `compile`
-//! re-reads the signal's latch before each child it starts
-//! ([`VmRun::ensure_not_cancelled`]), so a call cancelled while the source was
-//! being formatted never reaches the compiler at all, and every cancel in the
-//! sequence reports the same `compilation was cancelled` text
-//! ([`compilation_cancelled`]) rather than a compile failure the user did not
-//! cause.
+//! be sticky: a wakeup consumed by `rustfmt` is gone for the build. The latch is
+//! re-read before each child starts — [`run_child`]'s pre-spawn gate for the
+//! children themselves, and [`VmRun::ensure_not_cancelled`] at the sequence's
+//! boundaries — so a call cancelled while the source was being formatted never
+//! reaches the compiler at all, and every cancel in the sequence reports the same
+//! `compilation was cancelled` text ([`compilation_cancelled`]) rather than a
+//! compile failure the user did not cause.
 
 use super::cancel::CancelSignal;
-use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
+use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, clamp_to_remaining, run_child};
 use super::shell_util::RecordFraming;
 use crate::tools::{
     MAX_TOOL_OUTPUT_BYTES, Tool, ToolExecError, ToolOutput, ToolRegistry, context::ToolContext,
@@ -737,15 +737,19 @@ const VM_CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// Resolved once per call from the dispatching [`ToolContext`], so the build
 /// reads the same number the dispatcher's outer wait counts down from: that
 /// budget comes from `requests::tool_execution::tool_budget`, which is
-/// [`VM_COMPILE_BUDGET`] for `run_riscv`. A direct call with no dispatcher behind
-/// it — [`execute_run_riscv_tool`], the invocation description, tests — has no
-/// signal and keeps the same ceiling.
+/// [`VM_COMPILE_BUDGET`] for `run_riscv`. It is the *call's* budget, so the build
+/// is armed with the smaller of it and the time the call has left (see
+/// [`clamp_to_remaining`]) — the formatter and the toolchain probe run first, and
+/// the build gets what they did not spend. A direct call with no dispatcher
+/// behind it — [`execute_run_riscv_tool`], the invocation description, tests — has
+/// no signal and keeps the same ceiling.
 ///
 /// The two helper bounds ([`RUSTC_PROBE_BUDGET`], [`RUSTFMT_BUDGET`]) are local
-/// to this module rather than taken from here: the call's budget covers the build
-/// the tool exists to run, and a helper that hangs must not be able to spend it.
-/// What bounds the three together is the dispatcher's outer wait, whose expiry
-/// fires this call's cancel signal into whichever child is running at the time.
+/// to this module rather than taken from here: a helper that hangs must not be
+/// able to spend the whole build budget. What bounds the three together is the
+/// call's deadline, which the build is clamped to, and the dispatcher's outer
+/// wait, whose expiry fires this call's cancel signal into whichever child is
+/// running at the time.
 #[derive(Clone, Copy)]
 pub(crate) struct VmRun<'a> {
     /// How long the guest build may run before its deadline kill.
@@ -759,8 +763,9 @@ impl<'a> VmRun<'a> {
     /// Resolve a dispatched call's budget and signal from its context (`None`
     /// for a direct call, which has neither).
     pub(crate) fn from_context(ctx: Option<&'a ToolContext>) -> Self {
+        let ceiling = ctx.and_then(|c| c.budget).unwrap_or(VM_COMPILE_BUDGET);
         Self {
-            budget: ctx.and_then(|c| c.budget).unwrap_or(VM_COMPILE_BUDGET),
+            budget: clamp_to_remaining(ceiling, ctx.and_then(ToolContext::remaining)),
             cancel: ctx.and_then(|c| c.cancel.as_ref()),
         }
     }
@@ -939,9 +944,11 @@ struct ChoreographrSyscall {
     /// The dispatching call's context, derived once by
     /// [`ToolContext::for_nested_call`](crate::tools::context::ToolContext::for_nested_call)
     /// because a guest's tool call runs inline in the tool call that started the
-    /// VM. It shares that call's cooperative cancel flag and budget, and owns no
-    /// cancel signal of its own: the nested work cannot be cancelled
-    /// separately from the VM it runs in.
+    /// VM. It shares that call's cooperative cancel flag, budget and deadline,
+    /// and carries a latched-only copy of its cancel signal — so a guest child
+    /// refuses to start once the parent is cancelled, while a guest child already
+    /// running is bounded only by the budget: the copy has no wakeup, because a
+    /// second receiver would split the parent's.
     ctx: Option<crate::tools::context::ToolContext>,
     /// Shared byte budget for guest WRITE output (accumulated and streamed
     /// copies both draw from it). Keeps the first [`MAX_TOOL_OUTPUT_BYTES`]
@@ -1229,11 +1236,14 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
     let (version, probe_stop) = match run_child(SpawnSpec {
         cmd: &mut probe,
         budget: RUSTC_PROBE_BUDGET,
-        // A `--version` probe has nothing to flush and never reads the call's
-        // signal: a cancel is observed by the build, which is the step that can
-        // actually be slow. What the latch still does is keep the probe from
-        // starting at all once the call is cancelled.
-        cancel: None,
+        // The probe carries the call's signal, so a cancel that lands while it
+        // runs kills this throwaway child at once — its policy is hard on both
+        // triggers — instead of letting it sit out its ceiling while the user
+        // waits for the call to end. The `ensure_not_cancelled` gate after it
+        // keeps the sequence gated at every boundary: an earlier step may have
+        // consumed the call's one wakeup, and only the latch can tell the next
+        // step that the call is over.
+        cancel: run.cancel,
         kill: KillPolicy::hard(),
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
@@ -1254,16 +1264,24 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
     if let Some(message) =
         stopped_message(probe_stop, "rustc +stable --version", RUSTC_PROBE_BUDGET)
     {
-        return Err(message);
+        // A cancel that landed on the probe is the CALL being cancelled, not a
+        // helper failing, so it is reported with the wording every other step of
+        // the sequence uses. A timeout keeps naming the helper: a toolchain check
+        // that hangs is a different problem from one the user stopped.
+        return Err(match probe_stop {
+            Some(Stop::Cancelled) => compilation_cancelled(run),
+            _ => message,
+        });
     }
     if !version.status.success() {
         let stderr = String::from_utf8_lossy_owned(version.stderr);
         return Err(format!("rustc +stable check failed: {stderr}"));
     }
 
-    // The probe is bounded by its own ceiling and carries no signal, so a cancel
-    // that landed while it ran is observed here. The build is the child that would
-    // spend the call's budget, so it is the one this gate has to stop.
+    // The formatter ran first and may have consumed the call's one wakeup, which
+    // leaves an empty queue and a set latch — so the build is refused here rather
+    // than started on a cancelled call. The build is also the child that would
+    // spend the rest of the call's budget, so this is the gate that matters most.
     run.ensure_not_cancelled()?;
 
     let dir = tempdir().map_err(|e| format!("failed to create temp dir: {e}"))?;
@@ -1511,9 +1529,10 @@ fn run_riscv_impl(
     // carries the `...[truncated]` marker (see the syscall struct docs).
     let (trunc_tx, trunc_rx) = mpsc::channel::<()>();
     // The VM's syscall owns a context derived from the dispatching call's: a
-    // guest's tool call is part of that call, so it must see the same
-    // cooperative cancel flag and the same budget, and must not hold a second
-    // cancel receiver (that would split the parent's wakeup).
+    // guest's tool call is part of that call, so it must see the same cooperative
+    // cancel flag, budget and deadline, and it must not hold a second cancel
+    // receiver (that would split the parent's wakeup). The latched-only copy it
+    // does get is what lets a guest child refuse to start on a cancelled call.
     let nested_ctx = ctx.map(crate::tools::context::ToolContext::for_nested_call);
     let syscall = ChoreographrSyscall {
         registry,
@@ -1843,6 +1862,7 @@ pub fn execute_run_riscv_tool(
 mod tests {
     use super::*;
     use choreo_sanitize::TRUNCATION_SUFFIX;
+    use std::time::Instant;
 
     /// The resolver reads both per-call values off the dispatching context: the
     /// budget the dispatcher resolved for THIS call and this call's own cancel
@@ -1871,7 +1891,15 @@ mod tests {
         let (ctx, handle) = seed.for_call(Some(call_budget));
 
         let run = VmRun::from_context(Some(&ctx));
-        assert_eq!(run.budget, call_budget, "the dispatched budget must win");
+        // The build is armed with what the call has LEFT, which for a call that
+        // has just been dispatched is its budget minus the microseconds since —
+        // never the compile constant, and never more than the call's own number.
+        assert!(
+            run.budget <= call_budget
+                && run.budget > call_budget.saturating_sub(Duration::from_secs(1)),
+            "the dispatched budget (not the compile constant) must be what the build gets: {:?}",
+            run.budget
+        );
         let signal = run.cancel.expect("a dispatched call carries a signal");
         assert!(signal.receiver().try_recv().is_err());
         handle.send();
@@ -1880,6 +1908,49 @@ mod tests {
             Ok(()),
             "the resolver must carry THIS call's signal"
         );
+    }
+
+    /// The formatter and the toolchain probe run first, so the build is armed with
+    /// what is left of the call's deadline — not a second copy of its whole budget.
+    #[test]
+    fn vm_run_clamps_the_build_to_the_time_the_call_has_left() {
+        let (daemon_tx, _daemon_rx) =
+            crossbeam_channel::unbounded::<crate::daemon::DaemonCommand>();
+        let dir = tempdir().expect("tempdir");
+        let db = Arc::new(crate::db::Store::from_db(
+            redb::Database::create(dir.path().join("vm-clamp.redb")).expect("Database"),
+        ));
+        let seed = crate::tools::context::ToolContextSeed::new(
+            12,
+            db,
+            daemon_tx,
+            &crate::sessions::SessionConfig::default(),
+            None,
+            None,
+        );
+        let (mut ctx, _handle) = seed.for_call(Some(Duration::from_secs(60)));
+
+        // Ten seconds left of a sixty-second call: the build gets those ten.
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+        );
+        let run = VmRun::from_context(Some(&ctx));
+        assert!(
+            run.budget <= Duration::from_secs(10) && run.budget > Duration::from_secs(9),
+            "the build gets what the helpers did not spend: {:?}",
+            run.budget
+        );
+
+        // A spent deadline arms the build with nothing: its timer arm fires at
+        // once rather than compiling for a call that is already out of time.
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(VmRun::from_context(Some(&ctx)).budget, Duration::ZERO);
     }
 
     /// A call with no dispatcher behind it keeps the compile ceiling, and nothing

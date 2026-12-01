@@ -4,14 +4,15 @@
 //! who the caller is, the database and daemon handles, the config a sub-session
 //! inherits — lives in `ToolContextSeed` and is shared by every call of a
 //! session. The per-call state — the cooperative `cancelled` flag, the cancel
-//! signal, and the resolved budget — must never be shared, so it is installed
-//! fresh by `ToolContextSeed::for_call` for each call.
+//! signal, the resolved budget and the deadline it was resolved into — must never
+//! be shared, so it is installed fresh by `ToolContextSeed::for_call` for each
+//! call.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::daemon::DaemonCommand;
 use crate::db::Store;
@@ -72,6 +73,10 @@ impl ToolContextSeed {
     /// another call — in particular a cloned crossbeam receiver splits a single
     /// wakeup between its clones, so a per-batch signal would cancel only one of
     /// two concurrent calls (see the [`cancel`](crate::tools::cancel) module).
+    ///
+    /// The budget becomes the call's **deadline** here and nowhere else: every
+    /// child the call spawns is armed with what is left of it, so a call that runs
+    /// several children in sequence spends one budget rather than one per child.
     #[must_use]
     pub(crate) fn for_call(&self, budget: Option<Duration>) -> (ToolContext, CancelHandle) {
         let (cancel, handle) = cancel_pair();
@@ -88,6 +93,10 @@ impl ToolContextSeed {
             discovered_skills: self.discovered_skills.clone(),
             cancel: Some(cancel),
             budget,
+            // A budget no clock can represent is treated as no deadline: every
+            // real budget is seconds to minutes, and `checked_add` keeps an
+            // out-of-range one from panicking on the way in.
+            deadline: budget.and_then(|budget| Instant::now().checked_add(budget)),
         };
         (ctx, handle)
     }
@@ -148,15 +157,29 @@ pub struct ToolContext {
     /// How long this call may run before it is stopped, as resolved by the
     /// dispatcher's one budget table. `None` for direct and test calls (and for
     /// tools that run unbounded, such as a sub-session's own agent loop).
+    ///
+    /// This is the call's **ceiling**, not a child's allowance: a tool that runs
+    /// several subprocesses measures all of them against this one number and arms
+    /// each child with what [`remaining`](ToolContext::remaining) says is left.
     pub budget: Option<Duration>,
+    /// The instant this call must be finished by — `budget` turned into a point
+    /// on the clock when the dispatcher built the call. `None` for a call with no
+    /// dispatcher behind it (unbounded).
+    ///
+    /// A child's budget is whatever is left of it: the tool's own ceiling for that
+    /// step, clamped to [`remaining`](ToolContext::remaining). Measuring from one
+    /// instant is what keeps a multi-child call inside one budget — `run_riscv`
+    /// formats, probes, then builds, and the build gets what the two helpers did
+    /// not spend.
+    pub deadline: Option<Instant>,
 }
 
 impl ToolContext {
     /// Convenience constructor for tests and simple usage where only the
     /// session ID, database, and daemon channel are needed.
     /// New config fields (`active_tool_groups`, `reasoning_effort`, `selected_model`, `working_dir`, `account_name`)
-    /// default to empty/None, and there is no cancel signal and no budget: a
-    /// direct call has no dispatcher to raise either.
+    /// default to empty/None, and there is no cancel signal, no budget and no
+    /// deadline: a direct call has no dispatcher to raise any of them.
     #[must_use]
     pub fn new(
         session_id: u64,
@@ -176,6 +199,7 @@ impl ToolContext {
             discovered_skills: None,
             cancel: None,
             budget: None,
+            deadline: None,
         }
     }
 
@@ -185,9 +209,16 @@ impl ToolContext {
     ///
     /// It shares the parent's cooperative `cancelled` flag, because a cancel of
     /// the parent must reach work the guest starts, and it inherits the parent's
-    /// budget. It gets no cancel signal of its own: a nested call cannot be
-    /// cancelled independently, and a second receiver would only split the
-    /// parent's wakeup (see the [`cancel`](crate::tools::cancel) module).
+    /// budget **and deadline** — a nested call runs on the parent's clock, so the
+    /// two must agree about how long the parent has left.
+    ///
+    /// Its cancel signal is a [latched-only
+    /// copy](CancelSignal::latched_only) of the parent's: the same latch, so
+    /// [`is_cancelled`](ToolContext::is_cancelled) answers correctly and a nested
+    /// child refuses to start once the parent is cancelled — but no receiver, so
+    /// the parent's single wakeup is not split. A nested child that is already
+    /// running is still bounded only by its budget: a latch answers questions and
+    /// cannot wake a wait.
     #[must_use]
     pub fn for_nested_call(&self) -> Self {
         Self {
@@ -201,9 +232,37 @@ impl ToolContext {
             cancelled: Arc::clone(&self.cancelled),
             account_name: self.account_name.clone(),
             discovered_skills: self.discovered_skills.clone(),
-            cancel: None,
+            cancel: self.cancel.as_ref().map(CancelSignal::latched_only),
             budget: self.budget,
+            deadline: self.deadline,
         }
+    }
+
+    /// Has this call been cancelled?
+    ///
+    /// One question with one answer, whichever half of the stop this call
+    /// carries: the per-call latch (which the dispatching wait loop fires, and
+    /// which a direct or nested call does not have) or the cooperative flag
+    /// (which a nested call shares with its parent).
+    ///
+    /// The two are one fact with two carriers, and every reader asks this
+    /// accessor rather than picking a carrier: the flag exists because a direct or
+    /// nested call has no signal of its own, and the latch exists because a wait
+    /// can select on it while a flag cannot. `Relaxed` for both — the bits carry no
+    /// data, and the wakeup that acts on a cancel travels over the channel.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+            || self.cancel.as_ref().is_some_and(CancelSignal::is_cancelled)
+    }
+
+    /// How long this call has left before its deadline, or `None` when it has no
+    /// deadline. Saturating: an expired deadline is `Duration::ZERO`, never an
+    /// underflow.
+    #[must_use]
+    pub fn remaining(&self) -> Option<Duration> {
+        self.deadline
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }
 }
 
@@ -211,7 +270,6 @@ impl ToolContext {
 mod tests {
     use super::*;
     use std::path::Path;
-    use std::sync::atomic::Ordering;
 
     /// A seed with no session behind it: the per-call behaviour under test is
     /// independent of what the configuration holds.
@@ -282,11 +340,115 @@ mod tests {
         assert_eq!(unbounded.budget, None);
         assert_eq!(bounded.selected_model.as_deref(), Some("test-model"));
         assert_eq!(bounded.session_id, 1);
-        // A direct call built without a dispatcher has neither a signal nor a
-        // budget, and a `None` signal is the "nothing will ever fire" shape.
+        // A direct call built without a dispatcher has no signal, no budget and
+        // no deadline, and a `None` signal is the "nothing will ever fire" shape.
         let direct = ToolContext::new(1, Arc::clone(&bounded.db), bounded.daemon_tx.clone());
         assert!(direct.cancel.is_none());
         assert!(direct.budget.is_none());
+        assert!(direct.deadline.is_none());
+        assert!(direct.remaining().is_none());
+    }
+
+    /// The deadline is the budget placed on the clock, and it is installed by the
+    /// same call that installs the budget — so every child of the call measures
+    /// what is left of ONE number.
+    #[test]
+    fn for_call_installs_a_deadline_one_budget_ahead() {
+        let (_dir, seed) = test_seed();
+        let budget = Duration::from_secs(30);
+
+        let before = Instant::now();
+        let (ctx, _handle) = seed.for_call(Some(budget));
+        let after = Instant::now();
+
+        let deadline = ctx.deadline.expect("a budgeted call has a deadline");
+        assert!(
+            deadline >= before.checked_add(budget).unwrap_or(before),
+            "the deadline must be at least one budget ahead of the call's start"
+        );
+        assert!(
+            deadline <= after.checked_add(budget).unwrap_or(after),
+            "the deadline must be at most one budget ahead of the call's start"
+        );
+        let left = ctx.remaining().expect("a deadline means a remaining time");
+        assert!(left <= budget, "a fresh call has at most its budget left");
+    }
+
+    /// A nested call runs inline on its parent's thread, so it runs on the
+    /// parent's clock: it inherits both numbers rather than starting its own.
+    #[test]
+    fn for_nested_call_inherits_the_budget_and_the_deadline() {
+        let (_dir, seed) = test_seed();
+        let (ctx, handle) = seed.for_call(Some(Duration::from_secs(30)));
+
+        let nested = ctx.for_nested_call();
+        assert_eq!(nested.budget, ctx.budget);
+        assert_eq!(
+            nested.deadline, ctx.deadline,
+            "a nested call shares the parent's clock, not a fresh one"
+        );
+        assert!(Arc::ptr_eq(&nested.cancelled, &ctx.cancelled));
+
+        // The nested context answers the cancel question through a latched-only
+        // copy: the same fact, without taking the parent's one wakeup.
+        assert!(!nested.is_cancelled());
+        handle.send();
+        assert!(
+            nested.is_cancelled(),
+            "a parent cancel reaches the nested call"
+        );
+        let nested_signal = nested
+            .cancel
+            .as_ref()
+            .expect("a nested call inherits the parent's latch");
+        assert!(nested_signal.receiver().try_recv().is_err());
+    }
+
+    /// Both carriers are one fact: whichever half of the stop a call holds, the
+    /// single accessor answers `true`.
+    #[test]
+    fn is_cancelled_answers_for_either_carrier() {
+        let (_dir, seed) = test_seed();
+
+        // A dispatched call whose wait loop set the cooperative flag: the shape a
+        // tool that never reached a child sees.
+        let (flagged, _flagged_handle) = seed.for_call(Some(Duration::from_secs(30)));
+        assert!(!flagged.is_cancelled(), "a fresh call is live");
+        flagged.cancelled.store(true, Ordering::Relaxed);
+        assert!(flagged.is_cancelled());
+
+        // A call cancelled through its signal instead: the latch answers even
+        // though the flag was never set.
+        let (latched, latched_handle) = seed.for_call(None);
+        assert!(!latched.is_cancelled());
+        latched_handle.send();
+        assert!(latched.is_cancelled(), "the latch alone answers too");
+
+        // A direct call carries only the flag, which is why the flag exists at
+        // all — a nested or direct call has no signal of its own.
+        let direct = ToolContext::new(1, Arc::clone(&flagged.db), flagged.daemon_tx.clone());
+        assert!(!direct.is_cancelled());
+        direct.cancelled.store(true, Ordering::Relaxed);
+        assert!(direct.is_cancelled());
+    }
+
+    /// An expired deadline is spent, not an underflow: `remaining` reports zero so
+    /// a child armed from it fires its timer arm at once rather than wrapping to a
+    /// budget longer than the call ever had.
+    #[test]
+    fn remaining_saturates_at_zero_for_an_expired_deadline() {
+        let (_dir, seed) = test_seed();
+        let (mut ctx, _handle) = seed.for_call(Some(Duration::from_secs(30)));
+
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(ctx.remaining(), Some(Duration::ZERO));
+
+        ctx.deadline = Some(Instant::now());
+        assert_eq!(ctx.remaining(), Some(Duration::ZERO));
     }
 
     /// The seed's immutable half is shared by reference, not rebuilt per call —

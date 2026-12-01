@@ -37,12 +37,14 @@ Shipped on `master`, in this order:
 
 ### Still open
 
-- **A guest's tool call inside the RISC-V VM has no signal of its own.** It runs
-  inline in the dispatching call under `ToolContext::for_nested_call`, which
-  shares that call's cooperative `cancelled` flag and budget but hands out no
-  cancel signal — a second receiver would only split the parent's wakeup. A
-  parent cancel therefore reaches a guest's own subprocess only through the
-  budget, not as a cancel.
+- **A guest's tool call inside the RISC-V VM cannot be woken by a parent
+  cancel.** It runs inline in the dispatching call under
+  `ToolContext::for_nested_call`, which shares that call's cooperative
+  `cancelled` flag, budget and deadline and carries a latched-only copy of its
+  cancel signal (`CancelSignal::latched_only`). A nested child therefore
+  **refuses to start** once the parent is cancelled — but a nested child that is
+  already running is still bounded only by its budget, because a latch answers
+  questions and cannot wake a wait.
 - **`run_riscv`'s invocation description spawns `rustfmt` before dispatch.**
   `describe_invocation` formats the guest source through `VmRun::direct()`, so
   that one child has neither a budget nor a cancel signal; a cancel during the

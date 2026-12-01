@@ -16,6 +16,12 @@
 //! cloneable either — the per-call construction in `ToolContextSeed::for_call`
 //! is the only way to produce one, so the sharing bug cannot be written.
 //!
+//! Work that runs *inside* another call — a guest tool call in the RISC-V VM, a
+//! sub-tool of `run_series` — must still be able to ask whether the call is
+//! cancelled without taking a second consumer of the one wakeup.
+//! [`CancelSignal::latched_only`] is that shape: the same latch, no receiver of
+//! its own.
+//!
 //! # A cancel is sticky
 //!
 //! One call can run several children in sequence: `run_riscv` formats the source,
@@ -131,6 +137,30 @@ impl CancelSignal {
     #[must_use]
     pub fn receiver(&self) -> &Receiver<()> {
         &self.receiver
+    }
+
+    /// A copy of this signal that shares the latch but has no wakeup of its own.
+    ///
+    /// For work that runs *inside* another call — a guest tool call in the RISC-V
+    /// VM, a sub-tool of `run_series` that derives a nested context — which must
+    /// be able to ask "is the call cancelled?" without taking a second consumer
+    /// of the one wakeup (see the module docs on why the receiver is not
+    /// cloneable).
+    ///
+    /// The copy answers [`is_cancelled`](Self::is_cancelled) exactly as the
+    /// original does, because it reads the same latch. What it cannot do is
+    /// *sleep* on a cancel: its receiver is [`crossbeam_channel::never`], so a
+    /// wait armed on it stays blocked on its other arms. That split is the point
+    /// — a nested child refuses to start once the call is cancelled (the
+    /// pre-spawn latch gate in [`run_child`](super::child::run_child)), while a
+    /// child that is already running is still bounded only by its budget, since
+    /// a latch answers questions and cannot wake a wait.
+    #[must_use]
+    pub fn latched_only(&self) -> Self {
+        Self {
+            receiver: crossbeam_channel::never(),
+            latched: Arc::clone(&self.latched),
+        }
     }
 
     /// Has this call been cancelled?
@@ -260,5 +290,27 @@ mod tests {
         // "cancelled".
         assert!(signal.receiver().try_recv().is_err());
         assert!(!signal.is_cancelled());
+    }
+
+    /// A nested copy shares the fact but not the wakeup: it answers
+    /// `is_cancelled` after the handle fires, and it never holds a message — so
+    /// the parent's single wakeup stays the parent's.
+    #[test]
+    fn a_latched_only_copy_answers_but_never_wakes() {
+        let (signal, handle) = cancel_pair();
+        let nested = signal.latched_only();
+
+        assert!(!nested.is_cancelled(), "a live call reads as live");
+        assert!(nested.receiver().try_recv().is_err());
+
+        handle.send();
+        assert!(
+            nested.is_cancelled(),
+            "the copy reads the same latch as the signal it came from"
+        );
+        // The wakeup went to the parent's queue; the copy has no queue at all,
+        // which is what keeps a nested child from stealing it.
+        assert_eq!(signal.receiver().try_recv(), Ok(()));
+        assert!(nested.receiver().try_recv().is_err());
     }
 }

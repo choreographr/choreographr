@@ -36,10 +36,13 @@ use choreo_proto::{
     DaemonMessageType, DisplayedImageRecord, ImageMetadata, SessionEvent, TokenUsage,
 };
 
-/// Extra time added on top of a tool's budget to form the outer wait's
-/// deadline: the tool's own watchdog stops it at exactly the budget, and the
-/// grace covers killing the (possibly deep) process tree, draining buffered
-/// output, and serializing the result.
+/// Extra time added on top of a tool call's budget to form the outer wait's
+/// deadline: the call's own deadline stops its children at exactly the budget,
+/// and the grace covers killing the (possibly deep) process tree that step had
+/// running, draining buffered output, and serializing the result. It is a
+/// per-CALL allowance of teardown time, not one per child: a call that runs
+/// several children in sequence kills at most the one that was running when the
+/// deadline expired.
 pub(crate) const TOOL_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 
 /// The generic budget for a tool with no reason to run longer: the guard that
@@ -354,13 +357,17 @@ pub(crate) fn concurrent_tool_status_label(tools: &[ChatToolCall]) -> String {
     }
 }
 
-/// The budget a tool call is dispatched with: how long the tool itself may run
+/// The budget a tool **call** is dispatched with: how long the whole call may run
 /// before it is stopped, or `None` when it runs unbounded.
 ///
-/// This is the ONE table for tool budgets. The tool's own watchdog reads it
-/// through `ToolContext::budget`, and the dispatcher's outer wait reads the same
-/// number plus [`TOOL_TIMEOUT_GRACE`] through [`determine_tool_timeout`], so the
-/// "turn gave up" and "process died" decisions cannot drift apart.
+/// This is the ONE table for tool budgets, and the budget is per call — all of a
+/// call's children together, not one allowance per child. `run_riscv` formats,
+/// probes, then builds; `run_series` runs one sub-tool after another; each of
+/// those children is armed with what the call has left of this number (see
+/// `ToolContext::deadline` and `remaining`). The tool reads it through
+/// `ToolContext::budget`, and the dispatcher's outer wait reads the same number
+/// plus [`TOOL_TIMEOUT_GRACE`] through [`determine_tool_timeout`], so the "turn
+/// gave up" and "process died" decisions cannot drift apart.
 pub(crate) fn tool_budget(name: &str, args_json: &str) -> Option<Duration> {
     match name {
         // Sub-sessions run their own agent loop, which may need many turns
@@ -408,26 +415,27 @@ pub(crate) fn tool_budget(name: &str, args_json: &str) -> Option<Duration> {
         // calls, which the generic guard covers.
         "git_push" => Some(crate::tools::git::GIT_TIMEOUT),
         // `run_riscv` builds a guest with a real `rustc` invocation when it is
-        // given inline source, so its budget is that build's deadline. The
-        // constant lives with the tool (`tools::vm::VM_COMPILE_BUDGET`) for the
-        // same reason the git one does: the compiler arms its own watchdog from
-        // it when no dispatcher resolved a budget, so naming it here keeps the
-        // outer wait and the child's deadline equal. The tool's two helper
-        // children (the toolchain probe and `rustfmt`) carry smaller local
-        // bounds of their own; this number is the build's.
+        // given inline source, so its budget covers the whole compile sequence
+        // (`rustfmt`, the toolchain probe, then the build). The constant lives
+        // with the tool (`tools::vm::VM_COMPILE_BUDGET`) for the same reason the
+        // git one does: the compiler arms its own deadline from it when no
+        // dispatcher resolved a budget, so naming it here keeps the outer wait
+        // and the child's deadline equal. The build is armed with whatever the
+        // two helpers leave of it, and the helpers carry smaller local ceilings
+        // of their own.
         "run_riscv" => Some(crate::tools::vm::VM_COMPILE_BUDGET),
         // Everything else: the generic guard that stops a hanging tool.
         _ => Some(DEFAULT_TOOL_BUDGET),
     }
 }
 
-/// The outer wait's deadline for a tool: its [`tool_budget`] plus
+/// The outer wait's deadline for a tool call: its [`tool_budget`] plus
 /// [`TOOL_TIMEOUT_GRACE`].
 ///
 /// Returns `None` for sub-sessions (run unbounded). The grace is the only
-/// difference between this and the number the tool's own watchdog arms from, so
-/// the outer wait always gives the tool its full budget plus the time it needs
-/// to die, drain, and serialize its result.
+/// difference between this and the call's own deadline, so the outer wait always
+/// gives the call its full budget plus the time it needs to die, drain, and
+/// serialize its result.
 pub(crate) fn determine_tool_timeout(name: &str, arguments_json: &str) -> Option<Duration> {
     tool_budget(name, arguments_json).map(|budget| budget + TOOL_TIMEOUT_GRACE)
 }

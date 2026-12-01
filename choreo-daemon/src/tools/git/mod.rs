@@ -26,7 +26,7 @@ use std::{
 
 use super::ToolError;
 use super::cancel::CancelSignal;
-use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
+use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, clamp_to_remaining, run_child};
 use super::context::ToolContext;
 use super::shell_util::RecordFraming;
 use zlob::{ZlobFlags, ZlobPattern};
@@ -154,7 +154,10 @@ const GIT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 /// Both are resolved once per call from the [`ToolContext`], so a dispatched
 /// push reads the same number the dispatcher's outer wait does: that budget came
 /// from `requests::tool_execution::tool_budget`, which is [`GIT_TIMEOUT`] for
-/// `git_push`. A direct call with no dispatcher behind it — the
+/// `git_push`. The budget is the *call's* ceiling, though, so the child is armed
+/// with the smaller of it and the time the call has left (see
+/// [`clamp_to_remaining`]) — a push inside a multi-step call cannot outlive the
+/// call. A direct call with no dispatcher behind it — the
 /// [`execute_git_push_tool`](push::execute_git_push_tool) entry point, tests —
 /// falls back to the same constant, and nothing can cancel it.
 #[derive(Clone, Copy)]
@@ -169,8 +172,9 @@ impl<'a> GitRun<'a> {
     /// Resolve a call's budget and signal from its context (`None` for a direct
     /// call, which has neither).
     pub(crate) fn from_context(ctx: Option<&'a ToolContext>) -> Self {
+        let ceiling = ctx.and_then(|c| c.budget).unwrap_or(GIT_TIMEOUT);
         Self {
-            budget: ctx.and_then(|c| c.budget).unwrap_or(GIT_TIMEOUT),
+            budget: clamp_to_remaining(ceiling, ctx.and_then(ToolContext::remaining)),
             cancel: ctx.and_then(|c| c.cancel.as_ref()),
         }
     }
@@ -549,6 +553,7 @@ pub(crate) fn worktree_summary_code(
 mod tests {
     use super::*;
     use crate::tools::cancel::cancel_pair;
+    use std::time::Instant;
 
     /// Create a temporary git repository with a subdirectory at `sub_path`
     /// relative to the repo root, and return the tempdir, subdirectory path,
@@ -772,6 +777,34 @@ mod tests {
         // The signal is the one the dispatcher's handle fires — not a copy.
         handle.send();
         assert_eq!(cancel.receiver().try_recv(), Ok(()));
+    }
+
+    #[test]
+    fn a_git_child_is_clamped_to_the_time_the_call_has_left() {
+        // The context's budget is the call's ceiling; a call with 10 s left arms
+        // the invocation with those 10 s, not the 90 s it was dispatched with.
+        let (_dir, mut ctx) = context_with_budget(Some(Duration::from_secs(90)));
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+        );
+
+        let run = GitRun::from_context(Some(&ctx));
+        assert!(
+            run.budget <= Duration::from_secs(10) && run.budget > Duration::from_secs(9),
+            "the child gets what is left of the call, not the ceiling: {:?}",
+            run.budget
+        );
+
+        // A spent deadline arms the invocation with nothing: its timer arm fires at
+        // once rather than starting a push the call has no time for.
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(GitRun::from_context(Some(&ctx)).budget, Duration::ZERO);
     }
 
     #[test]

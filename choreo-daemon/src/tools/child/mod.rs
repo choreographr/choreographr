@@ -40,6 +40,16 @@
 //! received `()` is), and a dead reaper is reported as a failed wait rather than
 //! waited on forever.
 //!
+//! # One budget per call
+//!
+//! A tool's budget is the whole call's, not one allowance per child: `run_riscv`
+//! formats, probes, then builds under a single number, and `run_series` runs one
+//! sub-tool after another. A caller therefore arms each child with the step's own
+//! ceiling clamped to what the call has left (`clamp_to_remaining`), so a later
+//! child gets the remainder rather than a fresh copy of the budget. The deadline
+//! the remainder is measured from lives on the call's context
+//! (`ToolContext::deadline`).
+//!
 //! # A cancelled call starts nothing
 //!
 //! The wait arms stop a child that is already running; they cannot stop a child
@@ -204,9 +214,12 @@ pub struct SpawnSpec<'a> {
     /// The command to spawn. [`run_child`] applies the child hardening to it, so
     /// it may not arrive pre-hardened (see the module docs).
     pub cmd: &'a mut Command,
-    /// How long the child may run before the deadline arm fires — the same
-    /// number the dispatcher resolved for this call, so "the turn gave up" and
-    /// "the process was killed" cannot drift apart.
+    /// How long this child may run before the deadline arm fires — the time this
+    /// call has left, clamped by the tool's own ceiling for this step (see
+    /// `clamp_to_remaining`). Deriving it from the call's deadline rather than
+    /// handing over the call's whole budget is what keeps "the turn gave up" and
+    /// "the process was killed" from drifting apart across a call that runs
+    /// several children in sequence.
     pub budget: Duration,
     /// The call's cancel signal; `None` for direct and test calls, which nothing
     /// can cancel.
@@ -228,6 +241,22 @@ pub struct SpawnSpec<'a> {
 /// model-facing record, so the two can never round the same number differently.
 pub(super) fn budget_millis(budget: Duration) -> u64 {
     u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A child's budget: the step's own ceiling, clamped to what the call has left.
+///
+/// A tool's *ceiling* is how long one step of it may take in isolation; the call's
+/// *deadline* is how long the whole call has. A child is armed with the smaller,
+/// so a multi-child call (`run_riscv` formats, probes, then builds; `run_series`
+/// runs one sub-tool after another) spends one budget rather than one per child,
+/// and no step can outlive the call that asked for it.
+///
+/// `remaining` is `None` for a call with no dispatcher behind it (a direct or
+/// test call), which is unbounded: the ceiling stands alone. A spent deadline is
+/// `Duration::ZERO`, which arms the timer arm immediately rather than starting a
+/// child the call has no time for.
+pub(crate) fn clamp_to_remaining(budget: Duration, remaining: Option<Duration>) -> Duration {
+    remaining.map_or(budget, |remaining| budget.min(remaining))
 }
 
 /// Spawn one child, watch it, and stop its whole tree when the call is cancelled
@@ -901,5 +930,41 @@ mod tests {
         let hard = KillPolicy::hard();
         assert_eq!(hard.on_cancel, Kill::Hard);
         assert_eq!(hard.on_deadline, Kill::Hard);
+    }
+
+    // ── the per-child budget ─────────────────────────────────────────────
+
+    #[test]
+    fn a_child_budget_is_the_smaller_of_the_ceiling_and_the_time_left() {
+        let ceiling = Duration::from_secs(600);
+
+        // The call has less time left than the step's ceiling: the call wins, so
+        // the child cannot outlive it.
+        assert_eq!(
+            clamp_to_remaining(ceiling, Some(Duration::from_secs(10))),
+            Duration::from_secs(10)
+        );
+        // The call has more time left than the ceiling: the step's own ceiling
+        // still bounds it, so one generous call cannot let a step run forever.
+        assert_eq!(
+            clamp_to_remaining(Duration::from_secs(30), Some(ceiling)),
+            Duration::from_secs(30)
+        );
+        // A spent deadline is zero, not the ceiling: the timer arm fires at once
+        // instead of handing a child time the call does not have.
+        assert_eq!(
+            clamp_to_remaining(ceiling, Some(Duration::ZERO)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn a_child_of_an_unbounded_call_keeps_the_step_ceiling() {
+        // No dispatcher behind the call means no deadline, which is unbounded: the
+        // ceiling is the only number, exactly as a direct call has always been.
+        assert_eq!(
+            clamp_to_remaining(Duration::from_secs(30), None),
+            Duration::from_secs(30)
+        );
     }
 }

@@ -23,7 +23,7 @@
 //! exactly the bytes the record will add.
 
 use super::cancel::CancelSignal;
-use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
+use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, clamp_to_remaining, run_child};
 // Re-exported so `tools::shell_util::RecordFraming` resolves: the newtype belongs
 // to the spawn primitive (it is a field of [`SpawnSpec`]), but the value the shell
 // group reserves is derived from its own record format, which is this module's
@@ -56,7 +56,10 @@ const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// tools cannot drift on either. The dispatcher's budget is authoritative when a
 /// context is present: it was derived from the same model-facing `timeout`
 /// argument (see `requests::tool_execution::tool_budget`), so the dispatcher's
-/// outer wait and the tool's own watchdog read one number. A direct call with no
+/// outer wait and the tool's own watchdog read one number. It is the *call's*
+/// budget, though, so the child is armed with the smaller of it and the time the
+/// call has left (see [`clamp_to_remaining`]) — a shell step inside a multi-step
+/// call cannot spend a budget the call has already used. A direct call with no
 /// dispatcher behind it — the `execute_*_tool` convenience entry points, tests —
 /// falls back to that argument, and to the shared shell default when it is
 /// absent.
@@ -76,10 +79,11 @@ pub(crate) struct ShellRun<'a> {
 impl<'a> ShellRun<'a> {
     /// Resolve a dispatched call's budget and signal from its context.
     pub(crate) fn from_context(ctx: Option<&'a ToolContext>, timeout_ms: Option<u64>) -> Self {
+        let ceiling = ctx
+            .and_then(|c| c.budget)
+            .unwrap_or_else(|| Self::requested_budget(timeout_ms));
         Self {
-            budget: ctx
-                .and_then(|c| c.budget)
-                .unwrap_or_else(|| Self::requested_budget(timeout_ms)),
+            budget: clamp_to_remaining(ceiling, ctx.and_then(ToolContext::remaining)),
             cancel: ctx.and_then(|c| c.cancel.as_ref()),
         }
     }
@@ -394,6 +398,7 @@ mod tests {
     use super::*;
     use crate::tools::cancel::cancel_pair;
     use std::os::unix::process::ExitStatusExt;
+    use std::time::Instant;
 
     /// A `ToolContext` whose database is a throwaway temp file: the shell tools
     /// read only `budget` and `cancel` from it, so nothing else matters here.
@@ -543,6 +548,50 @@ mod tests {
         assert_eq!(
             defaulted.budget,
             Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
+        );
+    }
+
+    #[test]
+    fn a_shell_child_is_clamped_to_the_time_the_call_has_left() {
+        // The context's budget is the call's ceiling; a call with 10 s left arms
+        // this command with those 10 s, not the 90 s it was dispatched with — the
+        // child cannot outlive the call that asked for it.
+        let mut ctx = test_context(Some(Duration::from_secs(90)), None);
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+        );
+
+        let run = ShellRun::from_context(Some(&ctx), Some(5_000));
+        assert!(
+            run.budget < Duration::from_secs(90),
+            "the call's ceiling must not be handed to the child whole: {:?}",
+            run.budget
+        );
+        assert!(
+            run.budget <= Duration::from_secs(10),
+            "the child cannot get more time than the call has left: {:?}",
+            run.budget
+        );
+        // The clock has moved by at most a hair, so anything near the full 10 s
+        // proves the deadline (not the ceiling) is what clamped it.
+        assert!(
+            run.budget > Duration::from_secs(9),
+            "the child gets what is left of the call: {:?}",
+            run.budget
+        );
+
+        // A spent deadline arms the child with nothing, so its timer arm fires at
+        // once instead of handing it time the call does not have.
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(
+            ShellRun::from_context(Some(&ctx), None).budget,
+            Duration::ZERO
         );
     }
 

@@ -35,7 +35,6 @@ use choreo_keystore::ServiceCredential;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use tracing::{info, warn};
 
 /// Arguments for `edit_image`.
@@ -222,7 +221,7 @@ impl super::Tool for EditImage {
         // cancel, so an in-flight edit completes and its cost is sunk — but the
         // result is discarded rather than decoded, persisted, and displayed.
         if let Some(ctx) = ctx
-            && ctx.cancelled.load(Ordering::Relaxed)
+            && ctx.is_cancelled()
         {
             warn!("edit_image: session cancelled before sending request");
             return Err(ToolExecError("image edit cancelled".to_string()));
@@ -414,7 +413,8 @@ impl super::Tool for EditImage {
         };
 
         // `None` cancel_rx: the blocking client accepts no mid-flight cancel,
-        // and the flag checks before/after the round-trip are the gates.
+        // and the cancellation checks before and after the round-trip are the
+        // gates.
         let result = handle
             .client
             .edit_image(&request, None)
@@ -424,7 +424,7 @@ impl super::Tool for EditImage {
         // edit was in flight must not trigger a decode, validation,
         // persistence, or client display of the image — the cost is sunk
         // either way, but the downstream pipeline stays silent.
-        if ctx.cancelled.load(Ordering::Relaxed) {
+        if ctx.is_cancelled() {
             warn!("edit_image: session cancelled while the edit was in flight — discarding result");
             return Err(ToolExecError("image edit cancelled".to_string()));
         }

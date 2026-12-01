@@ -88,6 +88,7 @@ fn spawn_subsession_happy_path() {
         discovered_skills: None,
         cancel: None,
         budget: None,
+        deadline: None,
     };
 
     // ── Execute the tool ─────────────────────────────────────────────
@@ -149,6 +150,7 @@ fn spawn_subsession_daemon_rejects_creation() {
         discovered_skills: None,
         cancel: None,
         budget: None,
+        deadline: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -198,6 +200,7 @@ fn spawn_subsession_daemon_disconnected() {
         discovered_skills: None,
         cancel: None,
         budget: None,
+        deadline: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -307,6 +310,7 @@ fn spawn_subsession_inherits_categories() {
         discovered_skills: None,
         cancel: None,
         budget: None,
+        deadline: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -378,6 +382,7 @@ fn spawn_subsession_overrides_categories() {
         discovered_skills: None,
         cancel: None,
         budget: None,
+        deadline: None,
     };
 
     let result = SpawnSubsession.execute(
@@ -449,6 +454,7 @@ fn spawn_subsession_inherits_selected_model() {
         discovered_skills: None,
         cancel: None,
         budget: None,
+        deadline: None,
     };
 
     let result = SpawnSubsession.execute(

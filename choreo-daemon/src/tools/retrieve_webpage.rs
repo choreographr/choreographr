@@ -9,8 +9,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -551,13 +549,13 @@ impl JsonSchema for RetrieveWebpageReturn {
 /// browser crate owns its own Chromium child and kills the tree when the
 /// `Browser` drops, so the tool's job is only to notice the cancel EARLY and
 /// return, letting that drop happen now instead of after a whole capture. What
-/// it reads is the cooperative [`ToolContext::cancelled`] flag, which the
-/// dispatcher sets the moment the request is cancelled: unlike a subprocess
-/// wait there is no channel to select on, because the crate's own calls
-/// (navigate, evaluate, capture) block and cannot be interrupted, so the
-/// boundaries between them are the only places a stop can be observed.
-fn cancelled_error(cancelled: &AtomicBool) -> Option<ToolExecError> {
-    if cancelled.load(Ordering::Relaxed) {
+/// it asks is [`ToolContext::is_cancelled`], which the dispatcher sets the moment
+/// the request is cancelled: unlike a subprocess wait there is no channel to
+/// select on, because the crate's own calls (navigate, evaluate, capture) block
+/// and cannot be interrupted, so the boundaries between them are the only places
+/// a stop can be observed.
+fn cancelled_error(ctx: &ToolContext) -> Option<ToolExecError> {
+    if ctx.is_cancelled() {
         warn!("retrieve_webpage: cancelled; releasing the browser");
         return Some(ToolExecError("retrieve_webpage was cancelled".to_string()));
     }
@@ -673,7 +671,7 @@ impl super::Tool for RetrieveWebpage {
         // is observed before any navigation, so the Chromium tree this call just
         // launched is released by the drop below instead of rendering a page
         // nobody is waiting for.
-        if let Some(err) = ctx.and_then(|c| cancelled_error(&c.cancelled)) {
+        if let Some(err) = ctx.and_then(cancelled_error) {
             return Err(err);
         }
 
@@ -703,7 +701,7 @@ impl super::Tool for RetrieveWebpage {
             // Second boundary: navigation is the longest blocking call in the
             // capture, so the cancel is re-checked here — before the capture
             // (and any `output_path` write) rather than after it.
-            if let Some(err) = ctx.and_then(|c| cancelled_error(&c.cancelled)) {
+            if let Some(err) = ctx.and_then(cancelled_error) {
                 return Err(err);
             }
 
@@ -876,6 +874,18 @@ fn write_bytes_with_dirs(path: &Path, bytes: &[u8]) -> Result<(), ToolExecError>
 mod tests {
     use super::*;
     use crate::tools::Tool;
+    use std::sync::atomic::Ordering;
+
+    /// A context whose database is a throwaway temp file: this check reads only
+    /// the two cancellation carriers.
+    fn test_ctx() -> ToolContext {
+        let (daemon_tx, _daemon_rx) = crossbeam_channel::unbounded();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = std::sync::Arc::new(crate::db::Store::from_db(
+            redb::Database::create(dir.path().join("test.redb")).expect("Database"),
+        ));
+        ToolContext::new(1, db, daemon_tx)
+    }
 
     #[test]
     fn validate_url_accepts_http_https_and_file() {
@@ -956,16 +966,24 @@ mod tests {
 
     #[test]
     fn cancelled_error_reports_a_cancelled_call_only() {
-        // The flag the dispatcher sets is the only stop signal this tool can
-        // see, so the check must be silent until it is set — and then must
-        // produce an error-shaped result, because the tool has no output to
-        // hand back.
-        let flag = AtomicBool::new(false);
-        assert!(cancelled_error(&flag).is_none());
+        // Either carrier is the same fact, and this tool has no output to hand
+        // back once it fires, so the check must be silent until it does.
+        let ctx = test_ctx();
+        assert!(cancelled_error(&ctx).is_none());
 
-        flag.store(true, Ordering::Relaxed);
-        let err = cancelled_error(&flag).expect("a cancelled call must be reported");
+        // The cooperative flag the dispatcher's wait loop sets.
+        ctx.cancelled.store(true, Ordering::Relaxed);
+        let err = cancelled_error(&ctx).expect("a cancelled call must be reported");
         assert!(err.to_string().contains("cancelled"), "{err}");
+
+        // And the call's latch, with the flag clear — the half a dispatched call
+        // carries that a direct or nested one does not.
+        let (signal, handle) = crate::tools::cancel::cancel_pair();
+        let mut latched = test_ctx();
+        latched.cancel = Some(signal);
+        assert!(cancelled_error(&latched).is_none());
+        handle.send();
+        assert!(cancelled_error(&latched).is_some());
     }
 
     #[test]

@@ -12,11 +12,11 @@
 //!
 //! # Cancellation semantics (shared by every tool here)
 //!
-//! 1. The cancelled flag is checked at ENTRY, before dispatch — a cancelled
-//!    call must never touch the bridge (pinned by tests via
+//! 1. The call is asked [`ToolContext::is_cancelled`] at ENTRY, before dispatch
+//!    — a cancelled call must never touch the bridge (pinned by tests via
 //!    `MockBridge::dispatched()` being empty).
 //! 2. [`IosToolPending::wait`](crate::tools::ios_bridge::IosToolPending::wait)
-//!    polls the same flag while waiting for the
+//!    polls the same predicate while waiting for the
 //!    reply and implements cancel-wins-on-reply.
 //! 3. On the cancel path the tool calls `pending.cancel()` best-effort, so
 //!    the Swift host can drop a still-queued request nobody will read.
@@ -61,7 +61,7 @@ pub(crate) fn run_bridge_tool<T: serde::Serialize>(
     // The mock-based tests assert this via `MockBridge::dispatched()` being
     // empty after a cancelled execute.
     if let Some(ctx) = ctx
-        && ctx.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+        && ctx.is_cancelled()
     {
         tracing::info!(
             tool = tool_name,
@@ -94,15 +94,11 @@ pub(crate) fn run_bridge_tool<T: serde::Serialize>(
         .map_err(|e| bridge_err_to_tool_err(tool_name, e))?;
     let stream_id = pending.stream_id;
 
-    // The cancellation predicate reads the context's cooperative flag — the
-    // sanctioned shared-state exception. With no context (tests) nothing
-    // cancels.
-    let cancelled_flag = ctx.map(|c| Arc::clone(&c.cancelled));
-    let is_canceled = move || {
-        cancelled_flag
-            .as_ref()
-            .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-    };
+    // The cancellation predicate asks the call's single accessor, so it sees
+    // whichever half of the stop the call carries — the cooperative flag the
+    // dispatcher's wait loop sets and the call's own latch. With no context
+    // (tests) nothing cancels.
+    let is_canceled = || ctx.is_some_and(ToolContext::is_cancelled);
 
     let reply = pending.wait(timeout, &is_canceled);
     match reply {

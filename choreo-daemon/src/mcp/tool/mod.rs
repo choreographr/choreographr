@@ -21,7 +21,6 @@ use content::{join_text_parts, map_mcp_result};
 use crossbeam_channel;
 use serde_json::Value;
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
 use tracing::{debug, info};
 
 /// Upper bound on the joined text an MCP result contributes to the model.
@@ -303,10 +302,10 @@ fn session_of(ctx: Option<&ToolContext>) -> u64 {
     ctx.map_or(0, |ctx| ctx.session_id)
 }
 
-/// Whether the session has already been cancelled, checked at the call
-/// boundary so a cancelled session does not start a fresh MCP call.
+/// Whether the call has already been cancelled, checked at the call
+/// boundary so a cancelled call does not start a fresh MCP call.
 fn is_cancelled(ctx: Option<&ToolContext>) -> bool {
-    ctx.is_some_and(|ctx| ctx.cancelled.load(Ordering::Relaxed))
+    ctx.is_some_and(ToolContext::is_cancelled)
 }
 
 impl ToolDyn for McpToolWrapper {

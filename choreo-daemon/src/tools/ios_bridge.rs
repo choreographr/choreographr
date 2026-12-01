@@ -85,11 +85,12 @@ pub const OPEN_URL_TIMEOUT: Duration = Duration::from_millis(3000);
 pub const NOTIFY_TIMEOUT: Duration = Duration::from_millis(5000);
 
 /// How long a `wait` polls between cancellation-flag checks. Cancellation is
-/// a caller-supplied predicate (the tool will pass `ToolContext.cancelled`'s
-/// flag — the sanctioned cooperative-cancellation-flag exception), not a
-/// channel event, so waiting the FULL deadline before noticing a cancel would
-/// make cancellation unresponsive; instead `wait` re-checks on this slice.
-/// The reply channel itself is waited on with `select!` — no busy polling.
+/// a caller-supplied predicate (the tool passes `ToolContext::is_cancelled`,
+/// which folds the sanctioned cooperative-cancellation flag together with the
+/// call's cancel latch), not a channel event, so waiting the FULL deadline
+/// before noticing a cancel would make cancellation unresponsive; instead `wait`
+/// re-checks on this slice. The reply channel itself is waited on with
+/// `select!` — no busy polling.
 const CANCEL_POLL_SLICE: Duration = Duration::from_millis(50);
 
 /// Structured error crossing the bridge. Serializable so it can ride the
@@ -101,8 +102,9 @@ pub enum ToolBridgeError {
     /// request / host gone). Detected via a disconnected reply channel.
     #[error("iOS tool bridge unavailable")]
     BridgeUnavailable,
-    /// The caller's cancellation flag was observed (before or after the reply
-    /// arrived). Best-effort Swift-side cancellation may also have been sent.
+    /// The caller's cancellation predicate was observed as cancelled (before or
+    /// after the reply arrived). Best-effort Swift-side cancellation may also
+    /// have been sent.
     #[error("request was canceled")]
     Canceled,
     /// The caller-supplied deadline elapsed without a reply.
