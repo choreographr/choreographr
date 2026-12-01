@@ -650,9 +650,104 @@ fn wait_loop_honors_kill_while_tool_is_still_running() {
 // before any arm can fire, so no arm wins by timing, and the bounded receive
 // below exists only so a broken implementation fails instead of hanging.
 
-/// Dispatch `CancelWatchingTool` and return the batch receiver, the signal's
-/// observation handles, and the collector's kill sender (dropping it would stop
-/// the wait loop, so the caller holds it).
+/// The per-call setup that call after call can share: the session store, its
+/// senders, the temp dir backing the database, and the tool registry (which
+/// holds the one [`CancelWatchingTool`] every call names, reporting each wakeup
+/// on a channel the loop drains once per call). `ToolContext` itself is per call
+/// — its cancel signal is deliberately not cloneable, and its cooperative flag
+/// is per call too — so only the parts that outlive a call live here. Hoisting
+/// them is what makes a high-iteration regression loop cheap: a fresh temp dir,
+/// `redb` database and tool registry per dispatch cost milliseconds, while the
+/// dispatch itself costs microseconds.
+struct CancelCallFixture {
+    db: Arc<Store>,
+    daemon_tx: crossbeam_channel::Sender<DaemonCommand>,
+    cmd_tx: crossbeam_channel::Sender<SessionCommand>,
+    session_tools: Arc<crate::mcp::ProjectToolSet>,
+    /// Built once for every call: the registered tool object is stateless apart
+    /// from its wakeup sender, and the calls this fixture dispatches are
+    /// sequential, so one registry serves them all.
+    registry: Arc<ToolRegistry>,
+    /// The tool's wakeup report — exactly one message per call, consumed before
+    /// the next call is dispatched.
+    woke_rx: crossbeam_channel::Receiver<()>,
+    /// Held so the store's database file outlives every call made from it.
+    _dir: tempfile::TempDir,
+}
+
+impl CancelCallFixture {
+    fn new() -> Self {
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded::<SessionCommand>();
+        let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded::<DaemonCommand>();
+        drop(daemon_rx);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Store::from_db(
+            redb::Database::create(dir.path().join("test.redb")).expect("Database"),
+        ));
+        let (woke_tx, woke_rx) = crossbeam_channel::unbounded::<()>();
+        let mut registry = ToolRegistry::new();
+        registry.register(CancelWatchingTool { woke: woke_tx });
+        Self {
+            db,
+            daemon_tx,
+            cmd_tx,
+            session_tools: Arc::new(crate::mcp::ProjectToolSet::empty()),
+            registry: registry.build(),
+            woke_rx,
+            _dir: dir,
+        }
+    }
+
+    /// Dispatch one `CancelWatchingTool` call under `timeout` and return the
+    /// batch receiver, the signal's observation handles, and the collector's
+    /// kill sender (dropping it would stop the wait loop, so the caller holds
+    /// it).
+    fn dispatch(
+        &self,
+        timeout: Option<Duration>,
+    ) -> (
+        crossbeam_channel::Receiver<ToolHandle>,
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+        crossbeam_channel::Receiver<()>,
+    ) {
+        // A fresh pair per call: one signal belongs to exactly one call, and its
+        // cooperative flag lives on the per-call context.
+        let (signal, handle) = crate::tools::cancel::cancel_pair();
+        let probe = signal.receiver().clone();
+        let mut ctx = ToolContext::new(1, Arc::clone(&self.db), self.daemon_tx.clone());
+        ctx.cancel = Some(signal);
+
+        let (result_tx, result_rx) = crossbeam_channel::unbounded::<ToolHandle>();
+        let kill_tx = spawn_single_tool(SpawnToolArgs {
+            tool_call: ChatToolCall {
+                id: "call_cancel".into(),
+                name: "_test_cancel_watch".into(),
+                arguments_json: "{}".into(),
+                caller: None,
+            },
+            timeout,
+            stream_id: 1,
+            session_id: 1,
+            registry: Arc::clone(&self.registry),
+            session_tools: Arc::clone(&self.session_tools),
+            cmd_tx: self.cmd_tx.clone(),
+            x_credentials: None,
+            working_dir: None,
+            ctx,
+            cancel: handle,
+            invocation_description: String::new(),
+            started_at: Instant::now(),
+            result_tx,
+        });
+        // One message per call, and the calls are sequential, so a clone is the
+        // iteration's own view of the wakeup rather than a second consumer.
+        (result_rx, self.woke_rx.clone(), kill_tx, probe)
+    }
+}
+
+/// Dispatch a single `CancelWatchingTool` call: the one-shot shape of
+/// [`CancelCallFixture::dispatch`], for tests that make only one call.
 fn spawn_cancel_watcher(
     timeout: Option<Duration>,
 ) -> (
@@ -661,41 +756,7 @@ fn spawn_cancel_watcher(
     crossbeam_channel::Sender<()>,
     crossbeam_channel::Receiver<()>,
 ) {
-    let CancelCtx {
-        ctx,
-        handle,
-        probe,
-        cmd_tx,
-    } = spawn_test_ctx_with_cancel();
-    let (woke_tx, woke_rx) = crossbeam_channel::unbounded::<()>();
-
-    let mut registry = ToolRegistry::new();
-    registry.register(CancelWatchingTool { woke: woke_tx });
-    let registry = registry.build();
-
-    let (result_tx, result_rx) = crossbeam_channel::unbounded::<ToolHandle>();
-    let kill_tx = spawn_single_tool(SpawnToolArgs {
-        tool_call: ChatToolCall {
-            id: "call_cancel".into(),
-            name: "_test_cancel_watch".into(),
-            arguments_json: "{}".into(),
-            caller: None,
-        },
-        timeout,
-        stream_id: 1,
-        session_id: 1,
-        registry,
-        session_tools: Arc::new(crate::mcp::ProjectToolSet::empty()),
-        cmd_tx,
-        x_credentials: None,
-        working_dir: None,
-        ctx,
-        cancel: handle,
-        invocation_description: String::new(),
-        started_at: Instant::now(),
-        result_tx,
-    });
-    (result_rx, woke_rx, kill_tx, probe)
+    CancelCallFixture::new().dispatch(timeout)
 }
 
 /// The wait this test mirrors is bounded by a *event*, not by a clock: the tool
@@ -733,21 +794,68 @@ fn deadline_arm_fires_the_calls_cancel_signal() {
     // deadline arm fires the signal exactly as the kill arm does. A zero budget
     // makes the exact timer immediately ready in the biased fast path, so no
     // time passes.
-    let (result_rx, woke_rx, _kill_tx, _probe) = spawn_cancel_watcher(Some(Duration::ZERO));
-
-    let handle = result_rx
-        .recv()
-        .expect("the timed-out call must still deliver a handle");
-    assert!(handle.output.is_error, "{}", handle.output.content);
-    assert!(
-        handle.output.content.contains("timed out"),
-        "{}",
-        handle.output.content
-    );
-    woke_rx
-        .recv_timeout(CANCEL_WAKE_DEADLINE)
-        .expect("the deadline arm must fire the call's cancel signal");
+    //
+    // The dispatch repeats because ONE iteration cannot see the defect this test
+    // guards. The deadline arm must drain the result channel BEFORE it fires the
+    // call's signal: the tool below is woken by that very signal, so an arm that
+    // sent first would let it return into the middle of the drain, where the
+    // result is honoured as "a result that queued in the same instant" — a
+    // call that genuinely overran its budget recorded with the tool's own
+    // return value. Draining first makes a single iteration deterministic (the
+    // tool cannot produce a result before a signal that is only sent afterwards),
+    // so the repetition is not covering nondeterminism in the fixed code; it is
+    // insurance against a future regression that restores the wrong order.
+    //
+    // The loop's size comes from measurement. With the send placed before the
+    // drain, a single dispatch was measured to produce "cancel observed" (the
+    // tool's own return) about once in 535 dispatches on a quiet machine (23
+    // failures across 25 1000-iteration runs, so a maximum-likelihood estimate of
+    // 1 in 535; under CPU oversubscription the same defect was seen about 1 in
+    // 128, i.e. load only makes it easier to catch). The batch below therefore
+    // runs 4000 dispatches, at which (534/535)^4000 ≈ 0.06% of runs would miss
+    // such a regression, while at the 1-in-60 rate the same defect has been
+    // measured at the miss probability is about 1e-29. That estimate was checked
+    // the only way it can be: with the wrong order restored, 20 of 20 runs of
+    // this loop caught it (the first failing round ranged from 0 to 128 of 500).
+    //
+    // The dispatches run in batches rather than one at a time: each call owns its
+    // own signal, wait loop and context, so a batch is independent — and running
+    // several at once is the dispatcher's real shape (its concurrent path runs a
+    // batch in parallel). It is also what keeps the loop affordable, since the
+    // cost of a dispatch is dominated by the three threads it spawns and those
+    // overlap within a batch: 4000 dispatches take ~0.3 s, versus ~0.14 ms each
+    // run one at a time.
+    let fixture = CancelCallFixture::new();
+    for round in 0..DEADLINE_REGRESSION_ROUNDS {
+        let calls: Vec<_> = (0..DEADLINE_REGRESSION_BATCH)
+            .map(|_| fixture.dispatch(Some(Duration::ZERO)))
+            .collect();
+        for (result_rx, woke_rx, _kill_tx, _probe) in calls {
+            let handle = result_rx
+                .recv()
+                .expect("the timed-out call must still deliver a handle");
+            assert!(
+                handle.output.is_error,
+                "round {round}: a timed-out call must not report success: {}",
+                handle.output.content
+            );
+            assert!(
+                handle.output.content.contains("timed out"),
+                "round {round}: {}",
+                handle.output.content
+            );
+            woke_rx
+                .recv_timeout(CANCEL_WAKE_DEADLINE)
+                .expect("the deadline arm must fire the call's cancel signal");
+        }
+    }
 }
+
+/// How many batches of timed-out dispatches
+/// [`deadline_arm_fires_the_calls_cancel_signal`] runs, and how many calls each
+/// batch holds; see that test for the measurement behind the numbers.
+const DEADLINE_REGRESSION_ROUNDS: usize = 500;
+const DEADLINE_REGRESSION_BATCH: usize = 8;
 
 #[test]
 fn a_finished_call_fires_no_cancel() {

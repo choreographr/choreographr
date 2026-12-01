@@ -608,16 +608,28 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
                 .0
             }
             WaitOutcome::Deadline => {
-                // The exact deadline timer fired.  A result that queued in
-                // the same instant is still a real result — drain it
-                // (non-blocking) before reporting the timeout, closing the
-                // finish-vs-deadline race as far as a deadline-based wait
-                // can.  The tool is still running past its budget, so fire
-                // its cancel signal (which stops the child it spawned) and
-                // flag its context (which stops a tool that polls).
-                cancel.send();
-                cancel_flag.store(true, Ordering::Relaxed);
-                drain_queued_or_synthesize(
+                // The exact deadline timer fired.  Drain any result that was
+                // already queued (non-blocking) BEFORE doing anything that can
+                // make the tool produce one, then fire this call's cancel
+                // signal (which stops the child it spawned) and flag its
+                // context (which stops a tool that polls).
+                //
+                // The order is load-bearing.  A tool blocked in its own wait
+                // on THIS call's signal — the shape a subprocess tool has — is
+                // woken BY that signal, so a send placed before the drain lets
+                // the tool return into the middle of it: the drain then finds
+                // that result and has to honour it as "a result that queued in
+                // the same instant", which would record a call that genuinely
+                // overran its budget with the tool's own return value instead
+                // of its timeout.  Draining first makes the outcome
+                // deterministic — a result queued before the deadline is still
+                // honoured (that is what the drain is for), while a result
+                // that appears only because the signal woke the tool is a
+                // consequence of the timeout and cannot be mistaken for a real
+                // finish.  The drain is a non-blocking `try_recv`, so it delays
+                // the signal by microseconds; it does not weaken why the signal
+                // fires here.
+                let outcome = drain_queued_or_synthesize(
                     &tool_call.name,
                     started_at,
                     &invocation_description,
@@ -628,8 +640,10 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
                         timeout.unwrap_or(Duration::ZERO).as_secs(),
                     ),
                     false,
-                )
-                .0
+                );
+                cancel.send();
+                cancel_flag.store(true, Ordering::Relaxed);
+                outcome.0
             }
             WaitOutcome::Kill => {
                 // The collector killed this wait-loop (or dropped the kill
@@ -766,6 +780,14 @@ pub(crate) fn tool_result_from_channel(
 /// genuine request cancel in the serial path (a timeout or per-tool kill is
 /// not a request cancel).  The caller sets the cooperative
 /// `ToolContext.cancelled` flag before calling.
+///
+/// The ORDER against the stop actions is the caller's responsibility, and it
+/// differs by reason for stopping.  A timeout must drain FIRST and fire the
+/// call's cancel signal afterwards: the signal wakes a tool blocked on it, so
+/// a send before the drain would let the tool's own return value land in the
+/// drain and read as a real finish (the call would be recorded as successful
+/// although it overran its budget).  A cancel drains AFTER the signal, because
+/// there the tool's return *is* the real outcome of stopping early.
 pub(crate) fn drain_queued_or_synthesize(
     tool_name: &str,
     exec_start: std::time::Instant,
@@ -974,17 +996,24 @@ pub(crate) fn execute_tool_with_timeout(
         recv(result_rx) -> msg => {
             tool_result_from_channel(&tool_call.name, exec_start, msg, invocation_description, false)
         }
-        // The exact deadline timer fired.  A result that queued in the same
-        // instant is still a real result — drain it (non-blocking) before
-        // reporting the timeout, closing the finish-vs-deadline race as far
-        // as a deadline-based wait can.  The tool is still running past its
-        // budget, so flag its context AND fire its cancel signal, so the child
-        // it spawned dies now rather than whatever the tool's own watchdog
-        // eventually decides.
+        // The exact deadline timer fired.  Drain any result that was already
+        // queued (non-blocking) FIRST, then flag the tool's context and fire
+        // its cancel signal so the child it spawned dies now rather than
+        // whatever the tool's own watchdog eventually decides.
+        //
+        // The order is load-bearing, and it is the opposite of the cancel arm's
+        // for the same reason that arm sends first: a tool blocked on THIS
+        // call's signal is woken by that signal, so a send before the drain
+        // would let the tool return into the middle of the drain and be
+        // recorded as "a result that queued in the same instant" — a call that
+        // genuinely overran its budget would carry the tool's own return value
+        // instead of its timeout.  Draining first keeps the finish-vs-deadline
+        // race real (a result queued before the deadline is honoured) while
+        // making the new outcome deterministic (a result produced by the wakeup
+        // is a consequence of the timeout, not a finish).  The drain is a
+        // non-blocking `try_recv`, so the signal is delayed by microseconds.
         recv(crossbeam_channel::after(remaining)) -> _ => {
-            cancel_handle.send();
-            cancel_flag.store(true, Ordering::Relaxed);
-            drain_queued_or_synthesize(
+            let outcome = drain_queued_or_synthesize(
                 &tool_call.name,
                 exec_start,
                 invocation_description,
@@ -995,7 +1024,10 @@ pub(crate) fn execute_tool_with_timeout(
                     timeout_dur.as_secs()
                 ),
                 false,
-            )
+            );
+            cancel_handle.send();
+            cancel_flag.store(true, Ordering::Relaxed);
+            outcome
         }
     };
     // Drain any image the tool emitted during execution (the caller records
