@@ -2,19 +2,22 @@
 //!
 //! Two failure modes, both of which used to leave the connection hanging:
 //!
-//! 1. The daemon is GONE (it accepted, then dropped the socket). A queued
-//!    message must fail the writer, which closes the transport so the reader's
-//!    blocking read unblocks — the whole connection returns instead of waiting
-//!    on a peer that will never speak again.
+//! 1. The daemon is GONE (it accepted, then dropped the socket). A queued message
+//!    lands on a peer that has already left, and the connection must return instead
+//!    of waiting on it: the writer's failed send closes the transport, or the
+//!    reader hits EOF first and stops the writer — either way nothing stays
+//!    blocked on a peer that will never speak again.
 //! 2. The daemon is ALIVE BUT NEVER READS. A message larger than the socket
 //!    buffer cannot be written at all, and the writer's per-syscall stall must
 //!    end the attempt rather than blocking until the whole size-scaled budget
 //!    expires.
 //!
-//! The first is fast and join-driven (no sleeps, no timers). The second has to
-//! wait out the real stall: the 1 MiB write blocks for one stall window, is
-//! partly accepted, then blocks for a second one and fails — roughly ten seconds
-//! — which is why it lives in the `#[ignore]`d suite.
+//! The first is fast and join-driven (no sleeps, no timers): its fake daemon
+//! holds the accepted connection until the test has queued its message and only
+//! then drops it, so the writer itself observes the peer's disappearance. The
+//! second has to wait out the real stall: the 1 MiB write blocks for one stall
+//! window, is partly accepted, then blocks for a second one and fails — roughly
+//! ten seconds — which is why it lives in the `#[ignore]`d suite.
 
 use std::fs;
 use std::os::unix::net::UnixListener;
@@ -32,14 +35,23 @@ fn socket_path(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("cuww-{tag}-{}.sock", std::process::id()))
 }
 
-/// A generous wall-clock cap for a test whose expected teardown is driven by a
-/// five-second stall. It only has to distinguish "returned" from "hung".
+/// A generous wall-clock cap for both cases. Only the never-reads case waits out
+/// real stall windows — about ten seconds, two five-second stalls — and those are
+/// kernel socket-timeout expiries, which a loaded machine does not stretch; the
+/// load can only delay the thread wake-ups around them, by milliseconds. The cap
+/// therefore sits at roughly double the expected teardown, and its one job is to
+/// distinguish "returned" from "hung".
 const TEARDOWN_CAP: Duration = Duration::from_secs(20);
 
-/// The daemon accepted, then dropped the connection. One queued message must be
-/// enough to tear the whole connection down: the writer fails, closes the
-/// transport, and the reader (blocked on a read that would otherwise wait
-/// forever) returns.
+/// The daemon accepted, then dropped the connection. With one message queued
+/// towards that peer, the connection must return rather than wait: the writer's
+/// send fails and closes the transport, or the reader's blocking read hits EOF
+/// first — either way nothing is left waiting on a peer that will never speak
+/// again.
+///
+/// The daemon drops the socket only once the test has queued that message, so the
+/// message always meets a live peer and what the case exercises is the writer's
+/// own handling of the peer's disappearance.
 #[test]
 #[ignore = "integration"]
 fn a_dropped_daemon_socket_tears_the_connection_down() {
@@ -48,13 +60,19 @@ fn a_dropped_daemon_socket_tears_the_connection_down() {
     let listener = UnixListener::bind(&path).expect("bind listener");
     let path_string = path.to_string_lossy().into_owned();
 
-    // The fake daemon accepts and immediately drops: from the client's side the
-    // peer is gone, which is the condition the writer must survive.
+    // The fake daemon accepts, announces it, and holds the connection until the
+    // test releases it. That hold is what orders this case: a daemon that dropped
+    // the stream as soon as `accept` returned would let the client's reader see
+    // EOF and end the whole connection — the writer and its `from_ui` receiver
+    // included — before the test had queued anything, and the queue send the test
+    // expects to succeed would then find no receiver.
     let (accepted_tx, accepted_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
     let daemon = thread::spawn(move || {
         let (stream, _) = listener.accept().expect("accept");
-        drop(stream);
         let _ = accepted_tx.send(());
+        let _ = release_rx.recv();
+        drop(stream);
     });
 
     let (from_ui_tx, from_ui_rx) = crossbeam_channel::unbounded::<ClientMessage>();
@@ -67,12 +85,16 @@ fn a_dropped_daemon_socket_tears_the_connection_down() {
     });
 
     accepted_rx.recv().expect("the fake daemon accepted");
-    // Queue one message AFTER the daemon has gone. The writer either fails the
+    // Queue one message while the daemon still holds the connection, so the send
+    // is guaranteed a live receiver and its `expect` asserts a real property: the
+    // connection is alive for as long as the peer is. Releasing the daemon below
+    // is what makes the peer go away, after which the writer either fails the
     // send (the socket is closed) or has its stop honoured — either way the
     // connection must end, which is what the assertion pins.
     from_ui_tx
         .send(ClientMessage::request(0, ClientMessageType::Ping))
         .expect("from_ui open");
+    let _ = release_tx.send(());
 
     let result = done_rx
         .recv_timeout(TEARDOWN_CAP)
