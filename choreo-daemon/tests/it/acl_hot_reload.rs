@@ -33,6 +33,13 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// loop to apply it. Generous: a healthy system lands in well under a
 /// second, but notify latency on loaded CI boxes can spike.
 const RELOAD_DEADLINE: Duration = Duration::from_secs(10);
+/// Pause between connect attempts in the bounded retry loops below. The connect
+/// round trip is the real pace and the deadline is the bound: each attempt dials
+/// and runs a handshake (rejected within milliseconds while the reload has not
+/// landed), so this step only keeps rejected attempts from firing back-to-back.
+/// It is far below the watcher latency the loops wait out, so it adds no
+/// measurable latency of its own.
+const RETRY_STEP: Duration = Duration::from_millis(20);
 
 /// Same client harness as `daemon_client_noise.rs` (`NoiseClient`), reduced
 /// to what this test needs. The keypair override must be re-installed inside
@@ -163,10 +170,9 @@ fn acl_edit_authorizes_new_client_without_restart() {
             connected = Some(client);
             break;
         }
-        // Pace the retry (integration-test bounded wait): 100 ms gives the
-        // filesystem watcher latency room without a hot spin on connect
-        // attempts, and the deadline bounds the total.
-        thread::sleep(Duration::from_millis(100));
+        // Pace the retry: the attempt itself (dial + handshake, rejected
+        // within milliseconds) does the work, and the deadline bounds the total.
+        thread::sleep(RETRY_STEP);
     }
 
     let client_b = connected.expect("the ACL edit must authorize the new client without a restart");
@@ -306,7 +312,7 @@ fn acl_add_from_local_client_enrolls_new_tcp_client() {
             break;
         }
         // Pace the retry (integration-test bounded wait; see the deadline).
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(RETRY_STEP);
     }
     let client_b = connected.expect("the enrolled client must connect without a daemon restart");
     client_b

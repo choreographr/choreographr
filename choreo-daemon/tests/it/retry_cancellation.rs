@@ -53,13 +53,24 @@ fn ok_body(text: &str) -> String {
     format!(r#"{{"choices":[{{"message":{{"content":"{text}","tool_calls":[]}}}}]}}"#)
 }
 
+/// How long a test will wait for the mock server to report that it has answered
+/// a request before cancelling anyway. Only a wedged mock reaches this; it is
+/// there so the test fails as a timeout rather than hanging.
+const RECEIPT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Start a local TCP server that responds to each connection in order.
 ///
-/// Returns the port and a join handle.  The server is shut down when the
-/// join handle is dropped (the test process exits).
-fn spawn_http_server(responses: Vec<Vec<u8>>) -> (u16, thread::JoinHandle<()>) {
+/// Returns the port, a receiver that yields `()` once per request the server has
+/// read and answered, and a join handle. The report is the witness a test needs
+/// when it must act only AFTER its request has provably reached the server: the
+/// server sends it once the response is written, so a test that waits on it can
+/// never race ahead of the request it depends on. The server is shut down when
+/// the join handle is dropped (the test process exits).
+fn spawn_http_server(responses: Vec<Vec<u8>>) -> (u16, mpsc::Receiver<()>, thread::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = listener.local_addr().expect("local_addr").port();
+
+    let (answered_tx, answered_rx) = mpsc::channel::<()>();
 
     let handle = thread::spawn(move || {
         for response in &responses {
@@ -71,12 +82,15 @@ fn spawn_http_server(responses: Vec<Vec<u8>>) -> (u16, thread::JoinHandle<()>) {
                 .write_all(response)
                 .unwrap_or_else(|e| panic!("write: {e}"));
             stream.flush().ok();
+            // Announce only after the response is on the wire, so a waiter knows
+            // the request was not just accepted but answered.
+            let _ = answered_tx.send(());
             // Connection: close → client will open a new connection for the
             // next attempt, so the stream is dropped here.
         }
     });
 
-    (port, handle)
+    (port, answered_rx, handle)
 }
 
 // ── Tests ─────────────────────────────────────────────────────────
@@ -84,7 +98,7 @@ fn spawn_http_server(responses: Vec<Vec<u8>>) -> (u16, thread::JoinHandle<()>) {
 #[test]
 #[ignore = "integration"]
 fn retry_succeeds_with_callback() {
-    let (port, _server) = spawn_http_server(vec![
+    let (port, _answered, _server) = spawn_http_server(vec![
         http_response(
             "HTTP/1.1 429 Too Many Requests",
             r#"{"error":"rate limited"}"#,
@@ -159,7 +173,7 @@ fn retry_succeeds_with_callback() {
 fn retry_cancelled_during_backoff() {
     // Server returns 429 and will NOT receive a second request because
     // the client should cancel during the backoff wait.
-    let (port, _server) = spawn_http_server(vec![http_response(
+    let (port, answered, _server) = spawn_http_server(vec![http_response(
         "HTTP/1.1 429 Too Many Requests",
         r#"{"error":"rate limited"}"#,
     )]);
@@ -185,10 +199,14 @@ fn retry_cancelled_during_backoff() {
     let (cancel_tx, cancel_rx) = crossbeam_channel::unbounded::<()>();
     let messages = [ChatRequestMessage::simple("user", "hello".into())];
 
-    // Send the cancel signal after a brief delay so the HTTP request has
-    // time to start and receive the 429 before we interrupt.
+    // Cancel only once the server has answered the first attempt: the 429 is on
+    // the wire and the client is in its backoff wait, so the cancel lands where
+    // this test means it to. Waiting for that report removes the race a fixed
+    // delay was papering over — the cancel can never arrive before the request
+    // it is supposed to interrupt has started. The 5 s backoff leaves ample room
+    // for the report to arrive first.
     thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
+        let _ = answered.recv_timeout(RECEIPT_TIMEOUT);
         let _ = cancel_tx.send(());
     });
 
@@ -225,7 +243,7 @@ fn hard_rate_limit_fails_without_retrying() {
     //
     // The hard-vs-transient decision is driven by the Retry-After header (the
     // HTTP contract) — not by the message text, which is display-only.
-    let (port, _server) = spawn_http_server(vec![http_response_with_headers(
+    let (port, _answered, _server) = spawn_http_server(vec![http_response_with_headers(
         "HTTP/1.1 429 Too Many Requests",
         "Retry-After: 172800\r\n",
         r#"{"error":{"message":"Weekly usage limit reached. Resets in 2 days."}}"#,
@@ -299,7 +317,7 @@ fn server_503_with_long_retry_after_fails_without_retrying() {
     // Retry-After exceeds the backoff budget must fail on the FIRST attempt
     // (one connection, zero callback fires) instead of backoff-hammering an
     // endpoint the server said to leave alone.
-    let (port, _server) = spawn_http_server(vec![http_response_with_headers(
+    let (port, _answered, _server) = spawn_http_server(vec![http_response_with_headers(
         "HTTP/1.1 503 Service Unavailable",
         "Retry-After: 172800\r\n",
         r#"{"error":{"message":"Scheduled maintenance, back in two days."}}"#,
@@ -364,7 +382,7 @@ fn retry_after_in_budget_is_honored_on_503() {
     // waiting the server's stated duration — not a shorter exponential
     // backoff.  The elapsed-time check proves the wait was the server's 1 s,
     // not the 10 ms initial backoff.
-    let (port, _server) = spawn_http_server(vec![
+    let (port, _answered, _server) = spawn_http_server(vec![
         http_response_with_headers(
             "HTTP/1.1 503 Service Unavailable",
             "Retry-After: 1\r\n",
@@ -508,12 +526,17 @@ fn streaming_cancelled_during_sse_events() {
 
     let (cancel_tx, cancel_rx) = crossbeam_channel::unbounded::<()>();
 
-    // Let a few SSE events through first, then cancel after a delay.
+    // Let a few SSE events through first.
     event_tx.send(()).ok();
     event_tx.send(()).ok();
 
+    // Cancel only once an event has actually reached the callback: that is the
+    // observable proof the request is in flight and the stream is being read,
+    // the state this test means to interrupt. A fixed delay here was a race with
+    // the request start; the callback firing is the event itself.
+    let (event_seen_tx, event_seen_rx) = mpsc::channel::<()>();
     let cancel_handle = thread::spawn(move || {
-        thread::sleep(Duration::from_millis(100));
+        let _ = event_seen_rx.recv_timeout(RECEIPT_TIMEOUT);
         let _ = cancel_tx.send(());
     });
 
@@ -533,7 +556,10 @@ fn streaming_cancelled_during_sse_events() {
             max_output_tokens_override: None,
             no_retry: false,
         },
-        |_event: StreamEvent| -> std::io::Result<()> { Ok(()) },
+        |_event: StreamEvent| -> std::io::Result<()> {
+            let _ = event_seen_tx.send(());
+            Ok(())
+        },
     );
 
     cancel_handle.join().ok();
@@ -595,7 +621,7 @@ fn streaming_cancelled_before_first_event() {
 #[test]
 #[ignore = "integration"]
 fn non_streaming_fallback_fires_accepted_callback() {
-    let (port, _server) =
+    let (port, _answered, _server) =
         spawn_http_server(vec![http_response("HTTP/1.1 200 OK", &ok_body("hello"))]);
     let config = ServiceConfig {
         base_url: format!("http://127.0.0.1:{port}"),
