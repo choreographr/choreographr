@@ -82,6 +82,19 @@ impl<'a> RunControl<'a> {
         self.budget
     }
 
+    /// The budget one STEP of this call may give its child: the step's own
+    /// ceiling clamped to what the call has left.
+    ///
+    /// [`budget`](RunControl::budget) is what an ordinary single-child tool arms
+    /// from; this is the multi-child form. A tool that runs several children in
+    /// sequence (`run_riscv` formats, probes, then builds) arms every one of them
+    /// through here, so no step can outlive the call that asked for it, and a
+    /// later step inherits the remainder instead of a fresh copy of its ceiling.
+    #[must_use]
+    pub(crate) fn step_budget(&self, ceiling: Duration) -> Duration {
+        clamp_to_remaining(ceiling, self.remaining())
+    }
+
     /// [`budget`](RunControl::budget) in whole milliseconds — the unit a shell
     /// record's timeout line is rendered in, and the unit a spawn log reports.
     #[must_use]
@@ -118,9 +131,11 @@ impl<'a> RunControl<'a> {
     ///
     /// The one stop vocabulary every tool family reports in, so a timeout and a
     /// cancel read the same way whichever tool hit them. The message names the
-    /// step and the reason, and — for a timeout — the call's budget: never the
-    /// argv, the source text, or the captured output, because the model needs to
-    /// know why the step stopped, not what it was doing with which arguments.
+    /// step and the reason, and — for a timeout — the budget the control carries
+    /// (the call's own, or a step's clamped one, so it is always the number that
+    /// expired): never the argv, the source text, or the captured output, because
+    /// the model needs to know why the step stopped, not what it was doing with
+    /// which arguments.
     /// `step` is the human-readable name of the work ("git command",
     /// "compilation"), so a tool that runs several children names the one that
     /// stopped.
@@ -250,6 +265,66 @@ mod tests {
         assert_eq!(
             RunControl::from_context(Some(&ctx), Duration::from_secs(600)).budget(),
             Duration::ZERO
+        );
+    }
+
+    /// Every step of a multi-child call is armed with its own ceiling clamped to
+    /// what the call has left — the rule all three `run_riscv` children arm from.
+    #[test]
+    fn a_step_is_clamped_to_the_time_the_call_has_left() {
+        let mut ctx = context(Some(Duration::from_secs(600)), None);
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(600))
+                .unwrap_or_else(Instant::now),
+        );
+        let run = RunControl::from_context(Some(&ctx), Duration::from_secs(600));
+        // The call has far more time left than the step needs: the step's own
+        // ceiling still bounds it, so one generous call cannot let a step run
+        // forever.
+        assert_eq!(
+            run.step_budget(Duration::from_secs(30)),
+            Duration::from_secs(30)
+        );
+
+        // The call has less time left than the step's ceiling: the call wins, so
+        // the step cannot outlive it.
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_add(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now),
+        );
+        let run = RunControl::from_context(Some(&ctx), Duration::from_secs(600));
+        let step = run.step_budget(Duration::from_secs(30));
+        assert!(
+            step <= Duration::from_secs(10),
+            "a step cannot get more time than the call has left: {step:?}"
+        );
+        // The clock has moved by at most a hair, so anything near the full ten
+        // seconds proves the remainder — not the ceiling — is what clamped it.
+        assert!(
+            step > Duration::from_secs(9),
+            "a step gets what is left of the call: {step:?}"
+        );
+
+        // A spent deadline arms the step with nothing, so its timer arm fires at
+        // once instead of starting work the call has no time for.
+        ctx.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(
+            RunControl::from_context(Some(&ctx), Duration::from_secs(600))
+                .step_budget(Duration::from_secs(30)),
+            Duration::ZERO
+        );
+
+        // A control with no deadline behind it (a direct call) is unbounded: the
+        // ceiling stands alone.
+        assert_eq!(
+            RunControl::direct(Duration::from_secs(600)).step_budget(Duration::from_secs(30)),
+            Duration::from_secs(30)
         );
     }
 

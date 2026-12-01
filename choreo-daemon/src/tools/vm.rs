@@ -32,11 +32,13 @@
 //! `rustc +stable --version` probe, and the real `rustc` build with the linker it
 //! spawns — and all three run through the shared
 //! [`run_child`](super::child::run_child) primitive under one
-//! [`RunControl`]. Each has its own ceiling
-//! ([`VM_COMPILE_BUDGET`] for the build, [`RUSTC_PROBE_BUDGET`] and
-//! [`RUSTFMT_BUDGET`] for the two helpers), honours the call's cancel signal,
-//! and is stopped as a whole process group — so a cancelled or over-budget
-//! `run_riscv` leaves neither a compiler nor a linker behind.
+//! [`RunControl`]. Each step has its own ceiling ([`VM_COMPILE_BUDGET`] for the
+//! build, [`RUSTC_PROBE_BUDGET`] and [`RUSTFMT_BUDGET`] for the two helpers)
+//! clamped to what the call has left, so the whole sequence runs under one call
+//! budget and the build inherits what the two helpers did not spend. Every step
+//! honours the call's cancel signal and is stopped as a whole process group — so
+//! a cancelled or over-budget `run_riscv` leaves neither a compiler nor a linker
+//! behind.
 //!
 //! The three run **in sequence under one signal**, which is why the cancel has to
 //! be sticky: a wakeup consumed by `rustfmt` is gone for the build. The latch is
@@ -717,13 +719,16 @@ fn build_boilerplate() -> String {
 /// disagree.
 pub(crate) const VM_COMPILE_BUDGET: Duration = Duration::from_secs(60);
 
-/// How long the `rustc +stable --version` probe may run before it is killed:
-/// thirty seconds, because a version check that has not answered by then is a
-/// broken toolchain rather than a slow compiler.
+/// How long the `rustc +stable --version` probe may run: thirty seconds, because
+/// a version check that has not answered by then is a broken toolchain rather
+/// than a slow compiler. This is the step's ceiling; the probe is armed with it
+/// clamped to what the call has left.
 const RUSTC_PROBE_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long `rustfmt` may run: formatting one file is milliseconds of work, so
 /// thirty seconds bounds a hung binary without ever cutting a real format short.
+/// This is the step's ceiling; the formatter is armed with it clamped to what the
+/// call has left.
 const RUSTFMT_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long a cancelled subprocess's process group gets between `SIGTERM` and
@@ -814,7 +819,9 @@ fn format_rust_source(source: &str, run: RunControl<'_>) -> String {
     // a cancelled call.
     let Ok((output, _stop)) = run_child(SpawnSpec {
         cmd: &mut cmd,
-        budget: RUSTFMT_BUDGET,
+        // The formatter is the first step of the call, so this is the ceiling
+        // clamped to what the call has left rather than a fresh allowance.
+        budget: run.step_budget(RUSTFMT_BUDGET),
         cancel: run.cancel(),
         // A cancel gives the formatter its grace to exit cleanly; the deadline
         // is already too late for that.
@@ -1160,9 +1167,14 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // The probe's own ceiling, clamped to what the call has left: the formatter
+    // has already spent part of the call, and the probe must not start a fresh
+    // thirty seconds the call no longer has. The timeout message below names this
+    // number, so it has to be the one the child was armed with.
+    let probe_budget = run.step_budget(RUSTC_PROBE_BUDGET);
     let (version, probe_stop) = match run_child(SpawnSpec {
         cmd: &mut probe,
-        budget: RUSTC_PROBE_BUDGET,
+        budget: probe_budget,
         // The probe carries the call's signal, so a cancel that lands while it
         // runs kills this throwaway child at once — its policy is hard on both
         // triggers — instead of letting it sit out its ceiling while the user
@@ -1191,15 +1203,15 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
     // A cancel that landed on the probe is the CALL being cancelled, not a helper
     // failing, so it is reported with the wording every other step of the sequence
     // uses. A timeout keeps naming the helper: a toolchain check that hangs is a
-    // different problem from one the user stopped, and it is bounded by the
-    // probe's own ceiling rather than the call's budget.
+    // different problem from one the user stopped, and the number it names is the
+    // budget the probe actually expired on.
     match probe_stop {
         Some(Stop::Cancelled) => return Err(cancelled_message("compilation")),
         Some(Stop::TimedOut) => {
-            let probe = RunControl::direct(RUSTC_PROBE_BUDGET);
+            let timed_out = RunControl::direct(probe_budget);
             // `Some(Stop::TimedOut)` always maps to a message; the default is
             // unreachable.
-            return Err(probe
+            return Err(timed_out
                 .stopped(probe_stop, "rustc +stable --version")
                 .unwrap_or_default());
         }
@@ -1252,9 +1264,16 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // The build's ceiling clamped to what the call has left: what the formatter
+    // and the probe did not spend. `VM_COMPILE_BUDGET` is the number `RunRiscV`
+    // declares to the dispatcher, so this is the call's own budget measured from
+    // where the build actually begins rather than a fresh copy of it — a call whose
+    // helpers burned most of the time must not hand the compiler a full minute it
+    // no longer has.
+    let build_budget = run.step_budget(VM_COMPILE_BUDGET);
     let (output, stop) = match run_child(SpawnSpec {
         cmd: &mut build,
-        budget: run.budget(),
+        budget: build_budget,
         cancel: run.cancel(),
         // A cancel gives rustc its grace so the diagnostics it has already
         // produced still reach the pipe; an expired deadline kills at once,
@@ -1272,9 +1291,13 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
         }
     };
 
-    if let Some(message) = run.stopped(stop, "compilation") {
+    // The report names the budget the build was armed with, not the call's
+    // resolution-time number: clamped to the call's remainder, the smaller one is
+    // what actually expired.
+    let build_control = RunControl::direct(build_budget);
+    if let Some(message) = build_control.stopped(stop, "compilation") {
         warn!(
-            budget_secs = run.budget().as_secs(),
+            budget_secs = build_budget.as_secs(),
             cancelled = matches!(stop, Some(Stop::Cancelled)),
             "guest compilation did not finish; killed its process tree"
         );
