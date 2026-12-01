@@ -14,11 +14,6 @@
 //! [`SubstrateCredentialView`], [`OAuthKind`], [`OAuthGrantEncoding`], and
 //! [`OAuthCredentialView`] paths under `choreo_keystore` keep working.
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 pub mod crypto;
 pub mod error;
 pub mod paths;

@@ -1,23 +1,22 @@
-// Conformance client for the official `@modelcontextprotocol/conformance` suite.
-//
-// The suite starts a scenario server, then runs this binary with the server URL
-// as `argv[1]` and the scenario name in `MCP_CONFORMANCE_SCENARIO`. When the
-// runner passes `--spec-version`, the resolved version arrives in
-// `MCP_CONFORMANCE_PROTOCOL_VERSION`; the lifecycle is derived from it (dated
-// versions through 2025-11-25 use the stateful `initialize` handshake, while the
-// 2026-07-28 era is stateless). Some scenarios hand the client the exact tool
-// calls to make (e.g. the SEP-2243 custom-header encoding edge cases) in
-// `MCP_CONFORMANCE_CONTEXT`. This binary maps each scenario the client supports
-// onto `choreo-mcp` operations and exits non-zero only when the client itself
-// could not perform the scenario (a server-side tool error is judged from the
-// wire, not here).
-//
-// Not a shipped binary: it is a test fixture the conformance runner
-// (`scripts/mcp-conformance.sh`) and CI build and drive. Scenarios that need a
-// capability this client does not advertise (OAuth `auth/*`, elicitation) are
-// deliberately not handled and are recorded in the committed expected-failures
-// baseline instead.
-
+//! Conformance client for the official `@modelcontextprotocol/conformance` suite.
+//!
+//! The suite starts a scenario server, then runs this binary with the server URL
+//! as `argv[1]` and the scenario name in `MCP_CONFORMANCE_SCENARIO`. When the
+//! runner passes `--spec-version`, the resolved version arrives in
+//! `MCP_CONFORMANCE_PROTOCOL_VERSION`; the lifecycle is derived from it (dated
+//! versions through 2025-11-25 use the stateful `initialize` handshake, while the
+//! 2026-07-28 era is stateless). Some scenarios hand the client the exact tool
+//! calls to make (e.g. the SEP-2243 custom-header encoding edge cases) in
+//! `MCP_CONFORMANCE_CONTEXT`. This binary maps each scenario the client supports
+//! onto `choreo-mcp` operations and exits non-zero only when the client itself
+//! could not perform the scenario (a server-side tool error is judged from the
+//! wire, not here).
+//!
+//! Not a shipped binary: it is a test fixture the conformance runner
+//! (`scripts/mcp-conformance.sh`) and CI build and drive. Scenarios that need a
+//! capability this client does not advertise (OAuth `auth/*`, elicitation) are
+//! deliberately not handled and are recorded in the committed expected-failures
+//! baseline instead.
 use choreo_mcp::{McpProtocolMode, McpServer, McpServerConfig, McpTransport};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;

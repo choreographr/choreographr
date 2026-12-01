@@ -18,11 +18,6 @@
 //! - [`tg_api`] — the minimal Telegram Bot API client ([`Bot`](tg_api::Bot))
 //!   that [`telegram`] drives.
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 use anyhow::{Context, bail};
 use choreo_proto::{
     ClientMessage, ClientMessageType, DaemonMessage, DaemonMessageType, read_message, socket_path,

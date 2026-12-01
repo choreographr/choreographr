@@ -45,16 +45,6 @@ CARGO_FLAGS := env_var_or_default("CARGO_FLAGS", "")
 cross_config := "--config 'profile.dev.rustflags=[]'"
 cross_rustflags := "-Cdebuginfo=0"
 
-# The crates whose rustdoc is held to `--no-deps -D warnings` by `doc-check` and
-# whose public API carries `#![warn(missing_docs)]` (enforced as an error by
-# clippy-strict's `-D warnings` via the normal compile). This list GROWS as each
-# crate is migrated from ARCHITECTURE.md prose to self-contained in-source
-# rustdoc, so the gate stays green throughout the migration — a crate joins only
-# once its public items are documented and its rustdoc is warning-free. See
-# AGENTS.md → Documentation for the split (rustdoc owns the per-module API
-# reference; ARCHITECTURE.md owns the cross-cutting system view).
-doc_crates := "-p choreo-shared -p choreo-image -p choreo-sockreg -p choreo-power-events -p choreo-sanitize -p choreo-markdown -p choreo-keystore -p choreo-transport -p choreo-tui -p choreo-gui -p choreo-blockchain -p choreo-mcp -p choreo-im -p choreo-content -p choreo-client-core -p choreo-acp -p choreo-proto -p choreo-ai-protocols -p choreo-daemon"
-
 # The declared MSRV floor, read from the single source of truth — the root
 # manifest's `[workspace.package]` `rust-version` — rather than hard-coded
 # here: the number moves when the workspace adopts a newly stabilized std API
@@ -678,17 +668,20 @@ install args="":
 
 # ── docs & maintenance ────────────────────────────────────────────────────────
 
-# Fail on any rustdoc warning across the migrated crates (`doc_crates`): broken
-# and private intra-doc links, bare URLs, invalid HTML/code blocks, redundant
-# links. `--no-deps` documents only the named crates, so a dependency's docs
-# never fail our gate. `--all-features` gives rustdoc the feature surface
-# `clippy-strict` already compiles: a link inside a feature-gated module is only
-# reachable — and so only checked — with that feature on, so a default-features
-# build leaves a broken link there invisible until a release enables the feature.
-# A `pre-commit` step; the crate list grows as the ARCHITECTURE.md → rustdoc
-# migration advances.
+# Fail on any rustdoc warning across the whole workspace: broken and private
+# intra-doc links, bare URLs, invalid HTML/code blocks, redundant links.
+# `--no-deps` documents only workspace crates, so a dependency's docs never fail
+# our gate. `--all-features` gives rustdoc the feature surface `clippy-strict`
+# already compiles: a link inside a feature-gated module is only reachable — and
+# so only checked — with that feature on, so a default-features build leaves a
+# broken link there invisible until a release enables the feature. `--workspace`
+# rather than a hand-maintained crate list: every crate is migrated, and a list
+# can silently omit a member (it did omit the root bin crate) where `--workspace`
+# cannot. Doc coverage is the whole workspace, so no crate escapes the gate by
+# not being listed. See AGENTS.md → Documentation for the ARCHITECTURE.md split.
+# A `pre-commit` step.
 doc-check: _require-zig
-    RUSTDOCFLAGS="-D warnings" cargo doc {{ CARGO_FLAGS }} --no-deps --all-features {{ doc_crates }}
+    RUSTDOCFLAGS="-D warnings" cargo doc {{ CARGO_FLAGS }} --workspace --no-deps --all-features
 
 # Build API documentation for the workspace (without dependencies)
 doc: _require-zig

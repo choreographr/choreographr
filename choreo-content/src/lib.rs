@@ -22,11 +22,6 @@
 //!
 //! [tokio sidecar runtime]: runtime
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 // `acuity_runtime` is codegen output (subxt's runtime types, ~10k lines): its
 // many `#[allow(...)]`s (rustc lints + `clippy::all`) cannot be `#[expect]`ed —
 // which lints fire varies by feature/consumer — and the file must not be

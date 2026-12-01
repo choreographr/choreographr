@@ -13,11 +13,6 @@
 //! highlighting, connection handling, and all direct-to-stdout terminal OSC
 //! emission (the crate-private `terminal` module) — is crate-private.
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 // `pub`: the poll/dial helpers are exercised from tests/it/autostart_poll.rs
 // (the integration suite — real waits and real sockets must not live in the
 // unit-test module per AGENTS.md), which needs cross-crate visibility.

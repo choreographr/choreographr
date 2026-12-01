@@ -10,11 +10,6 @@
 //! two framing paths share, and [`choreo_proto::len_prefix`] holds the one
 //! big-endian length-prefix codec both of them use.
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 mod buf;
 
 pub mod error;

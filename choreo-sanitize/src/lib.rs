@@ -30,11 +30,6 @@
 //! (terminal render filter), `choreo-blockchain` (node-output sanitizer),
 //! `choreo-client-core` (live streaming cap).
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 pub mod child_env;
 
 use unicode_general_category::{GeneralCategory, get_general_category};

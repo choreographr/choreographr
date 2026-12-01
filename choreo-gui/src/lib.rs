@@ -9,11 +9,6 @@
 //! The crate's binary (`src/bin/choreo-gui.rs`) is a thin wrapper around
 //! [`main`], which resolves the connection mode and launches the Dioxus app.
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 mod client;
 mod components;
 mod hooks;

@@ -42,11 +42,6 @@
 //! ([`sessions::SessionManager`], [`pending::PendingRequests`]) needs no
 //! locking.
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 pub mod acp_handler;
 pub mod acp_jsonrpc;
 pub mod acp_reader;

@@ -76,7 +76,7 @@ rustix.workspace = true
 # `initialize` era and the stateless `server/discover` era per scenario.
 [[bin]]
 name = "mcp-fixture-server"
-path = "tests/fixtures/fixture_server.rs"
+path = "tests/fixtures/fixture_server_main.rs"
 
 # Conformance harness: the client process the official
 # `@modelcontextprotocol/conformance` suite runs against each scenario server

@@ -556,7 +556,7 @@ The daemon's tool machinery — the typed `Tool` trait, its type-erased `ToolDyn
 counterpart, the `ToolRegistry` that owns and dispatches every tool, and the
 `define_tool!` macro — is documented in-source (see `choreo-daemon`'s `tools`
 module, `cargo doc -p choreo-daemon` / `just doc`), held complete by the
-`#![warn(missing_docs)]` + `doc-check` gate.
+workspace `missing_docs` lint + `doc-check` gate.
 
 Three dispatch paths cross the tool boundary, and the split is a contract, not
 an implementation detail: two JSON paths (`ToolDyn::execute_json` and

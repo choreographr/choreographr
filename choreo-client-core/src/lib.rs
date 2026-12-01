@@ -37,11 +37,6 @@
 //! fixtures shared by other crates' tests; production consumers must never
 //! enable it (see its module docs).
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 pub mod command_catalog;
 pub mod connection;
 pub mod credentials;

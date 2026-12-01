@@ -47,11 +47,6 @@
 //! budget rather than a per-side one, so a tall screenshot or a wide panorama is
 //! admitted while a decompression bomb of any shape is rejected.
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 use tracing::warn;
 
 mod colour;

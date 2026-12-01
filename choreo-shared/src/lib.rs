@@ -59,11 +59,6 @@
 //! Logging precedence follows the Unix convention: **explicit CLI flags win
 //! over the ambient environment** (see [`logging`]).
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 pub mod atomic_write;
 pub mod clap_styles;
 pub mod credential;

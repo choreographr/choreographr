@@ -13,11 +13,6 @@
 //! * `math` — math/prose classification (`math::detect`) and the LaTeX →
 //!   Unicode printer (`math::pretty`).
 
-// Part of the ARCHITECTURE.md → rustdoc migration (see AGENTS.md → Documentation):
-// every public item carries docs, enforced as a hard error by clippy-strict's
-// `-D warnings`.
-#![warn(missing_docs)]
-
 use thiserror::Error;
 
 mod html;

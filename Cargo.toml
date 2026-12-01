@@ -202,6 +202,20 @@ dependent-version = "fix"
 unused_dependencies = "deny"
 unused_workspace_dependencies = "deny"
 
+# Rustc lints for every member (and the root package), inherited through
+# `[lints] workspace = true` in each manifest.
+#
+# `missing_docs` is declared here rather than as a `#![warn(missing_docs)]`
+# crate-root attribute in each library: every member already inherits this
+# table, so a crate that joins the workspace is held to it on arrival instead of
+# having to remember a second, per-crate step. `clippy-strict`'s `-D warnings`
+# turns it into a build failure, and `doc-check` holds the same crates' rustdoc
+# (links, HTML, bare URLs) to the same standard — see AGENTS.md → Documentation
+# for why the per-module API reference lives in rustdoc while ARCHITECTURE.md
+# keeps the cross-cutting view.
+[workspace.lints.rust]
+missing_docs = "warn"
+
 # Workspace-wide clippy lints, inherited by every member (and the root
 # package) via `[lints] workspace = true`. Modeled on the "strict lints"
 # configuration popularized by No Boilerplate
