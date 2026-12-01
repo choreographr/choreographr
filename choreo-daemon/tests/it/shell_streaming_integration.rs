@@ -1,5 +1,6 @@
-use choreo_daemon::tools::child::Stop;
-use choreo_daemon::tools::shell_util::{RecordFraming, run_shell_streaming, spawn_with_streaming};
+use choreo_daemon::tools::test_support::{
+    RecordFraming, Stop, run_shell_streaming, spawn_with_streaming,
+};
 use choreo_daemon::{ShArgs, execute_sh_tool};
 use std::path::Path;
 use std::time::Duration;

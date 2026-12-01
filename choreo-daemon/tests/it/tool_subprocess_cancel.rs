@@ -3,8 +3,9 @@
 //!
 //! Every test here spawns real processes, which is why the suite lives under
 //! `tests/` rather than beside the code it pins (AGENTS.md → Test Discipline).
-//! The behaviour under test is
-//! [`choreo_daemon::tools::child`]'s: a stop signals the child's whole **process
+//! The behaviour under test is the spawn primitive's (`tools::child`, which is
+//! crate-private — every item used here arrives through the `test-utils` seam
+//! below): a stop signals the child's whole **process
 //! group** (a Job Object on Windows), never just the direct child, and the kill
 //! style is chosen by the *trigger* — a cancel gets `SIGTERM` and a short grace
 //! so handlers can flush and clean up, an expired deadline gets `SIGKILL` at
@@ -37,10 +38,11 @@
 //! absence: a killed orphan's zombie is reaped by init a moment later.
 
 use choreo_daemon::tools::cancel::{CancelSignal, cancel_pair};
+use choreo_daemon::tools::test_support::{
+    KillPolicy, OutputMode, RecordFraming, SpawnSpec, Stop, run_child, spawn_with_streaming,
+};
 #[cfg(unix)]
-use choreo_daemon::tools::child::test_support::{open_pidfd, setup_child, signal_child_tree};
-use choreo_daemon::tools::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
-use choreo_daemon::tools::shell_util::{RecordFraming, spawn_with_streaming};
+use choreo_daemon::tools::test_support::{open_pidfd, setup_child, signal_child_tree};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
 #[cfg(unix)]
 use std::io::{BufRead, BufReader};

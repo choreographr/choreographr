@@ -266,7 +266,22 @@ pub mod cancel;
 /// The one way a tool spawns a subprocess: child hardening, the platform
 /// process-tree kill switches, bounded pipe drains, and the wait over
 /// done/cancel/deadline (`run_child`).
-pub mod child;
+///
+/// Crate-private: spawning a tool child is an implementation detail of the
+/// tools in this module, not something an embedder drives. The integration
+/// suite — the one consumer outside the crate — reaches the primitive through
+/// the feature-gated `test_support` seam re-exported below.
+mod child;
+// The spawn primitive's seam, hoisted to this public level because `child`
+// itself is crate-private: the `pub` items a private module holds are reachable
+// from outside only through an explicit re-export, and this one exists only
+// under the crate's `test-utils` feature (its own dev-dependency enables it for
+// test builds), hidden from the published docs — the same shape as `vm`'s
+// `format_rust_source_for_test`.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub use child::test_support;
+
 /// The session-level [`ToolContext`](context::ToolContext) and configuration
 /// threaded through tool execution.
 pub mod context;
@@ -338,8 +353,12 @@ pub(crate) mod sh;
 // Startup POSIX-shell resolution for the `sh` tool (tier-major, cached).
 pub(crate) mod shell_resolver;
 /// The shell tools' own half of execution: shell records (framing, formatting,
-/// byte budgeting) and their thin wrappers over [`child::run_child`].
-pub mod shell_util;
+/// byte budgeting) and their thin wrappers over `child::run_child`.
+///
+/// Crate-private for the same reason as `child`: the shell group is one of the
+/// tools in this module, and its spawn wrappers hand over the same
+/// process-management types that module keeps internal.
+pub(crate) mod shell_util;
 pub mod subsession;
 pub(crate) mod time;
 pub(crate) mod vm;

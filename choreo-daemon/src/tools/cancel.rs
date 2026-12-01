@@ -152,9 +152,9 @@ impl CancelSignal {
     /// *sleep* on a cancel: its receiver is [`crossbeam_channel::never`], so a
     /// wait armed on it stays blocked on its other arms. That split is the point
     /// — a nested child refuses to start once the call is cancelled (the
-    /// pre-spawn latch gate in [`run_child`](super::child::run_child)), while a
-    /// child that is already running is still bounded only by its budget, since
-    /// a latch answers questions and cannot wake a wait.
+    /// pre-spawn latch gate in `run_child`), while a child that is already
+    /// running is still bounded only by its budget, since a latch answers
+    /// questions and cannot wake a wait.
     #[must_use]
     pub fn latched_only(&self) -> Self {
         Self {

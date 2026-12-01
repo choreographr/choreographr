@@ -187,8 +187,7 @@ pub enum OutputMode {
 ///
 /// A newtype (rather than a raw `usize`) so a caller cannot pass an arbitrary
 /// reservation: the shell group derives its value from the *same* display
-/// command it will format
-/// ([`RecordFraming::shell`](super::shell_util::RecordFraming::shell)), so the
+/// command it will format (`RecordFraming::shell`), so the
 /// reserved and the actual framing cannot drift. Direct callers that format the
 /// output themselves use [`RecordFraming::none`].
 #[derive(Debug, Clone, Copy)]
@@ -657,13 +656,21 @@ impl Drop for Reaper {
 
 /// The test seam for the integration suite.
 ///
-/// The subprocess-spawning cases that pin `setup_child` and `signal_child_tree`
-/// live in `tests/it/tool_subprocess_cancel.rs`, because a test that spawns real
-/// processes belongs in the crate-level suite rather than beside the code (see
-/// AGENTS.md → Test Discipline), and it needs these three functions, which are
-/// not public API. `platform` is a private module, so the `pub` items it holds
-/// are reachable only through this seam — compiled only under the crate's
-/// `test-utils` feature, which its own dev-dependency enables for test builds,
+/// The spawn primitive's *process* behaviour is what the crate-level suite
+/// pins: the process-group and parent-death isolation, the per-trigger kill
+/// escalation, the bounded drains, and the shell wrappers that sit on top of
+/// them. Those cases spawn real subprocesses, so they live under `tests/it/`
+/// (`tool_subprocess_cancel.rs` and `shell_streaming_integration.rs`) rather
+/// than beside the code (see AGENTS.md → Test Discipline) — and that suite is
+/// the only consumer outside this crate. Nothing an embedder needs is here:
+/// every tool subprocess is spawned by the tools themselves, so [`run_child`],
+/// the types its spec is built from, the shell group's two spawn wrappers on
+/// top of it, and `platform`'s hardening/signal helpers are all crate-private.
+///
+/// Both modules they come from are private, and so is this one, so the `pub`
+/// items they hold are reachable from outside only through this seam —
+/// re-exported as `tools::test_support`, compiled only under the crate's
+/// `test-utils` feature (which its own dev-dependency enables for test builds),
 /// and `#[doc(hidden)]` so it never appears in the published surface. The same
 /// shape as `vm`'s `format_rust_source_for_test`.
 #[cfg(feature = "test-utils")]
@@ -674,6 +681,14 @@ pub mod test_support {
     // `killpg`, so there is nothing here for a Windows test to call.
     #[cfg(unix)]
     pub use super::platform::{open_pidfd, signal_child_tree};
+    // `Kill` rides along because it is `KillPolicy`'s field type: a seam that
+    // handed out the policy without the kill style it is made of could not be
+    // used to build a `SpawnSpec`.
+    pub use super::{Kill, KillPolicy, OutputMode, RecordFraming, SpawnSpec, Stop, run_child};
+    // The shell group's wrappers are the layer most of the suite drives (a
+    // streamed run is what lets a test fire a cancel on a *live* child), and
+    // they take the same spec types, so they belong in the same seam.
+    pub use crate::tools::shell_util::{run_shell_streaming, spawn_with_streaming};
 }
 
 #[cfg(test)]

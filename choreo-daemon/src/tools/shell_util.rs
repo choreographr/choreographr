@@ -28,7 +28,7 @@ use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
 // to the spawn primitive (it is a field of [`SpawnSpec`]), but the value the shell
 // group reserves is derived from its own record format, which is this module's
 // concern.
-pub use super::child::RecordFraming;
+pub(crate) use super::child::RecordFraming;
 use super::context::ToolContext;
 use super::run::RunControl;
 use super::{SHELL_DEFAULT_TIMEOUT_MS, ToolExecError, finish_tool_output_sanitized};
@@ -167,7 +167,7 @@ impl RecordFraming {
     /// Framing for `format_shell_output`'s `$ {display_cmd}\n` record, computed
     /// from the same display command that will be formatted.
     #[must_use]
-    pub fn shell(display_cmd: &str) -> Self {
+    pub(crate) fn shell(display_cmd: &str) -> Self {
         Self(shell_output_framing_reservation(display_cmd))
     }
 }
@@ -221,7 +221,7 @@ pub(crate) fn spawn_with_watchdog(
 /// prefix, the exit-code footer, and the truncation marker) *inside* the stream
 /// budget so the final cap is a no-op and the recorded body contains exactly the
 /// streamed bytes, even when the stream is truncated. [`run_shell_streaming`]
-/// computes it via [`RecordFraming::shell`]; direct callers that format the output
+/// computes it via `RecordFraming::shell`; direct callers that format the output
 /// themselves pass [`RecordFraming::none`].
 ///
 /// A stop — an expired deadline or the call's cancel signal — unwedges the
@@ -232,6 +232,11 @@ pub(crate) fn spawn_with_watchdog(
 ///
 /// Returns Err if the call is already cancelled (nothing is spawned at all), the
 /// child cannot be spawned, its pipes were not piped, or waiting for it fails.
+// Declared `pub` so the `test-utils` seam re-exported as `tools::test_support`
+// can hand it outside the crate: a `pub(crate)` item cannot be re-exported
+// publicly (E0364), and the integration suite drives this wrapper directly. This
+// module is crate-private, so the declaration is what the seam reaches through,
+// not what an embedder sees.
 pub fn spawn_with_streaming(
     cmd: &mut Command,
     budget: Duration,
@@ -286,6 +291,9 @@ fn shell_output_framing_reservation(display_cmd: &str) -> usize {
 ///
 /// Returns Err under the same conditions as [`spawn_with_streaming`] (spawn
 /// failure, a wait failure).
+// `pub` for the same reason as `spawn_with_streaming`: this module is
+// crate-private, and the seam re-exports the wrapper the integration suite
+// calls.
 pub fn run_shell_streaming(
     cmd: &mut Command,
     display_cmd: &str,
