@@ -16,9 +16,10 @@
 // unsafe fn in this generated crate contains intentional unsafe operations.
 
 // Items below marked `#[cfg(not(test))]` are guest-only (heap + global allocator).
-// When this file is compiled for host-side testing (via include! in vm.rs's
-// #[cfg(test)] module), those items are excluded to avoid conflicts with the
-// host's global allocator and to suppress unused-import warnings.
+// When this file is compiled for host-side testing (via include! in
+// boilerplate.rs's #[cfg(test)] module), those items are excluded to avoid
+// conflicts with the host's global allocator and to suppress unused-import
+// warnings.
 
 #[allow(dead_code, unused_imports)]
 #[expect(clippy::useless_attribute)]
