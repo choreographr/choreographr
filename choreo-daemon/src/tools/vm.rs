@@ -1213,12 +1213,15 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
     match probe_stop {
         Some(Stop::Cancelled) => return Err(cancelled_message("compilation")),
         Some(Stop::TimedOut) => {
-            let timed_out = RunControl::direct(probe_budget);
             // `Some(Stop::TimedOut)` always maps to a message; the default is
-            // unreachable.
-            return Err(timed_out
-                .stopped(probe_stop, "rustc +stable --version")
-                .unwrap_or_default());
+            // unreachable. The budget is the probe's own clamped one — the number
+            // that expired — which is not the control's.
+            return Err(RunControl::stopped_at(
+                probe_stop,
+                "rustc +stable --version",
+                probe_budget,
+            )
+            .unwrap_or_default());
         }
         None => {}
     }
@@ -1299,8 +1302,7 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
     // The report names the budget the build was armed with, not the call's
     // resolution-time number: clamped to the call's remainder, the smaller one is
     // what actually expired.
-    let build_control = RunControl::direct(build_budget);
-    if let Some(message) = build_control.stopped(stop, "compilation") {
+    if let Some(message) = RunControl::stopped_at(stop, "compilation", build_budget) {
         warn!(
             budget_secs = build_budget.as_secs(),
             cancelled = matches!(stop, Some(Stop::Cancelled)),
