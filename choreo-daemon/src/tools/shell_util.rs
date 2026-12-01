@@ -105,10 +105,12 @@ impl<'a> ShellRun<'a> {
     }
 }
 
-/// The budget in whole milliseconds, saturating rather than truncating: a
-/// budget beyond `u64::MAX` milliseconds is not worth a lossy label.
+/// The budget in whole milliseconds, saturating rather than truncating.
+///
+/// [`super::child::budget_millis`] is the one conversion: the spawn log and the
+/// shell record must never round the same budget differently.
 fn budget_millis(budget: Duration) -> u64 {
-    u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)
+    super::child::budget_millis(budget)
 }
 
 /// Candidate file names PATH lookup would consider for `name`.
@@ -340,11 +342,11 @@ pub fn run_shell_streaming(
 /// A stopped command's captured output is discarded in favour of the stop
 /// marker: the tool is the only layer that knows the child died from a signal
 /// rather than on its own, and a half-written line from a killed process would
-/// otherwise read as output that succeeded. `Finished` is not a stop trigger, so
-/// it renders like a normal exit. `Stop::Cancelled` here always describes a
-/// cancel that landed on the *running* command; one that arrived before it
-/// started never reaches this function, because the spawn itself was refused
-/// (see [`spawn_with_watchdog`]).
+/// otherwise read as output that succeeded. `None` renders like a normal exit.
+/// `Stop::Cancelled` here always describes a cancel that landed on the
+/// *running* command; one that arrived before it started never reaches this
+/// function, because the spawn itself was refused (see
+/// [`spawn_with_watchdog`]).
 pub(crate) fn format_shell_output(
     display_cmd: &str,
     output: &Output,
@@ -368,7 +370,7 @@ pub(crate) fn format_shell_output(
                 Some("\n[command cancelled]\n\nExit code: -1".to_string()),
             );
         }
-        None | Some(Stop::Finished) => {}
+        None => {}
     }
     // The streaming path folds stderr into `output.stdout` (see
     // `spawn_with_streaming`), so no copy is needed there; the buffered path
@@ -486,17 +488,14 @@ mod tests {
 
     #[test]
     fn format_shell_output_finished_shows_exit_code() {
-        // No stop trigger (and `Finished`, which is never a trigger) renders the
-        // command's real body and exit code.
-        for stop in [None, Some(Stop::Finished)] {
-            let output = shell_output(b"hello\nworld", b"", std::process::ExitStatus::from_raw(0));
-            let result = format_shell_output("echo hello", &output, 5000, stop);
-            assert!(!result.contains("timed out"), "{result}");
-            assert!(!result.contains("cancelled"), "{result}");
-            assert!(result.contains("hello"), "{result}");
-            assert!(result.contains("world"), "{result}");
-            assert!(result.contains("Exit code: 0"), "{result}");
-        }
+        // No stop trigger renders the command's real body and exit code.
+        let output = shell_output(b"hello\nworld", b"", std::process::ExitStatus::from_raw(0));
+        let result = format_shell_output("echo hello", &output, 5000, None);
+        assert!(!result.contains("timed out"), "{result}");
+        assert!(!result.contains("cancelled"), "{result}");
+        assert!(result.contains("hello"), "{result}");
+        assert!(result.contains("world"), "{result}");
+        assert!(result.contains("Exit code: 0"), "{result}");
     }
 
     #[test]

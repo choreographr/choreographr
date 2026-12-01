@@ -257,9 +257,9 @@ fn git_command(work_dir: &Path, args: &[String]) -> std::process::Command {
 /// all the model needs to know.
 fn stopped_error(stop: Option<Stop>, budget: Duration) -> Option<ToolError> {
     match stop {
-        // `Finished` is the value a caller that carries a `Stop` by value needs;
-        // `run_child` never reports it, and a child that exited is a real result.
-        None | Some(Stop::Finished) => None,
+        // `run_child` reports a stop only for a trigger that actually fired on a
+        // running child, so no stop means a real result.
+        None => None,
         Some(Stop::TimedOut) => Some(ToolError::Other(format!(
             "git command timed out after {}s and was stopped",
             budget.as_secs()
@@ -779,7 +779,6 @@ mod tests {
         // Only a stop that actually landed is reported, and it must never be
         // rendered as a completed push.
         assert!(stopped_error(None, GIT_TIMEOUT).is_none());
-        assert!(stopped_error(Some(Stop::Finished), GIT_TIMEOUT).is_none());
 
         let timed_out = stopped_error(Some(Stop::TimedOut), Duration::from_secs(600))
             .expect("a timed-out run is an error")

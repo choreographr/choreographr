@@ -37,10 +37,16 @@
 //! absence: a killed orphan's zombie is reaped by init a moment later.
 
 use choreo_daemon::tools::cancel::{CancelSignal, cancel_pair};
+#[cfg(unix)]
+use choreo_daemon::tools::child::test_support::{open_pidfd, setup_child, signal_child_tree};
 use choreo_daemon::tools::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
 use choreo_daemon::tools::shell_util::{RecordFraming, spawn_with_streaming};
 use crossbeam_channel::{Receiver, RecvTimeoutError};
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::Child;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
@@ -296,6 +302,56 @@ fn a_background_job_dies_with_the_group() {
     await_pid_gone(leader, "the cancel").expect("the cancel must kill the shell");
     await_pid_gone(background, "the group kill")
         .expect("the group kill must reach the backgrounded job");
+}
+
+/// A cancel must kill a **grandchild that ignores `SIGTERM`** — the process the
+/// escalation after the grace exists for.
+///
+/// The `SIGTERM` reaches the whole group, and the outer shell (default disposition)
+/// exits at once, which leaves the grandchild. The final `SIGKILL` is addressed by
+/// the leader's pid, which is the process-group id, so it only reaches the group
+/// while the leader is still allocated: the reaper observes the exit without
+/// reaping, and the leader stays a zombie until the tree has been signalled.
+///
+/// The grandchild sets `SIG_IGN` before the cancel fires, and `SIG_IGN` is
+/// inherited across `exec`, so its own `sleep` ignores the `SIGTERM` too. Its
+/// readiness line makes "the trap is installed" an event rather than a timing
+/// assumption.
+#[cfg(unix)]
+#[test]
+#[ignore = "integration"]
+fn a_cancel_kills_a_grandchild_that_ignores_sigterm() {
+    let (signal, handle) = cancel_pair();
+    let (done, stream) = spawn_streaming_in_background(
+        sh(
+            "sh -c 'trap \"\" TERM; echo innerready; sleep 60' &\necho inner $!\necho ready $$\nsleep 60",
+        ),
+        signal,
+    );
+
+    let mut text = String::new();
+    await_stream_line(&stream, &mut text, "innerready")
+        .expect("the grandchild must install its SIGTERM trap before the cancel");
+    await_stream_line(&stream, &mut text, "inner ")
+        .expect("the child must report the grandchild's pid");
+    await_stream_line(&stream, &mut text, "ready ").expect("the child must report readiness");
+    let ignored = pid_after(&text, "inner ").expect("the `inner` line must carry a pid");
+    let leader = pid_after(&text, "ready ").expect("the readiness line must carry the shell's pid");
+    assert!(
+        pid_alive(leader),
+        "the shell must still be running when the cancel fires"
+    );
+    assert!(
+        pid_alive(ignored),
+        "the grandchild must be running when the cancel fires"
+    );
+
+    handle.send();
+    let (_output, stop) = await_run(&done).expect("the cancelled call must return");
+    assert_eq!(stop, Some(Stop::Cancelled));
+    await_pid_gone(leader, "the cancel").expect("the cancel must kill the shell");
+    await_pid_gone(ignored, "the escalation's SIGKILL")
+        .expect("the escalation must kill a grandchild that ignored SIGTERM");
 }
 
 /// The escape hatch, and the counterweight to the test above: a grandchild that
@@ -981,4 +1037,166 @@ fn format_rust_source_preserves_valid_code() {
     let src = "fn main() {\n    let x = 1;\n}\n";
     let result = choreo_daemon::format_rust_source_for_test(src);
     assert_eq!(result, "fn main() {\n    let x = 1;\n}");
+}
+
+// ── the platform layer: the spawn's own properties ───────────────────────────
+//
+// Below `run_child`: these call `setup_child`, `signal_child_tree` and
+// `open_pidfd` directly (through the crate's `test-utils` seam), because what each
+// pins — the process group the child is placed in, the armed parent-death signal,
+// the two signal paths — is a property of the spawn, not of the wait.
+
+/// Reap a spawned child on every exit path, including a panicking assertion.
+///
+/// `setup_child` deliberately places children in their own process group, which
+/// also puts them *outside* the test runner's cleanup scope: a leaked child would
+/// otherwise run to its own end and nextest could not reach it, because it lives
+/// in a different group.
+#[cfg(unix)]
+struct ReapOnDrop(Child);
+
+#[cfg(unix)]
+impl Drop for ReapOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The child must lead its **own** process group, because that is what makes
+/// `killpg` reach its tree instead of this process's group.
+#[cfg(unix)]
+#[test]
+#[ignore = "integration"]
+fn setup_child_places_child_in_its_own_process_group() {
+    // `sh -c 'echo $$; …'` reports its own pid, then blocks so the test can inspect
+    // the process group before killing it. Without `process_group(0)` the child
+    // inherits this process's group (pgid == the test's pid) and the assertion
+    // fails.
+    let mut cmd = sh("echo $$; exec sleep 60");
+    setup_child(&mut cmd);
+
+    let mut child = cmd.spawn().expect("spawn child");
+    let stdout = child.stdout.take().expect("take stdout");
+    // A panicking assertion below must not leave the child behind: it lives in its
+    // own group, so nothing else can clean it up.
+    let _reap = ReapOnDrop(child);
+
+    let mut reader = BufReader::new(stdout);
+    let mut pid_line = String::new();
+    reader.read_line(&mut pid_line).expect("read the child pid");
+    let child_pid = pid_line.trim().parse::<i32>().expect("parse the child pid");
+
+    let pid = rustix::process::Pid::from_raw(child_pid).expect("a parsed pid is nonzero");
+    let pgid = rustix::process::getpgid(Some(pid)).expect("getpgid on a live child");
+    assert_eq!(
+        pgid.as_raw_pid(),
+        child_pid,
+        "the child must be the leader of its own process group"
+    );
+}
+
+/// The parent-death signal must end a child whose spawning thread exits while the
+/// daemon lives on — the Unix counterpart of the Windows Job Object's
+/// `KILL_ON_JOB_CLOSE`, and the reason a daemon crash cannot leave a build
+/// running forever.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "integration"]
+fn pdeathsig_terminates_the_child_when_its_spawning_thread_exits() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    let (child_tx, child_rx) = crossbeam_channel::bounded::<Child>(1);
+    let spawner = std::thread::spawn(move || {
+        let mut cmd = Command::new("sh");
+        // The child prints one line AFTER exec, which proves the pre-exec hook ran
+        // and the signal is armed, then blocks. `exec sleep` keeps the armed signal
+        // on the same process, whose default disposition ends it.
+        cmd.args(["-c", "echo armed; exec sleep 5"])
+            .stdout(Stdio::piped());
+        setup_child(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn child");
+        let stdout = child.stdout.take().expect("take stdout");
+        let mut line = String::new();
+        BufReader::new(stdout)
+            .read_line(&mut line)
+            .expect("read the child's readiness line");
+        assert_eq!(line.trim(), "armed");
+        // Hand the child over and exit: the armed signal fires on THIS thread's
+        // exit, which is the property under test.
+        child_tx.send(child).expect("hand the child to the test");
+    });
+
+    // Bounded, so a broken hand-off fails the case instead of hanging the suite.
+    let child = child_rx.recv_timeout(RESULT_DEADLINE).unwrap_or_else(|e| {
+        panic!("the spawner must hand the child over within {RESULT_DEADLINE:?}: {e}")
+    });
+    let mut reap = ReapOnDrop(child);
+    // The wait is the rendezvous: it cannot return until the signal has been
+    // delivered (or the child's own `sleep 5` ended it, which the assertion below
+    // catches).
+    let status = reap.0.wait().expect("wait for the child");
+    spawner.join().expect("spawner thread");
+    assert_eq!(
+        status.signal(),
+        Some(rustix::process::Signal::TERM.as_raw()),
+        "the child must have been terminated by SIGTERM, not left to finish: {status:?}"
+    );
+}
+
+/// A child that is **not** its group's leader must be reached by the direct-signal
+/// fallback, never by `killpg`.
+///
+/// Without the group isolation the child shares this process's group, so the pid is
+/// not a group id: `killpg` would either fail or — in the recycled-pid case —
+/// address an orphaned group and take down an unrelated tree. Guards the fallback
+/// branch against silently becoming dead code.
+#[cfg(unix)]
+#[test]
+#[ignore = "integration"]
+fn signal_child_tree_falls_back_to_direct_signal_when_not_group_leader() {
+    // `exec` makes the shell replace itself with `sleep`, so the direct signal
+    // reaches the only process there is and no orphan grandchild outlives it.
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", "exec sleep 30"]);
+    let child = cmd.spawn().expect("spawn child");
+    let pid = child.id();
+    let mut reap = ReapOnDrop(child);
+
+    assert!(
+        signal_child_tree(pid, None, rustix::process::Signal::KILL),
+        "the direct-signal fallback must reach a non-leader child"
+    );
+    // The child must have been SIGKILLed, not exited cleanly.
+    assert!(!reap.0.wait().expect("wait on the killed child").success());
+}
+
+/// With a pidfd pinning the child's identity, the signal must reach the leader
+/// through `pidfd_send_signal` and then sweep the group. Guards the Linux-only
+/// pidfd branch against silently becoming dead code.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "integration"]
+fn signal_child_tree_kills_group_through_pinned_pidfd() {
+    let mut cmd = sh("sleep 30");
+    setup_child(&mut cmd);
+    let child = cmd.spawn().expect("spawn child");
+    let pid = child.id();
+    // Wrapped before the skip below, so the child is reaped on either path (a
+    // `sleep 30` would otherwise linger until the test process exits).
+    let mut reap = ReapOnDrop(child);
+    // pidfd_open can be unavailable (kernel < 5.3, seccomp policy) even though the
+    // child is alive; production degrades to the PID-based path in exactly that
+    // case, so the case skips rather than failing.
+    let Some(pidfd) = open_pidfd(pid) else {
+        eprintln!("pidfd_open unavailable on this host; skipping the pinned-pidfd case");
+        return;
+    };
+
+    assert!(
+        signal_child_tree(pid, Some(&pidfd), rustix::process::Signal::KILL),
+        "the pinned pidfd must reach a leader child"
+    );
+    // The child must have been SIGKILLed, not exited cleanly.
+    assert!(!reap.0.wait().expect("wait on the killed child").success());
 }

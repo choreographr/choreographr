@@ -11,7 +11,7 @@
 //!   interleaving line merger, and the byte caps that keep a streamed run's
 //!   recorded body identical to what the client saw live.
 //! - this module owns the **lifecycle decision**: [`run_child`] applies the
-//!   hardening, starts the drains, waits over done / cancel / deadline, and
+//!   hardening, starts the drains, waits over exit / cancel / deadline, and
 //!   reports the stop.
 //!
 //! [`shell_util`](super::shell_util) keeps the shell tool's own side — which
@@ -24,19 +24,21 @@
 //! child exited on its own (a real result, to be rendered as one),
 //! `Some(Stop::TimedOut)` when the budget expired, and `Some(Stop::Cancelled)`
 //! when the call's cancel signal fired. The three stay distinct because callers
-//! render them differently, and because only a stop that actually landed is
-//! reported at all: a child that finished in the same instant as its deadline
+//! render them differently, and because a stop is only reported for a child that
+//! was still running when its trigger fired: one that had already terminated
 //! keeps its real result (see `watch`).
 //!
 //! # One wait, three arms
 //!
 //! [`run_child`] watches one child with a single `select_biased!` over three
-//! arms — completion, then the cancel signal, then an exact timer for the
-//! remaining budget. The completion arm is first because an already-reaped
-//! child's real result must win: a deadline or a cancel landing at that instant
-//! cannot turn a finished command into a stopped one. A **disconnected** cancel
-//! channel is not a cancel (only a received `()` is), and a dead completion
-//! channel is reported as a failed wait rather than waited on forever.
+//! arms — the exit notice, the cancel signal, then an exact timer for the
+//! remaining budget. The exit arm is first because a child that has already
+//! terminated must report its real result: a deadline or a cancel landing at
+//! that instant cannot turn a finished command into a stopped one, and a trigger
+//! that fires while the notice is already queued reaps the child instead of
+//! signalling it. A **disconnected** cancel channel is not a cancel (only a
+//! received `()` is), and a dead reaper is reported as a failed wait rather than
+//! waited on forever.
 //!
 //! # A cancelled call starts nothing
 //!
@@ -69,15 +71,25 @@
 //! request to stop now, so the tree gets `SIGTERM` and a short grace to flush;
 //! a deadline that has already expired means the command ignored its budget, so
 //! there is nothing left to be polite about and the tree gets `SIGKILL` at once.
-//! A graceful escalation re-checks that the leader is still alive before the
-//! `SIGKILL` (see `platform`'s `signal_child_tree`), so a leader that exited
-//! during the grace cannot have its group id recycled under the signal.
+//!
+//! # The tree stays addressable through the grace
+//!
+//! A group signal addresses the tree by the leader's pid, which *is* the group
+//! id, so that id has to stay allocated for as long as the escalation may still
+//! need it. The reaper therefore never reaps on its own: it reports that the
+//! child has terminated and then waits for this side to release the reap. The
+//! leader is a zombie — no longer running, but still holding its pid — through
+//! the whole `SIGTERM` → grace → `SIGKILL` escalation, which is what lets the
+//! final sweep reach a grandchild that ignored the `SIGTERM`. (A child stuck in
+//! uninterruptible sleep is the one case that outlasts it: no signal is
+//! delivered until the kernel lets the process run, so the final reap waits for
+//! the kernel.)
 
 mod drain;
 mod platform;
 
 use self::drain::{BufferedDrains, Sink, StreamedDrains};
-use self::platform::{Isolation, setup_child, stop_tree};
+use self::platform::{Isolation, await_child_exit, setup_child, stop_tree};
 use super::ToolExecError;
 use super::cancel::CancelSignal;
 use crossbeam_channel::{Receiver, Sender};
@@ -87,15 +99,11 @@ use tracing::{debug, warn};
 
 /// Why a child stopped.
 ///
-/// Reported as `Option<Stop>` by [`run_child`]: `None` is a child that exited on
-/// its own and must be rendered as a real result. `Finished` is the third value
-/// a caller that carries a `Stop` by value needs for that case; it is never
-/// produced by a stop trigger.
+/// Reported as `Option<Stop>` by [`run_child`], where `None` is a child that exited
+/// on its own and must be rendered as a real result — so the variants here are only
+/// the two stop triggers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stop {
-    /// The child exited before any stop trigger — the `None` case of
-    /// [`run_child`]'s return value, as a value.
-    Finished,
     /// The call's budget expired.
     TimedOut,
     /// The call's cancel signal fired.
@@ -108,9 +116,12 @@ pub enum Stop {
 pub enum Kill {
     /// `SIGKILL` the group (a Job Object termination on Windows).
     Hard,
-    /// `SIGTERM` the group, then `SIGKILL` after `grace` if the leader is still
-    /// alive. Windows has no group signal to send, so the grace is time for the
-    /// child to finish on its own before the Job Object is terminated.
+    /// `SIGTERM` the group, then `SIGKILL` the group after `grace`.
+    ///
+    /// The grace is bounded by the leader's exit notice, not by a fixed wait: a
+    /// tree that is already gone is swept at once (see `platform::stop_tree`).
+    /// Windows has no group signal to send, so the grace is time for the child to
+    /// finish on its own before the Job Object is terminated.
     Graceful {
         /// How long the tree has to exit after `SIGTERM` before the hard kill.
         grace: Duration,
@@ -143,19 +154,6 @@ impl KillPolicy {
         Self {
             on_cancel: Kill::Hard,
             on_deadline: Kill::Hard,
-        }
-    }
-
-    /// The style this stop reason calls for.
-    ///
-    /// [`Stop::Finished`] never stops a child; it answers with the deadline
-    /// style so the function stays total for a caller that holds a `Stop` by
-    /// value.
-    #[must_use]
-    pub const fn for_reason(&self, stop: Stop) -> Kill {
-        match stop {
-            Stop::Cancelled => self.on_cancel,
-            Stop::TimedOut | Stop::Finished => self.on_deadline,
         }
     }
 }
@@ -223,6 +221,15 @@ pub struct SpawnSpec<'a> {
     pub framing: RecordFraming,
 }
 
+/// The budget in whole milliseconds, saturating rather than truncating: a budget
+/// beyond `u64::MAX` milliseconds is not worth a lossy label.
+///
+/// The one conversion for every place a budget reaches either a log line or a
+/// model-facing record, so the two can never round the same number differently.
+pub(super) fn budget_millis(budget: Duration) -> u64 {
+    u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Spawn one child, watch it, and stop its whole tree when the call is cancelled
 /// or the budget expires.
 ///
@@ -274,12 +281,21 @@ pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), ToolExec
     let isolation = Isolation::unix(&mut child);
     #[cfg(windows)]
     let isolation = Isolation::windows(&mut child)?;
+    // The spawn log carries the pid and the budget only: never the program, the
+    // argv, or anything else a tool's arguments could put a secret in.
+    debug!(
+        pid = isolation.pid(),
+        budget_ms = budget_millis(budget),
+        "tool child started"
+    );
 
     // The pipes are taken before the reaper owns the child: `wait` needs `&mut
-    // Child`, and the drains must be running before the wait begins.
+    // Child`, and the drains must be running before the wait begins. The reaper
+    // also takes the pid, which is the process-group id it keeps allocated by
+    // not reaping (see "The tree stays addressable through the grace").
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let mut reaper = Reaper::spawn(child);
+    let mut reaper = Reaper::spawn(child, isolation.pid());
 
     // Every drain (and, for a streamed run, the merger) starts here, before the
     // wait: a child that fills a pipe buffer would otherwise block forever while
@@ -328,68 +344,81 @@ fn watch(
     kill: KillPolicy,
     started: Instant,
 ) -> Watched {
-    let stop = match await_wake(reaper.done(), cancel, budget, started) {
-        // An already-reaped child's real result always wins.
-        Wake::Done(Ok(status)) => {
-            return Watched {
-                stop: None,
-                status: Ok(status),
-            };
-        }
-        Wake::Done(Err(err)) => {
-            // `wait` itself failed, so the child's state is unknown: kill the
-            // tree rather than leave a process running behind an error return,
-            // and report the original failure as the result.
+    let stop = match await_wake(reaper.exited(), cancel, budget, started) {
+        // The child terminated on its own: its real result always wins.
+        Wake::Exited => return finished(reaper),
+        Wake::ReaperDied => {
+            // The wait itself never reported, so the child's state is unknown:
+            // kill the tree rather than leave a process running behind an error
+            // return, and report the failed wait as the result.
             let _ = stop_tree(isolation, Kill::Hard, reaper);
-            return Watched {
-                stop: None,
-                status: Err(err),
-            };
+            return finished(reaper);
         }
         Wake::Cancelled => Stop::Cancelled,
         Wake::Deadline => Stop::TimedOut,
     };
 
-    let signalled = stop_tree(isolation, kill.for_reason(stop), reaper);
+    // A stop trigger fired — but it is only a stop if the child was still running
+    // when it fired. Neither `kill(2)` nor a pinned `pidfd_send_signal` proves
+    // that: both succeed on a child that has already terminated. The exit notice
+    // does, and the reaper only sends it once the child really is gone, so the
+    // child is reaped and its real result reported instead of a stop.
+    if reaper.exited_now() {
+        return finished(reaper);
+    }
+
+    let style = match stop {
+        Stop::Cancelled => kill.on_cancel,
+        Stop::TimedOut => kill.on_deadline,
+    };
+    let signalled = stop_tree(isolation, style, reaper);
     if signalled {
         match stop {
-            Stop::TimedOut => {
-                // A budget of more than 5.8e8 years is not worth truncating
-                // gracefully.
-                let timeout_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
-                warn!(
-                    pid = isolation.pid(),
-                    timeout_ms, "tool timed out; killed child process tree"
-                );
-            }
+            Stop::TimedOut => warn!(
+                pid = isolation.pid(),
+                timeout_ms = budget_millis(budget),
+                "tool timed out; killed child process tree"
+            ),
             Stop::Cancelled => warn!(
                 pid = isolation.pid(),
                 "tool cancelled; killed child process tree"
             ),
-            Stop::Finished => {}
         }
     }
-    let status = reaper.wait();
     Watched {
-        // A stop whose signal did not land means the child had already finished,
-        // so the real result stands and nothing is reported as stopped. This is
-        // a narrow race: the trigger fired in the same instant the child exited.
-        stop: signalled.then_some(stop),
-        status,
+        // The trigger beat the child's exit — the notice was not there when the
+        // stop was decided — so this is a real stop even when the signal itself
+        // then found nothing left to reach (the leader can still have exited in
+        // the microseconds since the check; the tree may likewise be gone).
+        stop: Some(stop),
+        status: reaper.wait(),
+    }
+}
+
+/// The child's real result: reap it and report it as the run's outcome, with no
+/// stop marker — it ended on its own.
+fn finished(reaper: &mut Reaper) -> Watched {
+    Watched {
+        stop: None,
+        status: reaper.wait(),
     }
 }
 
 /// What ended a child wait.
 enum Wake {
-    /// The reaper reported: `Ok` is the child's status, `Err` a failed `wait`.
-    Done(std::io::Result<ExitStatus>),
+    /// The child terminated. It is reapable, but not yet reaped: its pid — and so
+    /// its process-group id — stays allocated until [`Reaper::wait`] releases it.
+    Exited,
     /// The call's cancel signal fired (a received `()`, never a disconnect).
     Cancelled,
     /// The remaining budget ran out.
     Deadline,
+    /// The reaper thread exited without reporting, so the child's state is
+    /// unknown.
+    ReaperDied,
 }
 
-/// Wait for the reaper, the call's cancel signal, or the remaining budget —
+/// Wait for the child's exit, the call's cancel signal, or the remaining budget —
 /// whichever is ready first, biased in that order.
 ///
 /// This is the whole stop decision, and it is a pure function of channel state:
@@ -398,7 +427,7 @@ enum Wake {
 /// so the rounds it may take to discard a disconnected cancel arm cannot extend
 /// the budget.
 fn await_wake(
-    done: &Receiver<std::io::Result<ExitStatus>>,
+    exited: &Receiver<()>,
     cancel: Option<&CancelSignal>,
     budget: Duration,
     started: Instant,
@@ -406,7 +435,7 @@ fn await_wake(
     let mut cancel = cancel.map(CancelSignal::receiver);
     loop {
         let remaining = budget.saturating_sub(started.elapsed());
-        match wait_round(done, cancel, remaining) {
+        match wait_round(exited, cancel, remaining) {
             Some(wake) => return wake,
             // A DISCONNECTED cancel channel is NOT a cancel: only a received
             // `()` stops the wait. The requester being gone means the call may
@@ -421,15 +450,15 @@ fn await_wake(
 }
 
 /// One round of [`await_wake`]: whichever arm is ready first, biased
-/// done → cancel → deadline. `None` means the cancel channel disconnected.
+/// exit → cancel → deadline. `None` means the cancel channel disconnected.
 fn wait_round(
-    done: &Receiver<std::io::Result<ExitStatus>>,
+    exited: &Receiver<()>,
     cancel: Option<&Receiver<()>>,
     remaining: Duration,
 ) -> Option<Wake> {
     if let Some(cancel) = cancel {
         crossbeam_channel::select_biased! {
-            recv(done) -> msg => Some(wake_from_done(msg)),
+            recv(exited) -> msg => Some(wake_from_exit(msg)),
             recv(cancel) -> msg => match msg {
                 Ok(()) => Some(Wake::Cancelled),
                 Err(_) => None,
@@ -438,80 +467,184 @@ fn wait_round(
         }
     } else {
         crossbeam_channel::select_biased! {
-            recv(done) -> msg => Some(wake_from_done(msg)),
+            recv(exited) -> msg => Some(wake_from_exit(msg)),
             recv(crossbeam_channel::after(remaining)) -> _ => Some(Wake::Deadline),
         }
     }
 }
 
-/// The reaper's message, with a dead reaper reported as a failed wait: a thread
-/// that exited without reporting cannot be waited on, and surfacing an error the
-/// caller can report beats blocking forever.
-fn wake_from_done(msg: Result<std::io::Result<ExitStatus>, crossbeam_channel::RecvError>) -> Wake {
-    Wake::Done(msg.unwrap_or_else(|_| {
-        Err(std::io::Error::other(
-            "child reaper exited without reporting the wait result",
-        ))
-    }))
+/// The reaper's exit notice, with a dead reaper reported as such: a thread that
+/// exited without reporting cannot be waited on, and surfacing that beats
+/// blocking forever. It is a failed wait, never a stop.
+fn wake_from_exit(msg: Result<(), crossbeam_channel::RecvError>) -> Wake {
+    match msg {
+        Ok(()) => Wake::Exited,
+        Err(_) => Wake::ReaperDied,
+    }
 }
 
-/// The child's reaping thread: `wait` must not run on the thread that also
-/// watches for a cancel or a deadline, so it runs on its own thread and reports
-/// back over a channel — the same message-passing shape as every other handoff
-/// in this module.
+/// The child's reaping thread, in two phases: report that the child has
+/// terminated, then — once this side releases it — collect the status.
+///
+/// `wait` must not run on the thread that also watches for a cancel or a
+/// deadline, so it runs on its own thread and reports back over channels — the
+/// same message-passing shape as every other handoff in this module. The split
+/// into two phases is what keeps the exit reportable *without* reaping: a reaped
+/// leader frees its pid, and that pid is the process-group id a graceful
+/// escalation still has to signal (see "The tree stays addressable through the
+/// grace").
 pub(super) struct Reaper {
-    done: Receiver<std::io::Result<ExitStatus>>,
-    /// A result already taken while waiting out a graceful kill's grace period,
-    /// remembered so the later [`Reaper::wait`] does not block on a message that
-    /// was already consumed.
-    taken: Option<std::io::Result<ExitStatus>>,
+    /// The exit notice: the child has terminated, and its pid stays allocated
+    /// until [`Reaper::wait`] (or the `Drop`) releases the reap.
+    exited: Receiver<()>,
+    /// Releases the reap, so the status can be collected.
+    release: Sender<()>,
+    /// The wait result, delivered once after the release.
+    status: Receiver<std::io::Result<ExitStatus>>,
+    /// Whether this side already consumed the exit notice. A consumed channel
+    /// would otherwise read as "still running" to [`Reaper::wait_within`], so a
+    /// grace that was already over would wait out its whole span again.
+    noticed: bool,
+    /// Whether the release was sent, so the `Drop` cannot queue a second one and
+    /// block on the capacity-one channel.
+    released: bool,
 }
 
 impl Reaper {
     /// Start reaping `child` on its own thread.
-    fn spawn(mut child: Child) -> Self {
-        let (tx, done) = crossbeam_channel::bounded(1);
+    ///
+    /// `pid` is the child's pid, which is also its process-group id: the Unix
+    /// thread waits for the exit *without* reaping, so the id the escalation
+    /// sweeps stays allocated. Windows passes it through to [`await_child_exit`]
+    /// too, where the Job Object is the tree kill, so nothing there depends on the
+    /// pid staying live.
+    fn spawn(mut child: Child, pid: u32) -> Self {
+        let (exited_tx, exited) = crossbeam_channel::bounded(1);
+        let (release, release_rx) = crossbeam_channel::bounded(1);
+        let (status_tx, status) = crossbeam_channel::bounded(1);
         std::thread::spawn(move || {
-            // The send is the last thing the thread does, so the receiver sees a
-            // disconnect only if the wait never reported at all.
-            let _ = tx.send(child.wait());
+            // Phase 1: block until the child has terminated. Where the platform
+            // can, this leaves the child waitable instead of reaping it, so the
+            // leader's pid — and with it the process-group id the escalation
+            // signals — is still allocated.
+            let exit = await_child_exit(pid, &mut child);
+            if let Err(error) = exit {
+                // The wait itself failed, so the child's state is unknown: report
+                // it as a failed wait (the watcher treats that as "not a stop")
+                // and leave the exit notice unsent.
+                let _ = status_tx.send(Err(error));
+                return;
+            }
+            let _ = exited_tx.send(());
+            // Phase 2: hold the child in its waitable state until this side is
+            // done with the tree. The notice above is already delivered, so the
+            // send below is the last thing this thread does — the status channel
+            // disconnecting is how a missing result becomes visible.
+            let _ = release_rx.recv();
+            let _ = status_tx.send(child.wait());
         });
-        Self { done, taken: None }
-    }
-
-    /// The completion channel, for the wait's arms.
-    fn done(&self) -> &Receiver<std::io::Result<ExitStatus>> {
-        &self.done
-    }
-
-    /// Take the wait result, blocking until the reaper reports it.
-    fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        if let Some(status) = self.taken.take() {
-            return status;
+        Self {
+            exited,
+            release,
+            status,
+            noticed: false,
+            released: false,
         }
-        self.done.recv().unwrap_or_else(|_| {
+    }
+
+    /// The exit notice, for the wait's arms.
+    fn exited(&self) -> &Receiver<()> {
+        &self.exited
+    }
+
+    /// Has the child already terminated? A non-blocking read of the exit notice
+    /// that records the consumption, so a later grace does not wait for a message
+    /// this check took. A disconnected reaper channel is not an exit: the status
+    /// wait reports that as a failed wait.
+    fn exited_now(&mut self) -> bool {
+        if self.noticed {
+            return true;
+        }
+        match self.exited.try_recv() {
+            Ok(()) => {
+                self.noticed = true;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Reap the child and take its wait result, blocking until the reaper reports
+    /// it.
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.release_reap();
+        self.status.recv().unwrap_or_else(|_| {
             Err(std::io::Error::other(
                 "child reaper exited without reporting the wait result",
             ))
         })
     }
 
-    /// Wait at most `limit` for the reaper, keeping the result if it lands.
-    /// Returns whether the child is now reaped.
+    /// Wait at most `limit` for the child to terminate, returning whether it has.
+    ///
+    /// This waits for the exit **notice**, not for the status: the tree is still
+    /// signalable while the notice is all the caller has learned, which is the
+    /// whole point of the escalation ([`stop_tree`]). An already-consumed notice
+    /// answers `true` without waiting at all.
     pub(super) fn wait_within(&mut self, limit: Duration) -> bool {
-        if self.taken.is_some() {
+        if self.exited_now() {
             return true;
         }
-        match self.done.recv_timeout(limit) {
-            Ok(status) => {
-                self.taken = Some(status);
+        match self.exited.recv_timeout(limit) {
+            Ok(()) => {
+                self.noticed = true;
                 true
             }
-            // Timeout (still running) or a dead reaper: either way the caller
-            // has no result and must escalate, not wait again.
+            // Timeout (still running) or a dead reaper: either way the caller has
+            // no exit notice and must escalate, not wait again.
             Err(_) => false,
         }
     }
+
+    /// Let the reaper thread collect the status, once. The release is a one-shot
+    /// handshake on a capacity-one channel, so a second send would block.
+    fn release_reap(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let _ = self.release.send(());
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        // Every exit path from a run — an error return, a panic between the spawn
+        // and the wait — must release the reap, or the child would be left a
+        // zombie for the life of the daemon.
+        self.release_reap();
+    }
+}
+
+/// The test seam for the integration suite.
+///
+/// The subprocess-spawning cases that pin `setup_child` and `signal_child_tree`
+/// live in `tests/it/tool_subprocess_cancel.rs`, because a test that spawns real
+/// processes belongs in the crate-level suite rather than beside the code (see
+/// AGENTS.md → Test Discipline), and it needs these three functions, which are
+/// not public API. `platform` is a private module, so the `pub` items it holds
+/// are reachable only through this seam — compiled only under the crate's
+/// `test-utils` feature, which its own dev-dependency enables for test builds,
+/// and `#[doc(hidden)]` so it never appears in the published surface. The same
+/// shape as `vm`'s `format_rust_source_for_test`.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub mod test_support {
+    pub use super::platform::setup_child;
+    // The signal path is Unix-only: Windows has no pidfd and no pid-based
+    // `killpg`, so there is nothing here for a Windows test to call.
+    #[cfg(unix)]
+    pub use super::platform::{open_pidfd, signal_child_tree};
 }
 
 #[cfg(test)]
@@ -522,44 +655,39 @@ mod tests {
     // ── the stop decision ────────────────────────────────────────────────
     //
     // These drive `await_wake` purely through channel state — no subprocess, no
-    // clock. The done arm's payload is a synthetic `wait` failure because
-    // building an `ExitStatus` needs a platform extension trait, and the arm is
-    // identified by its variant, so any payload proves the same thing.
-
-    /// A `wait` failure, used as an identifiable done-arm payload.
-    fn done_failed() -> std::io::Result<ExitStatus> {
-        Err(std::io::Error::other("test: wait failed"))
-    }
+    // clock. The exit notice is an empty message, so each arm is identified by its
+    // variant alone.
 
     #[test]
-    fn ready_done_beats_a_ready_cancel() {
-        // Both arms are ready at the same instant; the completion arm is biased
-        // first, so an already-reaped child's result always wins — a deadline or
-        // a cancel landing then cannot turn a finished call into a stopped one.
-        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    fn a_ready_exit_beats_a_ready_cancel() {
+        // Both arms are ready at the same instant; the exit arm is biased first, so
+        // a child that has already terminated always reports its real result — a
+        // deadline or a cancel landing then cannot turn a finished call into a
+        // stopped one.
+        let (exited_tx, exited_rx) = crossbeam_channel::bounded(1);
         let (signal, handle) = cancel_pair();
-        done_tx.send(done_failed()).expect("queue the done message");
+        exited_tx.send(()).expect("queue the exit notice");
         handle.send();
-        let wake = await_wake(&done_rx, Some(&signal), Duration::ZERO, Instant::now());
+        let wake = await_wake(&exited_rx, Some(&signal), Duration::ZERO, Instant::now());
         assert!(
-            matches!(wake, Wake::Done(_)),
-            "the done arm must win over a ready cancel"
+            matches!(wake, Wake::Exited),
+            "the exit arm must win over a ready cancel"
         );
     }
 
     #[test]
     fn cancel_sent_after_the_wait_returned_cannot_change_that_outcome() {
         // The verdict is the FIRST wake: a cancel that lands once the wait has
-        // already seen the completion is simply a later message (the next wait on
-        // these channels would see it; this one cannot).
-        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        // already seen the exit is simply a later message (the next wait on these
+        // channels would see it; this one cannot).
+        let (exited_tx, exited_rx) = crossbeam_channel::bounded(1);
         let (signal, handle) = cancel_pair();
-        done_tx.send(done_failed()).expect("queue the done message");
-        let first = await_wake(&done_rx, Some(&signal), Duration::ZERO, Instant::now());
+        exited_tx.send(()).expect("queue the exit notice");
+        let first = await_wake(&exited_rx, Some(&signal), Duration::ZERO, Instant::now());
         handle.send();
         assert!(
-            matches!(first, Wake::Done(_)),
-            "a cancel arriving after the completion is not part of this verdict"
+            matches!(first, Wake::Exited),
+            "a cancel arriving after the exit is not part of this verdict"
         );
     }
 
@@ -568,9 +696,9 @@ mod tests {
         // Only a received `()` is a cancel. A dropped handle means the requester
         // is gone and the call may still deliver a real result — so the wait
         // falls through to its timer arm rather than reporting a cancel.
-        let (_done_tx, done_rx) = crossbeam_channel::bounded::<std::io::Result<ExitStatus>>(1);
+        let (_exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(1);
         let signal = CancelSignal::never();
-        let wake = await_wake(&done_rx, Some(&signal), Duration::ZERO, Instant::now());
+        let wake = await_wake(&exited_rx, Some(&signal), Duration::ZERO, Instant::now());
         assert!(
             matches!(wake, Wake::Deadline),
             "a disconnected cancel must not be reported as a cancel"
@@ -578,25 +706,25 @@ mod tests {
     }
 
     #[test]
-    fn a_disconnected_cancel_channel_still_reports_a_completion() {
-        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    fn a_disconnected_cancel_channel_still_reports_an_exit() {
+        let (exited_tx, exited_rx) = crossbeam_channel::bounded(1);
         let signal = CancelSignal::never();
-        done_tx.send(done_failed()).expect("queue the done message");
+        exited_tx.send(()).expect("queue the exit notice");
         let wake = await_wake(
-            &done_rx,
+            &exited_rx,
             Some(&signal),
             Duration::from_secs(600),
             Instant::now(),
         );
-        assert!(matches!(wake, Wake::Done(_)));
+        assert!(matches!(wake, Wake::Exited));
     }
 
     #[test]
     fn the_timer_arm_fires_once_the_budget_is_spent() {
         // An exhausted budget is an `after(Duration::ZERO)` timer, so the deadline
         // arm is ready immediately — no time passes.
-        let (_done_tx, done_rx) = crossbeam_channel::bounded::<std::io::Result<ExitStatus>>(1);
-        let wake = await_wake(&done_rx, None, Duration::ZERO, Instant::now());
+        let (_exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(1);
+        let wake = await_wake(&exited_rx, None, Duration::ZERO, Instant::now());
         assert!(matches!(wake, Wake::Deadline));
     }
 
@@ -604,10 +732,10 @@ mod tests {
     fn a_ready_cancel_beats_the_expired_timer() {
         // The cancel arm is listed before the timer, so a stop the call asked for
         // is reported as a cancel rather than as a timeout when both are ready.
-        let (_done_tx, done_rx) = crossbeam_channel::bounded::<std::io::Result<ExitStatus>>(1);
+        let (_exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(1);
         let (signal, handle) = cancel_pair();
         handle.send();
-        let wake = await_wake(&done_rx, Some(&signal), Duration::ZERO, Instant::now());
+        let wake = await_wake(&exited_rx, Some(&signal), Duration::ZERO, Instant::now());
         assert!(matches!(wake, Wake::Cancelled));
     }
 
@@ -621,11 +749,11 @@ mod tests {
     /// `a_cancelled_shell_call_kills_its_process_group`.)
     #[test]
     fn a_cancel_that_fires_mid_run_is_still_reported_as_a_stop() {
-        let (_done_tx, done_rx) = crossbeam_channel::bounded::<std::io::Result<ExitStatus>>(1);
+        let (_exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(1);
         let (signal, handle) = cancel_pair();
         handle.send();
         let wake = await_wake(
-            &done_rx,
+            &exited_rx,
             Some(&signal),
             Duration::from_secs(600),
             Instant::now(),
@@ -641,12 +769,12 @@ mod tests {
 
     #[test]
     fn a_dead_reaper_is_reported_as_a_failed_wait() {
-        // A reaper thread that exited without reporting must not hang the wait:
-        // the disconnected completion channel becomes a `wait` failure.
-        let (done_tx, done_rx) = crossbeam_channel::bounded::<std::io::Result<ExitStatus>>(1);
-        drop(done_tx);
-        let wake = await_wake(&done_rx, None, Duration::from_secs(600), Instant::now());
-        assert!(matches!(wake, Wake::Done(Err(_))));
+        // A reaper thread that exited without reporting must not hang the wait, and
+        // must not read as a stop: the disconnected exit channel is its own wake.
+        let (exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(1);
+        drop(exited_tx);
+        let wake = await_wake(&exited_rx, None, Duration::from_secs(600), Instant::now());
+        assert!(matches!(wake, Wake::ReaperDied));
     }
 
     // ── the pre-spawn cancel gate ────────────────────────────────────────
@@ -759,25 +887,19 @@ mod tests {
     // ── the kill policy ──────────────────────────────────────────────────
 
     #[test]
-    fn for_reason_picks_the_style_by_trigger() {
+    fn cancellable_is_graceful_on_a_cancel_and_hard_on_a_deadline() {
+        // The split is by trigger, not by tool: a cancel is a request to stop now,
+        // so the tree gets a grace to flush; an expired deadline means the budget
+        // was already ignored, so there is nothing left to be polite about.
         let grace = Duration::from_millis(1000);
         let policy = KillPolicy::cancellable(grace);
-        assert_eq!(
-            policy.for_reason(Stop::Cancelled),
-            Kill::Graceful { grace },
-            "a cancel is a request to stop now, so the tree gets a grace to flush"
-        );
-        assert_eq!(
-            policy.for_reason(Stop::TimedOut),
-            Kill::Hard,
-            "an expired deadline means the budget was already ignored"
-        );
+        assert_eq!(policy.on_cancel, Kill::Graceful { grace });
+        assert_eq!(policy.on_deadline, Kill::Hard);
 
+        // Probes and other throwaway processes have nothing to flush on either
+        // trigger.
         let hard = KillPolicy::hard();
-        assert_eq!(hard.for_reason(Stop::Cancelled), Kill::Hard);
-        assert_eq!(hard.for_reason(Stop::TimedOut), Kill::Hard);
-        // `Finished` never stops a child; the answer is total so a caller holding
-        // a `Stop` by value needs no second branch.
-        assert_eq!(hard.for_reason(Stop::Finished), Kill::Hard);
+        assert_eq!(hard.on_cancel, Kill::Hard);
+        assert_eq!(hard.on_deadline, Kill::Hard);
     }
 }

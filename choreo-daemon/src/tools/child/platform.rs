@@ -1,7 +1,7 @@
 //! Spawning a tool child so its whole process tree can be stopped, and
 //! signalling that tree.
 //!
-//! Two properties have to hold together, and both are established at spawn time
+//! Three properties have to hold together, and all are established at spawn time
 //! rather than at kill time:
 //!
 //! - **The child leads its own process group.** [`setup_child`] puts it there
@@ -15,6 +15,11 @@
 //!   other Unix platforms re-prove group leadership (`getpgid(pid) == pid`) at
 //!   each signal instead. Windows assigns the child to a Job Object, which is the
 //!   tree-kill switch there — it has no process groups to put the child in.
+//! - **The child's pid outlives the stop.** On Unix the process-group id a stop
+//!   signals is the leader's pid, so [`await_child_exit`] waits for the child to
+//!   terminate *without* reaping it: the leader stays a waitable zombie, and the
+//!   id stays allocated, until the escalation has swept the group (see
+//!   [`Reaper`](super::Reaper)).
 //!
 //! # Orphan safety
 //!
@@ -45,6 +50,20 @@ use tracing::debug;
 #[cfg(target_os = "linux")]
 use tracing::{trace, warn};
 
+/// A raw pid as rustix's `Pid`, the conversion every process-control call here
+/// needs.
+///
+/// A pid is never 0 in practice, but `Pid::from_raw` returns an `Option` and
+/// production code must not unwrap, so the conversion stays defensive rather than
+/// assuming every raw value names a process.
+#[cfg(unix)]
+fn pid_of(raw: u32) -> Option<rustix::process::Pid> {
+    // u32→i32 pid: pids live in the positive i32 range by kernel ABI.
+    #[expect(clippy::cast_possible_wrap)]
+    let pid = rustix::process::Pid::from_raw(raw as i32);
+    pid
+}
+
 /// Apply the child-process hardening every spawn gets: env sanitization,
 /// process-group isolation, and (on Linux) the parent-death signal.
 ///
@@ -57,7 +76,7 @@ use tracing::{trace, warn};
 /// Seatbelt on macOS), which is not in force yet (see README → Future
 /// Functionality → Sandboxing), so a spawned child is currently bounded only by
 /// its budget and the output cap.
-pub(super) fn setup_child(cmd: &mut Command) {
+pub fn setup_child(cmd: &mut Command) {
     // The canonical list lives in `choreo-sanitize`, which the MCP stdio child
     // strips through the same function — one list, so the two spawn paths cannot
     // drift on which variables are an injection vector.
@@ -126,14 +145,11 @@ fn arm_parent_death_signal(cmd: &mut Command) {
 /// fall back to the PID-based path.
 #[cfg(unix)]
 #[cfg(target_os = "linux")]
-fn open_pidfd(pid: u32) -> Option<OwnedFd> {
+pub fn open_pidfd(pid: u32) -> Option<OwnedFd> {
     // rustix wraps pidfd_open(2) (flags must be empty) and returns the fd as an
     // OwnedFd, so it is closed automatically when the isolation handle is
-    // dropped. `Pid::from_raw` yields None only for pid 0, which child.id()
-    // never produces — kept defensive rather than unwrapping.
-    // u32→i32 pid: pids live in the positive i32 range by kernel ABI.
-    #[expect(clippy::cast_possible_wrap)]
-    let pid = rustix::process::Pid::from_raw(pid as i32)?;
+    // dropped.
+    let pid = pid_of(pid)?;
     match rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) {
         Ok(fd) => Some(fd),
         Err(e) => {
@@ -156,8 +172,60 @@ fn open_pidfd(pid: u32) -> Option<OwnedFd> {
 /// (tree stops go through the Job Object, see [`ChildJob`]).
 #[cfg(unix)]
 #[cfg(not(target_os = "linux"))]
-fn open_pidfd(_pid: u32) -> Option<OwnedFd> {
+pub fn open_pidfd(_pid: u32) -> Option<OwnedFd> {
     None
+}
+
+/// Block until `pid` has terminated, leaving it in a **waitable** (zombie) state
+/// on the platforms that can — the property the graceful escalation depends on.
+///
+/// `waitid(2)` with `WEXITED | WNOWAIT` separates "the child has terminated" from
+/// "the child has been reaped", and reaping is what releases the pid. `WNOWAIT`
+/// is load-bearing on both counts: it is what leaves the child in a waitable state
+/// for the reaper's second phase, and it is what keeps the pid allocated.
+/// Releasing the pid early is what breaks the stop: the pid *is* the process-group
+/// id, so a reaped leader leaves the escalation either addressing a group id that
+/// may already be reused (the leader-checked path) or holding a pidfd that answers
+/// `ESRCH` (the pinned path) — and the grandchild that ignored the `SIGTERM`, the
+/// one the escalation exists for, survives. So phase one only *observes* the exit;
+/// the reap happens once the tree has been signalled (see
+/// [`Reaper`](super::Reaper)).
+///
+/// `EINTR` is retried: rustix does not auto-retry it, and a signal arriving while
+/// the daemon waits must not be mistaken for the child's exit. A child stuck in
+/// uninterruptible sleep is the one case that outlasts this hold: no signal is
+/// delivered until the kernel lets it run, so the wait lasts until then.
+#[cfg(all(unix, not(any(target_os = "openbsd", target_os = "redox"))))]
+pub(super) fn await_child_exit(pid: u32, _child: &mut Child) -> std::io::Result<()> {
+    let Some(pid) = pid_of(pid) else {
+        return Err(std::io::Error::other("refusing to wait on pid 0"));
+    };
+    loop {
+        match rustix::process::waitid(
+            rustix::process::WaitId::Pid(pid),
+            rustix::process::WaitIdOptions::EXITED | rustix::process::WaitIdOptions::NOWAIT,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+/// Targets with no `waitid(2)` (OpenBSD, Redox) cannot observe the exit without
+/// reaping it, so the wait *is* phase one. std caches the status on the `Child`,
+/// so the phase-two `wait` returns it without another syscall; what those
+/// targets lose is only the pinned group id across a graceful grace.
+#[cfg(all(unix, any(target_os = "openbsd", target_os = "redox")))]
+pub(super) fn await_child_exit(_pid: u32, child: &mut Child) -> std::io::Result<()> {
+    child.wait().map(|_| ())
+}
+
+/// Windows has no pid to pin (a Job Object is the tree kill), so phase one is the
+/// wait itself; std caches the status for the phase-two `wait`.
+#[cfg(windows)]
+pub(super) fn await_child_exit(_pid: u32, child: &mut Child) -> std::io::Result<()> {
+    child.wait().map(|_| ())
 }
 
 /// Signal a spawned child's whole process group, so descendants (e.g. a shell's
@@ -182,20 +250,22 @@ fn open_pidfd(_pid: u32) -> Option<OwnedFd> {
 /// and take down an unrelated tree). Non-leaders fall straight back to a direct
 /// signal to the child itself.
 ///
-/// The check also makes the graceful escalation safe: `SIGTERM` is followed by a
-/// `SIGKILL` some time later, by which point the leader may have exited and its
-/// group id begun to age. Re-proving leadership (or, on Linux, the pidfd) before
-/// that `SIGKILL` keeps a survivor from being reached through a reused id — such
-/// a survivor is left orphaned instead, which is the safe side of that trade.
+/// The re-checks are what make the graceful escalation safe *and* effective. The
+/// `SIGKILL` comes some time after the `SIGTERM`, by which point the leader may
+/// have exited; the reaper therefore holds it in a waitable state instead of
+/// reaping it (see [`await_child_exit`]), so its pid — hence its group id — is
+/// still allocated, `getpgid` still answers with it, and the sweep reaches the
+/// descendants that ignored the `SIGTERM`. Reaping the leader first would free
+/// that id and the pinned signal would answer `ESRCH`, skipping the `killpg`
+/// entirely.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), expect(unused_variables))]
-fn signal_child_tree(pid: u32, pidfd: Option<&OwnedFd>, signal: rustix::process::Signal) -> bool {
-    // `child.id()` is never 0, but rustix's `Pid::from_raw` returns an `Option`
-    // and production code must not unwrap — keep the conversion defensive rather
-    // than assuming.
-    // u32→i32 pid: pids live in the positive i32 range by kernel ABI.
-    #[expect(clippy::cast_possible_wrap)]
-    let Some(pid) = rustix::process::Pid::from_raw(pid as i32) else {
+pub fn signal_child_tree(
+    pid: u32,
+    pidfd: Option<&OwnedFd>,
+    signal: rustix::process::Signal,
+) -> bool {
+    let Some(pid) = pid_of(pid) else {
         debug!(raw_pid = pid, "refusing to signal pid 0");
         return false;
     };
@@ -219,11 +289,15 @@ fn signal_child_tree(pid: u32, pidfd: Option<&OwnedFd>, signal: rustix::process:
                 return true;
             }
             Err(rustix::io::Errno::SRCH) => {
-                // The pinned process exited on its own before the stop landed —
-                // nothing to signal, so report "not signalled".
+                // Defensive: the pinned process has already been reaped, so the
+                // pid names nothing we may address a tree by. Normal flow cannot
+                // reach this — the reaper keeps the leader waitable until the
+                // stop has been signalled — so it is reached only if a stop races
+                // a reap that had already been released. Nothing to signal, so
+                // report "not signalled".
                 debug!(
                     pid = pid.as_raw_pid(),
-                    "pidfd_send_signal: child already exited on its own"
+                    "pidfd_send_signal: child already exited and was reaped"
                 );
                 return false;
             }
@@ -245,9 +319,9 @@ fn signal_child_tree(pid: u32, pidfd: Option<&OwnedFd>, signal: rustix::process:
     // failed with a non-ESRCH error above).
     //
     // True only while the child lives as its group's leader. Once it has exited
-    // (even unreaped) getpgid can still succeed — matching kill(2), which also
-    // "succeeds" on zombies — so the reported flag stays accurate for the narrow
-    // finish-vs-stop race exactly as before.
+    // the reaper holds it waitable, so `getpgid` still succeeds and still answers
+    // with its pid — which is exactly what keeps the escalation's group sweep
+    // aimed at the tree rather than at a recycled id.
     let is_group_leader = rustix::process::getpgid(Some(pid)).is_ok_and(|pgid| pgid == pid);
     if is_group_leader && rustix::process::kill_process_group(pid, signal).is_ok() {
         return true;
@@ -358,12 +432,17 @@ impl Drop for ChildJob {
     }
 }
 
-/// A copy of the direct child's process handle used to probe whether it is still
-/// running. `WaitForSingleObject` with a zero timeout is the standard
-/// non-blocking aliveness check; the handle is a copy of the std `Child`'s handle
-/// and stays valid until the `Child` is dropped. Only the hard-stop probe uses it,
-/// and that probe runs while the completion arm has provably not reported, so the
-/// reaper thread still owns the `Child` and its handle is open.
+/// A **duplicated** copy of the direct child's process handle, used to probe
+/// whether the child is still running. `WaitForSingleObject` with a zero timeout
+/// is the standard non-blocking aliveness check.
+///
+/// The duplication is what makes the probe's lifetime independent of the std
+/// `Child`. The reaper thread owns the `Child` and drops it — closing its handle
+/// — the moment the wait returns, which can be between the stop decision and this
+/// probe; `WaitForSingleObject` on a closed or recycled handle is undefined. So
+/// the probe duplicates the handle at spawn time and closes *its own* copy on
+/// drop, which answers "has this process exited?" for as long as the isolation
+/// handle lives.
 #[cfg(windows)]
 struct ProcessIsAlive(windows_sys::Win32::Foundation::HANDLE);
 
@@ -372,8 +451,37 @@ unsafe impl Send for ProcessIsAlive {}
 
 #[cfg(windows)]
 impl ProcessIsAlive {
-    fn from_child(child: &std::process::Child) -> Self {
-        Self(child.as_raw_handle())
+    /// Duplicate `child`'s process handle so the probe outlives the `Child`.
+    fn from_child(child: &std::process::Child) -> std::io::Result<Self> {
+        use windows_sys::Win32::Foundation::{DUPLICATE_SAME_ACCESS, DuplicateHandle};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // Both the source and the target process are this one, so the duplicate
+        // lands in this process's handle table; `DUPLICATE_SAME_ACCESS` copies the
+        // access rights the std handle already has (what `WaitForSingleObject`
+        // needs, and all it needs). `GetCurrentProcess` returns a pseudo-handle the
+        // OS resolves, so it is never closed.
+        let process = unsafe { GetCurrentProcess() };
+        let mut probe = std::ptr::null_mut();
+        // SAFETY: `process` is this process's own pseudo-handle, `child`'s raw
+        // handle is a live process handle (std keeps it open until the `Child` is
+        // dropped), `probe` is a valid out-pointer for one `HANDLE`, and the call
+        // either writes a new handle there or fails and opens nothing.
+        let opened = unsafe {
+            DuplicateHandle(
+                process,
+                child.as_raw_handle(),
+                process,
+                &mut probe,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if opened == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(Self(probe))
     }
 
     /// True while the process has not exited. `WaitForSingleObject(0)` returns
@@ -386,11 +494,23 @@ impl ProcessIsAlive {
         // no need for a hand-rolled `#[link]` extern; a hand-declared
         // `wait_for_single_object` renamed the real export and failed MSVC
         // linking with LNK2019 `__imp_wait_for_single_object`).
-        // SAFETY: `self.0` is a valid open process handle (a copy of the std
-        // Child's handle) and the call is non-blocking (zero timeout).
+        // SAFETY: `self.0` is a valid open process handle — this type's own
+        // duplicate, closed only by its `Drop` — and the call is non-blocking
+        // (zero timeout).
         unsafe {
             windows_sys::Win32::System::Threading::WaitForSingleObject(self.0, 0)
                 == windows_sys::Win32::Foundation::WAIT_TIMEOUT
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ProcessIsAlive {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the duplicate this type opened and `ProcessIsAlive`
+        // has no `Clone`, so this is its one CloseHandle.
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0);
         }
     }
 }
@@ -428,23 +548,32 @@ impl Isolation {
     /// Windows: create the Job Object and assign the child before it can run
     /// ungoverned. `Command` has no pre-exec hook on Windows, so the job is
     /// created after the spawn and there is a narrow window in which the child
-    /// is ungoverned; an assignment failure reaps the child before propagating.
+    /// is ungoverned; a setup failure reaps the child before propagating.
     #[cfg(windows)]
     pub(super) fn windows(child: &mut Child) -> std::io::Result<Self> {
-        match ChildJob::assign(child) {
-            Ok(job) => Ok(Self {
-                pid: child.id(),
-                job: Arc::new(job),
-                proc: ProcessIsAlive::from_child(child),
-            }),
+        match Self::govern(child) {
+            Ok(isolation) => Ok(isolation),
             Err(e) => {
-                // Assignment failure leaves a live child running with no kill
-                // switch; reap it before propagating the error.
+                // A child spawned without a kill switch is a process nothing can
+                // bound: reap it before propagating the error. Any handle a
+                // half-built isolation opened is closed by its own `Drop`.
                 let _ = child.kill();
                 let _ = child.wait();
                 Err(e)
             }
         }
+    }
+
+    /// Put the spawned child under the Job Object and open the aliveness probe.
+    #[cfg(windows)]
+    fn govern(child: &mut Child) -> std::io::Result<Self> {
+        let job = Arc::new(ChildJob::assign(child)?);
+        let proc = ProcessIsAlive::from_child(child)?;
+        Ok(Self {
+            pid: child.id(),
+            job,
+            proc,
+        })
     }
 
     /// The direct child's pid.
@@ -460,7 +589,8 @@ impl Isolation {
 
     /// Terminate every process in the job, gated on the child still running so a
     /// kill that lands after the child exited is not misreported as one
-    /// (Windows).
+    /// (Windows). The probe owns its own duplicated handle, so asking it after the
+    /// reaper has reaped the `Child` is safe.
     #[cfg(windows)]
     fn terminate(&self) -> bool {
         self.proc.is_running() && self.job.terminate()
@@ -479,6 +609,14 @@ impl Isolation {
 /// Stop the child's tree with `kill`, reporting whether a signal actually
 /// landed. `false` means the leader was already gone, so nothing was signalled
 /// (and nothing may be reported as killed).
+///
+/// The grace between the `SIGTERM` and the `SIGKILL` waits for the child's exit
+/// **notice**, not for its reap: the leader stays a waitable zombie, so its pid —
+/// which is the process-group id the final sweep addresses — is still allocated
+/// when the escalation runs. Reaping inside the grace would free that id, and on
+/// Linux would also turn the pinned `pidfd_send_signal` into `ESRCH`, so the
+/// `killpg` that exists to sweep a `SIGTERM`-ignoring grandchild would never run
+/// at all.
 #[cfg(unix)]
 pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) -> bool {
     use rustix::process::Signal;
@@ -486,15 +624,16 @@ pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) 
         Kill::Hard => isolation.signal(Signal::KILL),
         Kill::Graceful { grace } => {
             // The first signal is gated on the leader too: a leader that has
-            // already exited means there is no tree left that we may safely
+            // already been reaped means there is no tree left that we may safely
             // address by its group id.
             if !isolation.signal(Signal::TERM) {
                 return false;
             }
-            // Give the tree its grace, ending it early when the child is reaped
-            // inside it, then escalate. `signal` re-checks leadership (and, on
-            // Linux, the pidfd) first, so a leader that exited during the grace
-            // cannot have its group id reused under the SIGKILL.
+            // Give the tree its grace, ending it early once the child has
+            // terminated, then sweep the group. The leader is still unreaped and
+            // still its group's leader, so the pinned signal reaches it and the
+            // `killpg` that follows reaches every descendant that ignored the
+            // `SIGTERM`.
             let _ = reaper.wait_within(grace);
             let _ = isolation.signal(Signal::KILL);
             true
@@ -515,171 +654,9 @@ pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) 
         Kill::Graceful { grace } => {
             let _ = reaper.wait_within(grace);
             // Terminating a job that no longer holds a process still succeeds, so
-            // this needs no aliveness probe — and skipping it matters, because the
-            // probe's handle copy is only valid while the reaper still owns the
-            // `Child`, which the grace may just have ended.
+            // this needs no aliveness probe: the grace already waited for the
+            // child's exit, and the job covers whatever descendants it left.
             isolation.job.terminate()
         }
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-    use std::io::{BufRead, BufReader};
-    use std::process::Stdio;
-    #[cfg(target_os = "linux")]
-    use std::sync::mpsc;
-
-    /// Reap a spawned test child on any exit path — including a panicking
-    /// assertion. `setup_child` deliberately places children in their own process
-    /// group, which also puts them *outside* the test runner's cleanup scope: a
-    /// leaked busy-loop `sh` would otherwise spin at 100% CPU forever (and
-    /// nextest cannot reach it because it lives in a different group).
-    struct ReapOnDrop(Child);
-
-    impl Drop for ReapOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
-    // ── spawn hardening ──────────────────────────────────────────────────
-
-    #[test]
-    #[cfg(unix)]
-    fn setup_child_places_child_in_its_own_process_group() {
-        // `sh -c 'echo $$; …'` reports its own PID, then busy-spins forever so
-        // the parent can inspect the process group before killing it.
-        // Deterministic — no sleeps. Without `process_group(0)`, the child
-        // inherits the parent's group (pgid == parent pid) and the assertion
-        // fails; the own-group property is what lets a stop reap grandchildren
-        // via killpg(2).
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "echo $$; while :; do :; done"])
-            .stdout(Stdio::piped());
-        setup_child(&mut cmd);
-
-        let mut child = cmd.spawn().expect("spawn child");
-        let stdout = child.stdout.take().expect("take stdout");
-        // Ensure the busy-loop child is killed even if an assertion below
-        // panics — it lives in its own group, so nothing else can clean it up.
-        let _reap = ReapOnDrop(child);
-
-        let mut reader = BufReader::new(stdout);
-        let mut pid_line = String::new();
-        reader.read_line(&mut pid_line).expect("read child pid");
-        let child_pid = pid_line.trim().parse::<i32>().expect("parse child pid");
-
-        let pgid = rustix::process::getpgid(Some(
-            rustix::process::Pid::from_raw(child_pid).expect("parsed child pid is nonzero"),
-        ))
-        .expect("getpgid on live child");
-        assert_eq!(
-            pgid.as_raw_pid(),
-            child_pid,
-            "child must be leader of its own process group"
-        );
-    }
-
-    /// The parent-death signal must end a child whose spawning thread exits while
-    /// the daemon lives on — the Unix counterpart of the Windows Job Object's
-    /// `KILL_ON_JOB_CLOSE`, and the reason a daemon crash cannot leave a build
-    /// running forever.
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn pdeathsig_terminates_the_child_when_its_spawning_thread_exits() {
-        use std::os::unix::process::ExitStatusExt as _;
-
-        let (child_tx, child_rx) = mpsc::channel::<Child>();
-        let spawner = std::thread::spawn(move || {
-            let mut cmd = std::process::Command::new("sh");
-            // The child prints one line AFTER exec, which proves the pre-exec
-            // hook ran and the signal is armed, then blocks. `exec sleep` keeps
-            // the armed signal on the same process, whose default disposition
-            // ends it.
-            cmd.args(["-c", "echo armed; exec sleep 5"])
-                .stdout(Stdio::piped());
-            setup_child(&mut cmd);
-            let mut child = cmd.spawn().expect("spawn child");
-            let stdout = child.stdout.take().expect("take stdout");
-            let mut line = String::new();
-            BufReader::new(stdout)
-                .read_line(&mut line)
-                .expect("read the child's readiness line");
-            assert_eq!(line.trim(), "armed");
-            // Hand the child over and exit: the armed signal fires on THIS
-            // thread's exit, which is the property under test. The wait below
-            // doubles as the rendezvous (it cannot return until the signal has
-            // been delivered), so no timing assumption is involved.
-            child_tx.send(child).expect("hand the child to the test");
-        });
-
-        let child = child_rx.recv().expect("the spawner hands over the child");
-        let mut reap = ReapOnDrop(child);
-        let status = reap.0.wait().expect("wait for the child");
-        spawner.join().expect("spawner thread");
-        assert_eq!(
-            status.signal(),
-            Some(rustix::process::Signal::TERM.as_raw()),
-            "the child must have been terminated by SIGTERM, not left to finish: {status:?}"
-        );
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn signal_child_tree_falls_back_to_direct_signal_when_not_group_leader() {
-        // Without setup_child the child shares our process group, so it is not a
-        // group leader and `signal_child_tree` must skip killpg (there is no
-        // group to target by this pid — and a recycled PID could otherwise
-        // collide with an orphaned group id and signal an unrelated tree) and
-        // reach the child via the direct-signal fallback instead. `exec` ensures
-        // the shell replaces itself with `sleep`, so no orphan grandchild can
-        // outlive the direct kill. Guards the fallback branch against silently
-        // becoming dead code.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "exec sleep 30"]);
-        let child = cmd.spawn().expect("spawn child");
-        let pid = child.id();
-        let mut reap = ReapOnDrop(child);
-
-        assert!(
-            signal_child_tree(pid, None, rustix::process::Signal::KILL),
-            "the direct-signal fallback must reach a non-leader child"
-        );
-        // The child must have been SIGKILLed, not exited cleanly.
-        assert!(!reap.0.wait().expect("wait on killed child").success());
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn signal_child_tree_kills_group_through_pinned_pidfd() {
-        // With a pidfd pinning the child's identity, the signal must reach the
-        // leader through `pidfd_send_signal` and then sweep the group. Guards the
-        // Linux-only pidfd branch against silently becoming dead code.
-        let mut cmd = std::process::Command::new("sh");
-        cmd.args(["-c", "sleep 30"]).stdout(Stdio::piped());
-        setup_child(&mut cmd);
-        let child = cmd.spawn().expect("spawn child");
-        let pid = child.id();
-        // Wrap the child before the pidfd-unavailable early return below so it is
-        // always reaped (a `sleep 30` would otherwise linger until the test
-        // process exits).
-        let mut reap = ReapOnDrop(child);
-        // pidfd_open can be unavailable (kernel < 5.3, seccomp policy) even
-        // though the child is alive; production degrades to the PID-based path in
-        // exactly that case, so the test skips rather than failing.
-        let Some(pidfd) = open_pidfd(pid) else {
-            eprintln!("pidfd_open unavailable; skipping pinned-pidfd test");
-            return;
-        };
-
-        assert!(
-            signal_child_tree(pid, Some(&pidfd), rustix::process::Signal::KILL),
-            "the pinned pidfd must reach a leader child"
-        );
-        // The child must have been SIGKILLed, not exited cleanly.
-        assert!(!reap.0.wait().expect("wait on killed child").success());
     }
 }

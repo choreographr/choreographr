@@ -798,9 +798,9 @@ impl<'a> VmRun<'a> {
 /// the model needs to know why the build stopped, not what it was building.
 fn stopped_message(stop: Option<Stop>, step: &str, budget: Duration) -> Option<String> {
     match stop {
-        // `Finished` is the value a caller that carries a `Stop` by value needs;
-        // `run_child` never reports it, and a child that exited is a real result.
-        None | Some(Stop::Finished) => None,
+        // `run_child` reports a stop only for a trigger that actually fired on a
+        // running child, so no stop means a real result.
+        None => None,
         Some(Stop::TimedOut) => Some(format!("{step} timed out after {}s", budget.as_secs())),
         Some(Stop::Cancelled) => Some(format!("{step} was cancelled")),
     }
@@ -1900,11 +1900,6 @@ mod tests {
         assert_eq!(
             stopped_message(None, "compilation", VM_COMPILE_BUDGET),
             None
-        );
-        assert_eq!(
-            stopped_message(Some(Stop::Finished), "compilation", VM_COMPILE_BUDGET),
-            None,
-            "a child that exited on its own is a real result, not a stop"
         );
         assert_eq!(
             stopped_message(Some(Stop::TimedOut), "compilation", VM_COMPILE_BUDGET).as_deref(),
