@@ -27,7 +27,7 @@
 //!   layers down. The cancelled `git_push` case drives the same wiring one layer
 //!   lower — a real push through the git group's own spawn chain, under a
 //!   `ToolContext` carrying the call's budget and cancel signal — because the
-//!   grace it needs in order to stay fast is a parameter of that chain; its
+//!   short escalation grace that keeps it fast is a parameter of that chain; its
 //!   rustdoc says what name dispatch it therefore leaves to the `run_riscv`
 //!   cases.
 //!
@@ -67,6 +67,10 @@ const CALL_BUDGET: Duration = Duration::from_secs(60);
 
 /// How long the call gets to come back after its cancel. A cancel that has not
 /// returned the call by now is a hang, not a race.
+///
+/// It sits far above [`PUSH_CANCEL_GRACE`] on purpose: a graceful stop that is
+/// slow to escalate must still be *awaited* here, so that what it did is
+/// reported by the assertions on the outcome rather than by this cap.
 const RESULT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long a child gets to emit its readiness line (or a shim its pid file).
@@ -89,16 +93,19 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// production ships.
 const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
 
-/// The grace the cancelled-push case arms **instead of** the git group's
-/// production one, which is two seconds and crate-private.
+/// The grace the cancelled-push case arms: how long the stop waits for the
+/// shim's `SIGTERM` handler before escalating to `SIGKILL`.
 ///
-/// That case pins the escalation's order — the shim's `SIGTERM` handler has to run
-/// before the `SIGKILL` — and a loaded machine can lose a two-second window
-/// between "the signal landed" and "the handler was scheduled, cleaned up and
-/// exited". Thirty seconds cannot be lost that way, and costs the passing case
-/// nothing: the escalation ends on the child's exit **notice**, not on the grace
-/// elapsing.
-const PUSH_CANCEL_GRACE: Duration = Duration::from_secs(30);
+/// It is an **escalation deadline**, not a wait the case means to sit through.
+/// The fixture's graceful path takes milliseconds — the shim's `trap` removes the
+/// index lock and exits — and the grace is bounded by the leader's exit notice
+/// rather than by the timer, so the passing case returns as soon as the handler
+/// is done. Two seconds is therefore orders of magnitude of headroom, and no more
+/// than that: it is short enough that a graceful path which never runs reaches the
+/// `SIGKILL` and the call returns in about two seconds, turning a lost window into
+/// a **fast failure at the index-lock assertion** instead of a slow one blamed on
+/// [`RESULT_DEADLINE`].
+const PUSH_CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// A streamed run's outcome with its error flattened to a string, so a worker
 /// thread can hand it back over a channel without carrying the error type's
@@ -933,9 +940,10 @@ fn real_git(repo: &Path, args: &[&str]) -> Result<(), String> {
 /// The context is the one a dispatched call gets — this call's budget and cancel
 /// signal — so the cancel still has to travel from the tool entry point, through
 /// the push's own spawn chain, to the `git` child three layers down. Only the
-/// grace is the test's: a case whose subject is the escalation's *order* arms one
-/// generous enough that a scheduler delay cannot put the `SIGKILL` before the
-/// shim's `SIGTERM` handler, while every other push keeps the git group's
+/// grace is the test's, so a case whose subject is the escalation's *order* arms
+/// its own with the bound its failure mode needs: short enough that a stop which
+/// never escalates still returns the call in seconds (see
+/// [`PUSH_CANCEL_GRACE`]), while every other push keeps the git group's
 /// production policy.
 ///
 /// The context is built on the worker thread so the signal can be moved in
@@ -998,11 +1006,14 @@ fn await_push(done: &Receiver<PushOutcome>) -> Result<PushOutcome, String> {
 /// The grace is this test's **own**, not the git group's production one: the
 /// property is that a cancel is graceful at all and that the escalation is
 /// `SIGTERM`-then-`SIGKILL`, while the production grace's length is a tuning
-/// decision the git group owns rather than something to pin here. A starved
-/// machine can lose a two-second window between "the `SIGTERM` landed" and "the
-/// handler was scheduled and removed the lock", which would fail this case for a
-/// reason that has nothing to do with the property; it cannot lose the window
-/// [`PUSH_CANCEL_GRACE`] arms.
+/// decision the git group owns rather than something to pin here; the two values
+/// coinciding is a coincidence of tuning, not a dependency, and a change to the
+/// production grace does not move this one. It is short
+/// ([`PUSH_CANCEL_GRACE`]) because it bounds only the escalation: the shim's
+/// handler finishes in milliseconds, so a lost window — the `SIGTERM` never
+/// reaching a handler that cleans up — costs one grace and then fails here, at
+/// the index-lock assertion that names the graceful path, rather than sitting out
+/// [`RESULT_DEADLINE`] and blaming a timeout on a hang that never happened.
 ///
 /// Driving the push through the crate's `test-utils` seam rather than the tool
 /// registry is what makes that possible, and it costs this case one property: it
@@ -1074,7 +1085,7 @@ fn a_cancelled_git_push_kills_git_and_leaves_no_index_lock() {
     await_pid_gone(git_pid, "the cancel").expect("the cancel must kill git");
     assert!(
         !repo.join(".git/index.lock").exists(),
-        "the graceful grace must let git remove its index lock"
+        "the graceful stop must let git remove its index lock before the SIGKILL"
     );
 }
 
