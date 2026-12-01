@@ -34,6 +34,39 @@ Shipped on `master`, in this order:
 - `60e675de` — bound and cancel the RISC-V tool's compiler children
 - `0c39430b` — prove a cancelled tool kills its process tree
 - `dceba709` — keep a cancelled tool call cancelled
+- `63456f9d` — state what a cancelled tool actually stops
+
+A review then produced these follow-ups, also on `master`:
+
+- `26e4d1ae` — split the spawn primitive by concern into
+  `tools/child/{mod,drain,platform}.rs`
+- `3811a446` — keep the leader **unreaped through the grace**
+  (`waitid(WNOWAIT)`), so its pid — which is the process-group id the final
+  sweep addresses — stays allocated until the `SIGKILL` runs, and a descendant
+  that ignored the `SIGTERM` is still reached; Windows' `ProcessIsAlive` owns a
+  duplicated process handle instead of borrowing the `Child`'s
+- `6f77c45b` — one cancellation answer (`ToolContext::is_cancelled()`, the latch
+  or the flag), one call-scoped `deadline` with each child armed with what is
+  left of it, `CancelSignal::latched_only()` for a nested call, and a
+  `rustc --version` probe that now honours a cancel
+- `fdf6e87b` — `RunControl` replaces the three per-tool resolver types, the
+  stop-message vocabulary is unified, and `git_push` redacts URL credentials out
+  of its output and its invocation description
+- `40cc27fa` — each tool declares its own budget (`Tool::budget`) instead of a
+  name-matched table, so a session MCP tool that shadows a daemon tool name
+  inherits neither that tool's budget nor its `timeout` argument
+- `98ee20cb` — one `define_tool!` body for every tool form
+- `c80c9402` — delete the unused `ctx` form of `define_tool!`
+
+**Everything from §1 down predates those follow-ups and keeps its original
+wording** — the *Still open* list below is current — including the code sketches
+that name shapes the follow-ups replaced (`Stop::Finished`,
+`KillPolicy::for_reason`, `tool_budget`, `determine_tool_timeout`, the single
+`tools/child.rs` file). The shipped mechanism is documented in-source:
+`choreo-daemon`'s `tools::child` (the spawn, wait, kill and pre-spawn cancel
+gate), `tools::cancel` (the per-call signal and its latch), `tools::run`
+(`RunControl`: per-call budget, deadline, stop vocabulary) and `ToolContext`
+(deadline, `remaining`, `is_cancelled`).
 
 ### Still open
 
@@ -42,18 +75,24 @@ Shipped on `master`, in this order:
   `ToolContext::for_nested_call`, which shares that call's cooperative
   `cancelled` flag, budget and deadline and carries a latched-only copy of its
   cancel signal (`CancelSignal::latched_only`). A nested child therefore
-  **refuses to start** once the parent is cancelled — but a nested child that is
-  already running is still bounded only by its budget, because a latch answers
-  questions and cannot wake a wait.
+  **consults** the call's cancel and **refuses to start** once the parent is
+  cancelled — but a nested child that is already running is still bounded only
+  by its budget, because a latch answers questions and cannot wake a wait.
+  (Owned by `ToolContext::for_nested_call` and `CancelSignal::latched_only`; the
+  pre-spawn gate is `tools::child`'s `run_child`.)
 - **`run_riscv`'s invocation description spawns `rustfmt` before dispatch.**
   `describe_invocation` formats the guest source through
-  `RunControl::direct(VM_COMPILE_BUDGET)`, so that one child has neither a
-  budget nor a cancel signal; a cancel during the
-  formatting step is observed only once the call reaches dispatch.
+  `RunControl::direct(VM_COMPILE_BUDGET)`, which arms that one child with
+  `VM_COMPILE_BUDGET` as its budget but carries no cancel signal and no call
+  deadline, so a cancel during the formatting step is observed only once the
+  call reaches dispatch. (Owned by `RunControl::direct` in `tools::run` and
+  `tools::vm`'s `describe_invocation`.)
 - **`run_series` steps share the parent call's one cancel signal.** Once it
   latches, a later step that would spawn a process is refused before it starts,
   and nothing runs after the cancel — but the aggregate error still reads
-  `step N ('tool') failed: …`, which reports a refusal as a failure.
+  `step N ('tool') failed: …`, which reports a refusal as a failure. (Owned by
+  the pre-spawn latch read in `tools::child`'s `run_child`; the message is built
+  in `tools::series`.)
 
 ---
 

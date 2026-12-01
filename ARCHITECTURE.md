@@ -658,18 +658,20 @@ subprocess is its own process group (a Job Object on Windows), so the stop
 reaches grandchildren rather than just the direct child; a cancel signals the
 group with `SIGTERM` and a short per-tool grace before `SIGKILL`, while an expired
 deadline — the command already ignored its budget — goes straight to `SIGKILL`.
-One per-tool budget feeds both the command's own watchdog and the dispatcher's
-outer deadline (which adds only the teardown grace), so "the turn gave up" and
-"the process died" cannot drift apart. Two subprocess families are deliberate
-exceptions: an MCP stdio server's lifetime is its connection and a call cancel is
-a protocol message, and the headless-browser tool leaves the kill to its crate's
-`Browser` drop, checking the cooperative flag only at its boundaries. On Linux
-the tree is additionally bound to the daemon by `PR_SET_PDEATHSIG`; Windows gets
-the same from its Job Object, while non-Linux Unix has no equivalent. The
-`ToolContext.cancelled` flag still rides along so a tool that consults it can
-stop early — the cooperative half of the same stop, and one of the sanctioned
-shared-state exceptions to the repo's channel-only thread-communication rule
-(see AGENTS.md).
+One **per-call budget** covers all of a call's children: it feeds the
+dispatcher's outer deadline (which adds only the teardown grace) and arms each
+child with what the call has left, so "the turn gave up" and "the process died"
+cannot drift apart. Two subprocess families are deliberate exceptions: an MCP
+stdio server's lifetime is its connection and a call cancel is a protocol
+message, and the headless-browser tool leaves the kill to its crate's `Browser`
+drop, checking the cooperative flag only at its boundaries. On Linux the tree is
+additionally bound to the daemon by `PR_SET_PDEATHSIG`; Windows gets the same
+from its Job Object, while non-Linux Unix has no equivalent. The stop is one fact
+with two carriers: a dispatched call has the per-call cancel latch beside the
+cooperative `ToolContext.cancelled` flag, which is all a call with no dispatcher
+behind it has, and a tool asks `ToolContext::is_cancelled()` rather than choosing
+a carrier — both bits are sanctioned shared-state exceptions to the repo's
+channel-only thread-communication rule (see AGENTS.md).
 
 ### spawn_subsession
 
