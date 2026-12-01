@@ -16,7 +16,10 @@
 //! - [`spawn_with_streaming`] (the shell group's exported wrapper over
 //!   `run_child`) for the stop shapes that must synchronise on live output — the
 //!   test waits for a readiness line before firing the cancel, so the cancel
-//!   always lands on a *running* child.
+//!   always lands on a *running* child. The streaming helper below rebuilds that
+//!   wrapper's exact spec and takes the kill policy as an argument, so a case
+//!   whose subject is the escalation's *order* can arm its own grace instead of
+//!   the production one.
 //! - [`run_child`] directly for the deadline shape, where a buffered capture is
 //!   all the test needs and the point is the primitive itself.
 //! - The real tool registry for `run_riscv` and `git_push`, where the point is
@@ -75,6 +78,12 @@ const GONE_DEADLINE: Duration = Duration::from_secs(10);
 /// an event on a channel.
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
+/// The shell group's **production** cancel grace, mirrored here because the
+/// constant itself is crate-private. The streaming helper arms it by default, so
+/// every test that does not ask for a grace of its own exercises the policy
+/// production ships.
+const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
+
 /// A streamed run's outcome with its error flattened to a string, so a worker
 /// thread can hand it back over a channel without carrying the error type's
 /// lifetime into the test.
@@ -82,33 +91,50 @@ type RunOutcome = Result<(Output, Option<Stop>), String>;
 
 // ── channels and pids ────────────────────────────────────────────────────────
 
-/// Run `cmd` through the shell group's streaming wrapper on a worker thread, so
-/// the test thread can watch the output and fire the cancel while the child is
-/// still running.
+/// Run `cmd` on a worker thread through [`run_child`]'s streaming path under an
+/// explicit kill policy, so the test thread can watch the output and fire the
+/// cancel while the child is still running.
+///
+/// The spec is the one the shell group's [`spawn_with_streaming`] builds — the
+/// same streamed output, the same no-framing — with the policy lifted into a
+/// parameter. A test whose subject is the escalation's order rather than the
+/// production grace arms a grace of its own here; the caller that wants the
+/// shipped behaviour uses [`spawn_streaming_in_background`].
 ///
 /// Returns the outcome channel and the streamed-output channel. The stream
 /// disconnects when the run ends, so a test that over-reads it fails with a
 /// message rather than blocking.
-fn spawn_streaming_in_background(
+fn spawn_streaming_in_background_with(
     mut cmd: Command,
     signal: CancelSignal,
+    kill: KillPolicy,
 ) -> (Receiver<RunOutcome>, Receiver<Vec<u8>>) {
     let (stream_tx, stream_rx) = crossbeam_channel::unbounded();
     let (done_tx, done_rx) = crossbeam_channel::bounded(1);
     std::thread::spawn(move || {
-        let outcome = spawn_with_streaming(
-            &mut cmd,
-            CALL_BUDGET,
-            Some(&signal),
-            RecordFraming::none(),
-            stream_tx,
-        )
+        let outcome = run_child(SpawnSpec {
+            cmd: &mut cmd,
+            budget: CALL_BUDGET,
+            cancel: Some(&signal),
+            kill,
+            output: OutputMode::Streamed(stream_tx),
+            framing: RecordFraming::none(),
+        })
         .map_err(|e| e.to_string());
         // The receiver may already be gone if the test failed and dropped it;
         // the outcome is simply lost then.
         let _ = done_tx.send(outcome);
     });
     (done_rx, stream_rx)
+}
+
+/// Run `cmd` through the shell group's streaming path on a worker thread under
+/// the policy production ships: graceful on a cancel, hard on a deadline.
+fn spawn_streaming_in_background(
+    cmd: Command,
+    signal: CancelSignal,
+) -> (Receiver<RunOutcome>, Receiver<Vec<u8>>) {
+    spawn_streaming_in_background_with(cmd, signal, KillPolicy::cancellable(SHELL_CANCEL_GRACE))
 }
 
 /// Wait for a background run to return, bounded by [`RESULT_DEADLINE`].
@@ -419,12 +445,17 @@ fn kill_escaped(pid: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// A cancel is **graceful on purpose**: the group gets `SIGTERM` and the shell
-/// group's one-second grace before the `SIGKILL`, so a command's handler runs.
+/// A cancel is **graceful on purpose**: the group gets `SIGTERM` and a grace
+/// before the `SIGKILL`, so a command's handler runs.
 ///
 /// The marker file is the proof: the script only writes it from its `SIGTERM`
 /// handler, so its presence means the escalation gave the handler its moment
 /// rather than killing outright.
+///
+/// The grace is this test's **own**, not the shell group's production one: the
+/// property is the order of the two signals, and the production grace's length
+/// is a tuning decision the shell group owns rather than something to pin here.
+/// See the call below for why a generous grace is the right instrument.
 #[cfg(unix)]
 #[test]
 #[ignore = "integration"]
@@ -441,7 +472,18 @@ fn a_cancel_runs_the_sigterm_handler_before_the_hard_kill() {
     // is also the guarantee that the handler exists before the cancel.
     let script =
         format!("trap 'printf handled > {marker_path}; exit 0' TERM\necho ready $$\nsleep 60");
-    let (done, stream) = spawn_streaming_in_background(sh(&script), signal);
+    // A thirty-second grace, not the shell group's one second: a loaded machine
+    // can lose a one-second race between "the `SIGTERM` landed" and "the handler
+    // was scheduled, wrote its marker and exited", which would fail this test for
+    // a reason that has nothing to do with the order of the two signals. The long
+    // grace costs the passing case nothing, because the escalation ends on the
+    // child's exit **notice** rather than on the grace elapsing — the handler's
+    // own `exit 0` produces that notice within milliseconds.
+    let (done, stream) = spawn_streaming_in_background_with(
+        sh(&script),
+        signal,
+        KillPolicy::cancellable(Duration::from_secs(30)),
+    );
 
     let mut text = String::new();
     await_stream_line(&stream, &mut text, "ready ").expect("the child must report readiness");
