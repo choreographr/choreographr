@@ -218,7 +218,13 @@ fn declared_heic_geometry(data: &[u8]) -> Result<DeclaredGeometry, DecodeError> 
             "it declares a zero-sized image".to_string(),
         ));
     }
-    let display = transformed_extent(&file, id, canvas)?;
+    // The properties come back in association order, which is exactly the order
+    // the decoder applies them in — `transformed_extent` relies on that to
+    // replay the same arithmetic.
+    let properties = file.item_properties(id).map_err(|e| {
+        DecodeError::HeicGeometry(format!("its image properties cannot be read: {e}"))
+    })?;
+    let display = transformed_extent(properties, canvas)?;
     Ok(DeclaredGeometry { canvas, display })
 }
 
@@ -237,18 +243,18 @@ fn declared_heic_geometry(data: &[u8]) -> Result<DeclaredGeometry, DecodeError> 
 /// - `heifer::Image::rotate_ccw` for `irot` — only an odd quarter count swaps
 ///   the sides, and `imir` never changes either side.
 ///
-/// `probe_dimensions_agree_with_the_decode` is what makes a divergence loud
-/// rather than silent: it encodes containers through `heifer`'s own encoder and
-/// asserts this prediction equals the decoded extent.
-fn transformed_extent(
-    file: &heifer_isobmff::HeifFile<'_>,
-    id: heifer_isobmff::ItemId,
+/// Taking the property list rather than the container is what makes each of
+/// those three rules directly assertable: the test module hands this function
+/// the properties a camera file would declare, including the `irot`/`imir`
+/// transforms `heifer`'s encoder never emits and so no container in the
+/// fixtures can carry. The end-to-end counterpart is
+/// `probe_dimensions_agree_with_the_decode`, which checks the whole prediction
+/// against the decoder's own output for the containers that can be encoded.
+fn transformed_extent<'a>(
+    properties: impl IntoIterator<Item = &'a Property>,
     (width, height): (u32, u32),
 ) -> Result<(u32, u32), DecodeError> {
     let (mut width, mut height) = (width, height);
-    let properties = file.item_properties(id).map_err(|e| {
-        DecodeError::HeicGeometry(format!("its image properties cannot be read: {e}"))
-    })?;
     for property in properties {
         match *property {
             Property::CleanAperture {
@@ -269,6 +275,9 @@ fn transformed_extent(
                 width = aperture_side(aperture_width, horiz_offset, width);
                 height = aperture_side(aperture_height, vert_offset, height);
             }
+            // `irot` rotates anti-clockwise in quarter turns, so only an odd
+            // count exchanges the sides; a half turn swaps them twice. `imir`
+            // reflects within the existing extent and never changes either side.
             Property::Rotation(quarters) if quarters % 2 == 1 => {
                 core::mem::swap(&mut width, &mut height);
             }

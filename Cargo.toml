@@ -343,6 +343,23 @@ opt-level = 3
 [profile.dev.package.zune-jpeg]
 opt-level = 3
 
+# The `heifer` HEIC codec family. `choreo-image`'s tests encode a container
+# through `heifer`'s own encoder (the only way to obtain a file carrying the
+# `nclx` colour description those tests patch) and decode it back; the HEVC
+# encode is so slow unoptimized that one 520x100 picture spent ~5.5s inside a
+# single `encode` call, making that one test the slowest in the whole suite by
+# an order of magnitude. Building the four heifer crates optimized (~20x on the
+# encode) is a one-time dev-build cost that also speeds every HEIC decode test
+# in `choreo-daemon` and `choreo-tui`, which go through the same codec.
+[profile.dev.package.heifer]
+opt-level = 3
+[profile.dev.package.heifer-isobmff]
+opt-level = 3
+[profile.dev.package.heifer-hevc-enc]
+opt-level = 3
+[profile.dev.package.heifer-hevc-dec]
+opt-level = 3
+
 # Release profile for locally-built optimized binaries (`cargo build
 # --release`); shipped artifacts build from its [profile.dist] child (see
 # below) so the release pipeline has its own output directory. One deliberate
