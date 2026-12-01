@@ -87,12 +87,12 @@ gate), `tools::cancel` (the per-call signal and its latch), `tools::run`
   deadline, so a cancel during the formatting step is observed only once the
   call reaches dispatch. (Owned by `RunControl::direct` in `tools::run` and
   `tools::vm`'s `describe_invocation`.)
-- **`run_series` steps share the parent call's one cancel signal.** Once it
-  latches, a later step that would spawn a process is refused before it starts,
-  and nothing runs after the cancel — but the aggregate error still reads
-  `step N ('tool') failed: …`, which reports a refusal as a failure. (Owned by
-  the pre-spawn latch read in `tools::child`'s `run_child`; the message is built
-  in `tools::series`.)
+- **A `run_series` step already running when the cancel lands keeps running.**
+  The series reads the call's latch before each step and returns the shared
+  cancel message instead of starting the next one, so a cancel costs at most the
+  step in flight — but that step is not interrupted, and stays bounded only by
+  its budget. (Owned by the per-step latch gate in `tools::series` and the
+  pre-spawn gate in `tools::child`'s `run_child`.)
 
 ---
 

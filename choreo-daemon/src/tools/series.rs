@@ -1,6 +1,6 @@
 use super::{
     STREAMING_CHANNEL_CAPACITY, Tool, ToolExecError, ToolOutputFormat, ToolRegistry,
-    context::ToolContext, finish_tool_output,
+    context::ToolContext, finish_tool_output, run::cancelled_message,
 };
 use choreo_ai_protocols::ChatToolCall;
 use choreo_keystore::ServiceCredential;
@@ -13,6 +13,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Weak;
 use std::thread;
+use tracing::debug;
 
 pub(crate) struct RunSeries {
     registry: Weak<ToolRegistry>,
@@ -184,6 +185,13 @@ fn substitute_args(args: &Value, outputs: &HashMap<usize, String>) -> Value {
 /// Iterates over steps sequentially. After each step checks
 /// `ToolOutput.is_error` — on failure the series
 /// stops immediately and propagates the error.
+///
+/// A cancelled call stops the series before its next step: every iteration
+/// begins by asking whether the call is cancelled and returns the shared
+/// `cancelled_message("run_series")` when it is, so a cancel that lands
+/// mid-series costs at most the step already in flight. That step is not
+/// interrupted — a latch answers questions and cannot wake a wait — so its real
+/// result is reported rather than relabelled as a cancel.
 fn execute_series(
     registry: &Weak<ToolRegistry>,
     steps: &[SeriesStep],
@@ -205,6 +213,28 @@ fn execute_series(
 
     for (i, step) in steps.iter().enumerate() {
         let step_idx = i + 1;
+
+        // Before this step does any work, ask whether the call is over. The
+        // latch — not the wakeup — is what answers: a call's cancel signal is a
+        // one-message queue, and whichever step was waiting when the cancel
+        // fired consumed that message, so a later step would find an empty queue
+        // on a call the dispatcher has already reported as cancelled. The latch
+        // stays set for the call's whole life, so it is the only thing that can
+        // tell this step to stay unstarted.
+        //
+        // The gate sits ahead of the substitution and the relay spawn so a
+        // cancelled series does no work at all for the steps it will never run.
+        // There is deliberately no matching check after the dispatch: a step
+        // already running when the cancel lands is not interrupted (a latch
+        // cannot wake a wait), so it keeps its real result instead of having a
+        // completed step reported as a cancel.
+        if ctx.is_some_and(ToolContext::is_cancelled) {
+            debug!(
+                step = step_idx,
+                "stopping a cancelled tool call before its next series step"
+            );
+            return Err(ToolExecError(cancelled_message("run_series")));
+        }
 
         // Substitute {{step_N}} placeholders with prior step outputs.
         let substituted_args = substitute_args(&step.arguments, &step_outputs);
@@ -304,9 +334,15 @@ fn execute_series(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::daemon::DaemonCommand;
+    use crate::db::Store;
+    use crate::sessions::SessionConfig;
     use crate::tools::MAX_TOOL_OUTPUT_BYTES;
     use crate::tools::ToolRegistry;
+    use crate::tools::cancel::CancelHandle;
+    use crate::tools::context::ToolContextSeed;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// A simple echo tool used in tests.
     struct EchoTest {
@@ -687,5 +723,145 @@ mod tests {
             props.contains_key("steps"),
             "schema should have 'steps' property"
         );
+    }
+
+    /// An echo tool that records each invocation. Whether a cancelled series ran
+    /// a step has to be proved by the tool that would have run, not inferred from
+    /// the series' error — the error alone would only say the series gave up.
+    struct CountingEcho {
+        runs: Arc<AtomicUsize>,
+    }
+
+    impl Tool for CountingEcho {
+        type Args = serde_json::Value;
+        type Return = String;
+        type Error = ToolExecError;
+
+        fn name(&self) -> &'static str {
+            "counting_echo"
+        }
+        fn description(&self) -> &'static str {
+            "echo args back and count the invocation"
+        }
+        fn describe_invocation(&self, _args: &Self::Args) -> String {
+            format!("{}.", self.name())
+        }
+        fn return_string(ret: &Self::Return) -> String {
+            ret.clone()
+        }
+        fn execute(
+            &self,
+            args: Self::Args,
+            _x_credentials: Option<&ServiceCredential>,
+            _working_dir: Option<&Path>,
+            _ctx: Option<&ToolContext>,
+        ) -> Result<Self::Return, Self::Error> {
+            self.runs.fetch_add(1, Ordering::Relaxed);
+            Ok(serde_json::to_string(&args).unwrap_or_default())
+        }
+    }
+
+    /// A registry whose only tool counts its invocations.
+    fn counting_registry(runs: Arc<AtomicUsize>) -> Arc<ToolRegistry> {
+        let mut reg = ToolRegistry::new();
+        reg.register(CountingEcho { runs });
+        Arc::new(reg)
+    }
+
+    /// A context as the dispatcher builds one: a fresh cancel pair per call plus
+    /// the cooperative flag beside it. The handle comes back with it so the test
+    /// fires the call exactly the way the dispatcher does.
+    ///
+    /// The store is in-memory — this module tests the series' control flow, not
+    /// redb's on-disk format, so it stays off the filesystem.
+    fn call_context() -> (ToolContext, CancelHandle) {
+        let (daemon_tx, _daemon_rx) = crossbeam_channel::unbounded::<DaemonCommand>();
+        let db = Arc::new(Store::from_db(
+            redb::Database::builder()
+                .create_with_backend(redb::backends::InMemoryBackend::new())
+                .expect("create in-memory test db"),
+        ));
+        let seed = ToolContextSeed::new(1, db, daemon_tx, &SessionConfig::default(), None, None);
+        seed.for_call(None)
+    }
+
+    /// Two steps of the counting tool: the shortest series that would keep
+    /// running work after its first step if the gate were missing.
+    fn two_step_input() -> RunSeriesInput {
+        RunSeriesInput {
+            steps: vec![
+                SeriesStep {
+                    tool: "counting_echo".into(),
+                    arguments: serde_json::json!({"step": 1}),
+                },
+                SeriesStep {
+                    tool: "counting_echo".into(),
+                    arguments: serde_json::json!({"step": 2}),
+                },
+            ],
+        }
+    }
+
+    /// A cancelled call runs no step at all. The dispatcher fires the latch, so
+    /// that is the path under test — and the invocation counter proves the first
+    /// step never started, rather than that its result was discarded afterwards.
+    #[test]
+    fn a_cancelled_call_runs_no_step() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let reg = counting_registry(Arc::clone(&runs));
+        let series = RunSeries::new(Arc::downgrade(&reg));
+        let (ctx, handle) = call_context();
+        handle.send();
+        assert!(ctx.is_cancelled(), "the fired handle must latch the call");
+
+        let err = series
+            .execute(two_step_input(), None, None, Some(&ctx))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            cancelled_message("run_series"),
+            "a cancelled series reports the cancel, not a per-step failure"
+        );
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            0,
+            "a cancelled series must start no step"
+        );
+    }
+
+    /// A live call is unaffected: every step runs and the aggregate comes back
+    /// with one entry per step.
+    #[test]
+    fn an_aggregate_from_a_live_call_is_unchanged() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let reg = counting_registry(Arc::clone(&runs));
+        let series = RunSeries::new(Arc::downgrade(&reg));
+        // The handle stays alive: a dropped handle is not a cancel, and this call
+        // must stay live.
+        let (ctx, _handle) = call_context();
+
+        let result = series
+            .execute(two_step_input(), None, None, Some(&ctx))
+            .unwrap();
+        let parsed: HashMap<String, String> = serde_json::from_str(&result).unwrap();
+        assert_eq!(parsed.len(), 2, "both steps must report: {parsed:?}");
+        assert_eq!(runs.load(Ordering::Relaxed), 2, "both steps must run");
+    }
+
+    /// The cooperative flag is the other carrier of the same fact, and it is the
+    /// only one a direct or nested call has — so the gate has to answer for it.
+    #[test]
+    fn a_call_cancelled_by_the_cooperative_flag_is_refused() {
+        let runs = Arc::new(AtomicUsize::new(0));
+        let reg = counting_registry(Arc::clone(&runs));
+        let series = RunSeries::new(Arc::downgrade(&reg));
+        let (ctx, _handle) = call_context();
+        ctx.cancelled.store(true, Ordering::Relaxed);
+
+        let err = series
+            .execute(two_step_input(), None, None, Some(&ctx))
+            .unwrap_err();
+        assert_eq!(err.to_string(), cancelled_message("run_series"));
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
     }
 }
