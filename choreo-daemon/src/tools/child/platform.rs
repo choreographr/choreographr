@@ -611,11 +611,13 @@ impl Isolation {
 
     /// The Job Object bounding this child's tree — the teardown handle the pipe
     /// drains need to force EOF on Windows (see [`drain`](super::drain)). The
-    /// fields stay private: the job is handed out by reference, never reached
-    /// into.
+    /// handle is shared, not borrowed: the drains hold their own share of it past
+    /// the isolation's borrow, which is sound because every Job Object operation is
+    /// thread-safe kernel-side (see [`ChildJob`]). The fields stay private, so the
+    /// job is never reached into.
     #[cfg(windows)]
-    pub(super) fn job(&self) -> &ChildJob {
-        self.job.as_ref()
+    pub(super) fn job(&self) -> Arc<ChildJob> {
+        Arc::clone(&self.job)
     }
 }
 

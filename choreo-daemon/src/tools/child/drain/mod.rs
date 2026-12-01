@@ -34,6 +34,8 @@ use crate::tools::{
 };
 use crossbeam_channel::Sender;
 use std::process::{ChildStderr, ChildStdout, Output};
+#[cfg(windows)]
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 use tracing::warn;
@@ -46,11 +48,11 @@ use tracing::warn;
 /// scheduled — or still consuming a large buffered output — is never mistaken for
 /// wedged.
 ///
-/// What happens past the bound is platform-specific (see [`collect_capped_drain`]
-/// / [`collect_line_drains`]): on Unix the handle is dropped to detach the
-/// thread; on Windows the Job Object is terminated to force EOF (killing the
-/// survivor — the only way to close the write-end a blocking read waits on),
-/// then [`DRAIN_DETACH_GRACE`] is given for delivery.
+/// What happens past the bound is platform-specific (see [`Unwedge`]): on Unix
+/// the handle is dropped to detach the thread; on Windows the Job Object is
+/// terminated to force EOF (killing the survivor — the only way to close the
+/// write-end a blocking read waits on), then [`DRAIN_DETACH_GRACE`] is given for
+/// delivery.
 const DRAIN_COMPLETION_GRACE: Duration = Duration::from_secs(1);
 
 /// Bound for joining a thread after it has been given every chance to finish: a
@@ -62,6 +64,46 @@ const DRAIN_COMPLETION_GRACE: Duration = Duration::from_secs(1);
 /// the bound the handle is dropped to detach the thread rather than hang the
 /// tool.
 const DRAIN_DETACH_GRACE: Duration = Duration::from_secs(5);
+
+/// How a drain that has not delivered within [`DRAIN_COMPLETION_GRACE`] is
+/// unblocked. This is the only thing the two platforms disagree about.
+enum Unwedge {
+    /// Nothing can force EOF on a pipe a survivor still writes to and the daemon
+    /// holds no handle to that survivor, so the thread is detached.
+    ///
+    /// Nothing constructs this on Windows — a Windows run always has the Job Object
+    /// to terminate — but the variant stays unconditional so the enum remains one
+    /// description of both platforms' choices.
+    #[cfg_attr(
+        windows,
+        expect(dead_code, reason = "a Windows run always unwedges through the job")
+    )]
+    Detach,
+    /// The Job Object is terminated, which closes every descendant's write end.
+    ///
+    /// The job is held as a shared handle rather than a borrow so the enum needs no
+    /// lifetime: `ChildJob` exists only on Windows, and a lifetime parameter that
+    /// one platform's variant alone used would not compile on the other.
+    #[cfg(windows)]
+    Job(Arc<ChildJob>),
+}
+
+impl Unwedge {
+    /// The unwedge this platform can offer the run.
+    fn for_run(isolation: &Isolation) -> Self {
+        #[cfg(unix)]
+        {
+            // A Unix run holds no handle to a survivor, so nothing can close the
+            // pipe write-end it keeps open: the thread is detached instead.
+            let _ = isolation;
+            Self::Detach
+        }
+        #[cfg(windows)]
+        {
+            Self::Job(isolation.job())
+        }
+    }
+}
 
 /// A drain thread and the one-shot channel it delivers its result on.
 ///
@@ -128,34 +170,23 @@ impl BufferedDrains {
     /// Stop both drains and collect what they captured. A pipe that was not
     /// piped (`None`) yields an empty buffer, matching `wait_with_output`.
     ///
-    /// `isolation` is the Windows teardown handle — a wedged drain is unblocked by
-    /// terminating the Job Object there; on Unix a wedged drain cannot be forced
-    /// to EOF at all, so the grace alone bounds it.
-    #[cfg_attr(unix, expect(unused_variables))]
+    /// `isolation` decides only how a wedged drain is unblocked (see [`Unwedge`]).
     fn finish(self, isolation: &Isolation) -> (Vec<u8>, Vec<u8>) {
         // The direct child is reaped. Stop the drainers: anything still holding
         // a pipe write end is a surviving grandchild or backgrounded process,
         // and waiting for its output could exceed the budget we were enforcing.
         // On Unix the stop wakes each drain's `poll(2)` at once; on Windows it is
         // a send nothing consults — the Job Object bounds those drains instead
-        // (see `collect_capped_drain`).
+        // (see [`collect_drain`]).
         self.out_stop.stop();
         self.err_stop.stop();
-        #[cfg(unix)]
-        {
-            (
-                collect_capped_drain(self.stdout, DRAIN_COMPLETION_GRACE).unwrap_or_default(),
-                collect_capped_drain(self.stderr, DRAIN_COMPLETION_GRACE).unwrap_or_default(),
-            )
-        }
-        #[cfg(windows)]
-        {
-            let job = isolation.job();
-            (
-                collect_capped_drain(self.stdout, job).unwrap_or_default(),
-                collect_capped_drain(self.stderr, job).unwrap_or_default(),
-            )
-        }
+        let unwedge = Unwedge::for_run(isolation);
+        (
+            collect_drain(self.stdout, &unwedge, DRAIN_COMPLETION_GRACE, "stdout")
+                .unwrap_or_default(),
+            collect_drain(self.stderr, &unwedge, DRAIN_COMPLETION_GRACE, "stderr")
+                .unwrap_or_default(),
+        )
     }
 }
 
@@ -268,9 +299,7 @@ impl StreamedDrains {
     /// stdout (stderr is always empty for a streamed run: it is folded into the
     /// body).
     ///
-    /// `isolation` is the Windows teardown handle (see
-    /// [`BufferedDrains::finish`]); on Unix the stop signal bounds each drain.
-    #[cfg_attr(unix, expect(unused_variables))]
+    /// `isolation` decides only how a wedged drain is unblocked (see [`Unwedge`]).
     fn finish(self, isolation: &Isolation, stopped: bool) -> (Vec<u8>, Vec<u8>) {
         if stopped {
             let _ = self.abort.send(());
@@ -282,144 +311,87 @@ impl StreamedDrains {
         // the merger — its `recv` loop ends on that disconnect and delivers the
         // fully accumulated interleaved body.
         //
-        // Unix: the stop wakes each drain's `poll(2)`, so it ends as soon as the
-        // child's pipe has nothing left to read.
-        // Windows: a drain still silent at the deadline is wedged on a pipe a
-        // surviving grandchild holds open, so the Job Object is terminated
-        // (killing the survivor and closing its write-end → EOF) before waiting
-        // for delivery.
-        #[cfg(unix)]
-        collect_line_drains(self.stdout, self.stderr, DRAIN_COMPLETION_GRACE);
-        #[cfg(windows)]
-        collect_line_drains(self.stdout, self.stderr, isolation.job());
+        // A drain still silent at the deadline is wedged on a pipe a surviving
+        // grandchild holds open: it is detached on Unix, and on Windows the Job
+        // Object is terminated (killing the survivor and closing its write-end →
+        // EOF) before waiting for delivery.
+        let unwedge = Unwedge::for_run(isolation);
+        collect_line_drains(self.stdout, self.stderr, &unwedge, DRAIN_COMPLETION_GRACE);
         let body = collect_merger_body(self.merger, &self.merger_body);
         (body, Vec::new())
     }
 }
 
-/// Collect a capped drain's buffer (Windows): bounded, channel-based wait. A
-/// drain still silent at [`DRAIN_COMPLETION_GRACE`] is wedged on a pipe a
-/// surviving grandchild holds open — the Job Object is terminated to force EOF
-/// (killing the survivor: on Windows that is the only way to close the write-end
-/// a blocking read is waiting on; the direct child is always already reaped at
-/// this point, so only descendants are affected), then the drain is given
-/// [`DRAIN_DETACH_GRACE`] to deliver. If it still does not (termination failed),
-/// the handle is dropped to detach the thread rather than hang the tool. `None`
-/// (never piped) returns `None`.
-#[cfg(windows)]
-fn collect_capped_drain(thread: Option<Drain<Vec<u8>>>, job: &ChildJob) -> Option<Vec<u8>> {
-    let (handle, rx) = thread?;
-    let buf = match rx.recv_timeout(DRAIN_COMPLETION_GRACE) {
-        Ok(buf) => buf,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!("tool drain wedged past the child's exit; terminating job to force EOF");
-            job.terminate();
-            match rx.recv_timeout(DRAIN_DETACH_GRACE) {
-                Ok(buf) => buf,
-                Err(_) => {
-                    warn!("tool drain still blocked after job termination; detaching it");
-                    drop(handle); // detach: the thread stays blocked in its read
-                    return None;
-                }
-            }
+/// Collect one drain's result: a bounded, channel-based wait, with whatever this
+/// platform can do to unblock a drain that has not delivered (see [`Unwedge`]).
+///
+/// `None` covers both a pipe that was never piped (a buffered run with no such
+/// stream) and a drain that had to be detached — either way the caller
+/// substitutes an empty buffer. A drain whose thread panicked before delivering
+/// disconnects its channel and yields `T::default()`.
+///
+/// `grace` is the caller's bound (always [`DRAIN_COMPLETION_GRACE`] in production,
+/// and zero in the detach tests, which must not wait on a clock); `name` appears
+/// in the warnings so a wedged stream is identifiable.
+fn collect_drain<T: Default>(
+    drain: Option<Drain<T>>,
+    unwedge: &Unwedge,
+    grace: Duration,
+    name: &str,
+) -> Option<T> {
+    let (handle, rx) = drain?;
+    match rx.recv_timeout(grace) {
+        Ok(value) => {
+            // The message arrived, so the drain has finished: reap the thread.
+            let _ = handle.join();
+            Some(value)
         }
-        // Disconnected: the drain panicked before delivering.
-        Err(_) => Vec::new(),
-    };
-    // The message arrived, so the drain has finished: reap the thread.
-    let _ = handle.join();
-    Some(buf)
-}
-
-/// Collect a capped drain's buffer (Unix): the stop wakes the drain's `poll(2)`,
-/// so the completion message arrives promptly; the bounded `recv_timeout` waits
-/// for it and the handle is reaped. A drain still silent at `grace` is wedged on a
-/// pipe a surviving grandchild keeps producing — the stop only ends the wait once
-/// the child's pipe has nothing left to read, so a producer that never pauses
-/// never lets the drain see it. There is no way to force EOF on Unix short of
-/// killing the survivor (which we have no handle to), so the handle is dropped to
-/// detach the thread — it exits on its own once the survivor does — rather than
-/// hang the tool.
-#[cfg(unix)]
-fn collect_capped_drain(thread: Option<Drain<Vec<u8>>>, grace: Duration) -> Option<Vec<u8>> {
-    let (handle, rx) = thread?;
-    let buf = match rx.recv_timeout(grace) {
-        Ok(buf) => buf,
-        Err(mpsc::RecvTimeoutError::Timeout) => {
-            warn!("tool drain did not deliver within {grace:?}; detaching it");
-            drop(handle); // detach: the thread keeps draining until the survivor exits
-            return None;
-        }
-        // Disconnected: the drain panicked before delivering.
-        Err(_) => Vec::new(),
-    };
-    let _ = handle.join();
-    Some(buf)
-}
-
-/// Wait for both streaming line drains (Windows): bounded, channel-based wait; a
-/// drain still silent at the deadline is wedged on a survivor's pipe — the Job
-/// Object is terminated to force EOF, then a grace period is given before the
-/// handle is dropped to detach it (see [`collect_capped_drain`]).
-#[cfg(windows)]
-fn collect_line_drains(stdout: Drain<()>, stderr: Drain<()>, job: &ChildJob) {
-    for (handle, rx, name) in [
-        (stdout.0, stdout.1, "stdout"),
-        (stderr.0, stderr.1, "stderr"),
-    ] {
-        match rx.recv_timeout(DRAIN_COMPLETION_GRACE) {
-            Ok(()) => {
-                let _ = handle.join();
+        Err(mpsc::RecvTimeoutError::Timeout) => match unwedge {
+            Unwedge::Detach => {
+                warn!("tool {name} drain did not deliver within {grace:?}; detaching it");
+                // Detach: the thread keeps draining until the survivor exits, and
+                // cannot be waited on without hanging the tool.
+                drop(handle);
+                None
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
+            #[cfg(windows)]
+            Unwedge::Job(job) => {
+                // The direct child is always already reaped here, so terminating
+                // the job reaches only the descendants holding the write end.
                 warn!(
-                    "tool {name} line drain wedged past the child's exit; terminating job to force EOF"
+                    "tool {name} drain wedged past the child's exit; terminating job to force EOF"
                 );
                 job.terminate();
                 match rx.recv_timeout(DRAIN_DETACH_GRACE) {
-                    Ok(()) => {
+                    Ok(value) => {
                         let _ = handle.join();
+                        Some(value)
                     }
                     Err(_) => {
                         warn!(
-                            "tool {name} line drain still blocked after job termination; detaching it"
+                            "tool {name} drain still blocked after job termination; detaching it"
                         );
-                        drop(handle);
+                        drop(handle); // detach: the thread stays blocked in its read
+                        None
                     }
                 }
             }
-            // Disconnected: the drain panicked before delivering.
-            Err(_) => {
-                let _ = handle.join();
-            }
+        },
+        // Disconnected: the drain panicked before delivering.
+        Err(_) => {
+            let _ = handle.join();
+            Some(T::default())
         }
     }
 }
 
-/// Wait for both streaming line drains (Unix): the stop wakes each drain's
-/// `poll(2)`, so the completion messages arrive promptly; the bounded
-/// `recv_timeout` waits for them and the handles are reaped. A drain still silent
-/// at `grace` is wedged (see [`collect_capped_drain`]): its handle is dropped to
-/// detach it rather than hang the tool.
-#[cfg(unix)]
-fn collect_line_drains(stdout: Drain<()>, stderr: Drain<()>, grace: Duration) {
-    for (handle, rx, name) in [
-        (stdout.0, stdout.1, "stdout"),
-        (stderr.0, stderr.1, "stderr"),
-    ] {
-        match rx.recv_timeout(grace) {
-            Ok(()) => {
-                let _ = handle.join();
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                warn!("tool {name} line drain did not deliver within {grace:?}; detaching it");
-                drop(handle);
-            }
-            // Disconnected: the drain panicked before delivering.
-            Err(_) => {
-                let _ = handle.join();
-            }
-        }
+/// Wait for both streaming line drains: two calls to [`collect_drain`], so both
+/// are waited on in turn and the merge channel disconnects once both have
+/// finished. Neither carries a value — a line drain's body belongs to the merger
+/// — so the collected `()` is dropped.
+fn collect_line_drains(stdout: Drain<()>, stderr: Drain<()>, unwedge: &Unwedge, grace: Duration) {
+    for (drain, name) in [(stdout, "stdout"), (stderr, "stderr")] {
+        let _ = collect_drain(Some(drain), unwedge, grace, name);
     }
 }
 
@@ -459,11 +431,11 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn collect_capped_drain_detaches_when_drain_never_delivers() {
+    fn collect_drain_detaches_when_drain_never_delivers() {
         // A drain that never delivers (a surviving grandchild keeping the pipe
         // producing past the completion grace) must not hang the caller: the wait
-        // is bounded, and past it the handle is dropped (the thread detaches and
-        // exits on its own once the survivor does). Deterministic — a zero grace
+        // is bounded, and past it the handle is dropped on Unix (the thread detaches
+        // and exits on its own once the survivor does). Deterministic — a zero grace
         // fires the timeout immediately, no time passes.
         let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
         let (release_tx, release_rx) = mpsc::channel::<()>();
@@ -474,7 +446,12 @@ mod tests {
             let _done_tx = done_tx;
             let _ = release_rx.recv();
         });
-        let got = collect_capped_drain(Some((handle, done_rx)), Duration::ZERO);
+        let got = collect_drain(
+            Some((handle, done_rx)),
+            &Unwedge::Detach,
+            Duration::ZERO,
+            "stdout",
+        );
         assert!(
             got.is_none(),
             "a never-delivering drain must detach, not hang"
@@ -485,8 +462,31 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
+    fn collect_drain_yields_the_default_when_the_drain_panicked() {
+        // A drain that exits without delivering disconnects its completion channel;
+        // the caller must read that as "nothing captured" rather than wait out the
+        // grace. Deterministic — the disconnect is already in place when the
+        // collect starts, so no time passes.
+        let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
+        drop(done_tx); // the drain thread panicked before sending
+        let handle = std::thread::spawn(|| {});
+        let got = collect_drain(
+            Some((handle, done_rx)),
+            &Unwedge::Detach,
+            Duration::ZERO,
+            "stdout",
+        );
+        assert_eq!(
+            got,
+            Some(Vec::new()),
+            "a panicked drain must read as an empty buffer"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn collect_line_drains_detaches_when_drain_never_delivers() {
-        // Same wedged-drain contract as the buffered path: line drains that never
+        // Same wedged-drain contract for the streamed pair: line drains that never
         // deliver must be detached, not awaited forever.
         let (done_tx1, done_rx1) = mpsc::channel::<()>();
         let (rel1_tx, rel1_rx) = mpsc::channel::<()>();
@@ -500,7 +500,12 @@ mod tests {
             let _done_tx2 = done_tx2;
             let _ = rel2_rx.recv();
         });
-        collect_line_drains((h1, done_rx1), (h2, done_rx2), Duration::ZERO);
+        collect_line_drains(
+            (h1, done_rx1),
+            (h2, done_rx2),
+            &Unwedge::Detach,
+            Duration::ZERO,
+        );
         rel1_tx.send(()).expect("release stdout drain");
         rel2_tx.send(()).expect("release stderr drain");
     }
