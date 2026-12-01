@@ -24,7 +24,7 @@ mod merge;
 mod pipe;
 
 use self::merge::{StreamByteCap, spawn_line_drain};
-use self::pipe::spawn_capped_drain;
+use self::pipe::{DrainStop, spawn_capped_drain};
 #[cfg(windows)]
 use super::platform::ChildJob;
 use super::platform::Isolation;
@@ -42,9 +42,9 @@ use tracing::warn;
 /// child is reaped before the caller gives up on it. A healthy drain delivers in
 /// microseconds-to-milliseconds (EOF follows the child's exit); the bound exists
 /// only for the wedged case — a surviving grandchild that inherited a pipe
-/// write-end. Deliberately generous (1s, not the 100ms poll slice) so a drain
-/// that is merely slow to be scheduled — or still consuming a large buffered
-/// output — is never mistaken for wedged.
+/// write-end. Deliberately generous (1s) so a drain that is merely slow to be
+/// scheduled — or still consuming a large buffered output — is never mistaken for
+/// wedged.
 ///
 /// What happens past the bound is platform-specific (see [`collect_capped_drain`]
 /// / [`collect_line_drains`]): on Unix the handle is dropped to detach the
@@ -109,17 +109,17 @@ impl Sink {
 pub(super) struct BufferedDrains {
     stdout: Option<Drain<Vec<u8>>>,
     stderr: Option<Drain<Vec<u8>>>,
-    out_stop: mpsc::Sender<()>,
-    err_stop: mpsc::Sender<()>,
+    out_stop: DrainStop,
+    err_stop: DrainStop,
 }
 
 impl BufferedDrains {
     pub(super) fn new(stdout: Option<ChildStdout>, stderr: Option<ChildStderr>) -> Self {
-        let (out_stop, out_stop_rx) = mpsc::channel::<()>();
-        let (err_stop, err_stop_rx) = mpsc::channel::<()>();
+        let (out_stop, out_stop_guard) = DrainStop::pair();
+        let (err_stop, err_stop_guard) = DrainStop::pair();
         Self {
-            stdout: stdout.map(|s| spawn_capped_drain(s, out_stop_rx)),
-            stderr: stderr.map(|s| spawn_capped_drain(s, err_stop_rx)),
+            stdout: stdout.map(|s| spawn_capped_drain(s, out_stop_guard)),
+            stderr: stderr.map(|s| spawn_capped_drain(s, err_stop_guard)),
             out_stop,
             err_stop,
         }
@@ -136,10 +136,11 @@ impl BufferedDrains {
         // The direct child is reaped. Stop the drainers: anything still holding
         // a pipe write end is a surviving grandchild or backgrounded process,
         // and waiting for its output could exceed the budget we were enforcing.
-        // (On Windows these sends are no-ops — the drains ignore the stop
-        // channel; the Job Object bounds them, see `collect_capped_drain`.)
-        let _ = self.out_stop.send(());
-        let _ = self.err_stop.send(());
+        // On Unix the stop wakes each drain's `poll(2)` at once; on Windows it is
+        // a send nothing consults — the Job Object bounds those drains instead
+        // (see `collect_capped_drain`).
+        self.out_stop.stop();
+        self.err_stop.stop();
         #[cfg(unix)]
         {
             (
@@ -162,8 +163,8 @@ impl BufferedDrains {
 pub(super) struct StreamedDrains {
     stdout: Drain<()>,
     stderr: Drain<()>,
-    out_stop: mpsc::Sender<()>,
-    err_stop: mpsc::Sender<()>,
+    out_stop: DrainStop,
+    err_stop: DrainStop,
     /// Unwedges the merger when a stop lands (see [`StreamByteCap::forward`]).
     abort: Sender<()>,
     merger: std::thread::JoinHandle<()>,
@@ -179,8 +180,8 @@ impl StreamedDrains {
         output_tx: Sender<Vec<u8>>,
         framing: RecordFraming,
     ) -> Self {
-        let (out_stop, out_stop_rx) = mpsc::channel::<()>();
-        let (err_stop, err_stop_rx) = mpsc::channel::<()>();
+        let (out_stop, out_stop_guard) = DrainStop::pair();
+        let (err_stop, err_stop_guard) = DrainStop::pair();
 
         // ── Merge channel ────────────────────────────────────────────────
         //
@@ -194,8 +195,8 @@ impl StreamedDrains {
         // block, the child blocks on its pipe) instead of buffering unboundedly.
         let (merge_tx, merge_rx) =
             crossbeam_channel::bounded::<Vec<u8>>(STREAMING_CHANNEL_CAPACITY);
-        let stdout_drain = spawn_line_drain(stdout, out_stop_rx, merge_tx.clone());
-        let stderr_drain = spawn_line_drain(stderr, err_stop_rx, merge_tx.clone());
+        let stdout_drain = spawn_line_drain(stdout, out_stop_guard, merge_tx.clone());
+        let stderr_drain = spawn_line_drain(stderr, err_stop_guard, merge_tx.clone());
         // The main thread drops its sender so the merge channel disconnects the
         // moment BOTH drain threads finish — that disconnect is what terminates
         // the merger below. Without this drop, the merger would wait forever.
@@ -275,13 +276,14 @@ impl StreamedDrains {
             let _ = self.abort.send(());
         }
         // The direct child is reaped; stop the drainers (see `BufferedDrains`).
-        let _ = self.out_stop.send(());
-        let _ = self.err_stop.send(());
+        self.out_stop.stop();
+        self.err_stop.stop();
         // Collect the drain threads first so the merge channel disconnects, then
         // the merger — its `recv` loop ends on that disconnect and delivers the
         // fully accumulated interleaved body.
         //
-        // Unix: the stop signal ends each drain at its next poll slice.
+        // Unix: the stop wakes each drain's `poll(2)`, so it ends as soon as the
+        // child's pipe has nothing left to read.
         // Windows: a drain still silent at the deadline is wedged on a pipe a
         // surviving grandchild holds open, so the Job Object is terminated
         // (killing the survivor and closing its write-end → EOF) before waiting
@@ -329,15 +331,15 @@ fn collect_capped_drain(thread: Option<Drain<Vec<u8>>>, job: &ChildJob) -> Optio
     Some(buf)
 }
 
-/// Collect a capped drain's buffer (Unix): the stop signal ends the drain at its
-/// next poll slice, so the completion message arrives promptly; the bounded
-/// `recv_timeout` waits for it and the handle is reaped. A drain still silent at
-/// `grace` is wedged on a pipe a surviving grandchild keeps producing — the stop
-/// signal is only checked when `poll` returns with no data, so a producer never
-/// lets the drain see it. There is no way to force EOF on Unix short of killing
-/// the survivor (which we have no handle to), so the handle is dropped to detach
-/// the thread — it exits on its own once the survivor does — rather than hang the
-/// tool.
+/// Collect a capped drain's buffer (Unix): the stop wakes the drain's `poll(2)`,
+/// so the completion message arrives promptly; the bounded `recv_timeout` waits
+/// for it and the handle is reaped. A drain still silent at `grace` is wedged on a
+/// pipe a surviving grandchild keeps producing — the stop only ends the wait once
+/// the child's pipe has nothing left to read, so a producer that never pauses
+/// never lets the drain see it. There is no way to force EOF on Unix short of
+/// killing the survivor (which we have no handle to), so the handle is dropped to
+/// detach the thread — it exits on its own once the survivor does — rather than
+/// hang the tool.
 #[cfg(unix)]
 fn collect_capped_drain(thread: Option<Drain<Vec<u8>>>, grace: Duration) -> Option<Vec<u8>> {
     let (handle, rx) = thread?;
@@ -394,8 +396,8 @@ fn collect_line_drains(stdout: Drain<()>, stderr: Drain<()>, job: &ChildJob) {
     }
 }
 
-/// Wait for both streaming line drains (Unix): the stop signal ends each drain at
-/// its next poll slice, so the completion messages arrive promptly; the bounded
+/// Wait for both streaming line drains (Unix): the stop wakes each drain's
+/// `poll(2)`, so the completion messages arrive promptly; the bounded
 /// `recv_timeout` waits for them and the handles are reaped. A drain still silent
 /// at `grace` is wedged (see [`collect_capped_drain`]): its handle is dropped to
 /// detach it rather than hang the tool.

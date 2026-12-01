@@ -20,11 +20,11 @@
 //! replacement char live and as the real character in the record.
 
 use super::Drain;
-use super::pipe::DrainAccumulate;
+#[cfg(unix)]
+use super::pipe::drain_fd;
 #[cfg(windows)]
 use super::pipe::drain_reader;
-#[cfg(unix)]
-use super::pipe::{DRAIN_POLL_INTERVAL, drain_fd};
+use super::pipe::{DrainAccumulate, DrainStopGuard};
 use choreo_sanitize::ByteBudget;
 use crossbeam_channel::{Receiver, Sender};
 use std::io::Read;
@@ -246,7 +246,7 @@ impl StreamByteCap {
 }
 
 /// Spawn a background thread that drains `reader` (a piped stdout or stderr
-/// handle) to EOF — or until `stop_rx` is signalled — splitting the bytes into
+/// handle) to EOF — or until the drain is stopped — splitting the bytes into
 /// complete lines (CRLF folded) and forwarding each to `merge_tx` in arrival
 /// order. Any final unterminated remainder is flushed at EOF, matching
 /// `BufRead::lines()` semantics. Shared by both drains in
@@ -258,12 +258,12 @@ impl StreamByteCap {
 /// accumulates the body, so the drain's own buffer is kept empty while `on_data`
 /// still observes every chunk.
 ///
-/// Unix: bounded by a stop signal (poll slices).
-/// Windows: bounded by the Job Object (`stop_rx` is unused there).
+/// Unix: bounded by the stop signal, which wakes the drain's `poll(2)`.
+/// Windows: bounded by the Job Object (`stop` is unused there).
 #[cfg(unix)]
 pub(super) fn spawn_line_drain<R>(
     reader: R,
-    stop_rx: mpsc::Receiver<()>,
+    stop: DrainStopGuard,
     merge_tx: Sender<Vec<u8>>,
 ) -> Drain<()>
 where
@@ -274,8 +274,7 @@ where
         let mut pending: Vec<u8> = Vec::new();
         drain_fd(
             reader,
-            &stop_rx,
-            DRAIN_POLL_INTERVAL,
+            &stop,
             &mut |chunk: &[u8]| {
                 forward_complete_lines(chunk, &mut pending, &mut |line| {
                     let _ = merge_tx.send(line);
@@ -294,12 +293,12 @@ where
 }
 
 /// Windows twin of the Unix `spawn_line_drain` with the same body, except it uses
-/// the blocking [`drain_reader`] and ignores `stop_rx`: the Job Object bounds the
+/// the blocking [`drain_reader`] and ignores `stop`: the Job Object bounds the
 /// drain (terminating it closes the write-ends), so no stop signal is needed.
 #[cfg(windows)]
 pub(super) fn spawn_line_drain<R>(
     reader: R,
-    _stop_rx: mpsc::Receiver<()>,
+    _stop: DrainStopGuard,
     merge_tx: Sender<Vec<u8>>,
 ) -> Drain<()>
 where
@@ -329,6 +328,8 @@ where
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::pipe::DrainStop;
     use super::*;
     #[cfg(unix)]
     use std::io::Write;
@@ -544,10 +545,10 @@ mod tests {
         drop(err_w);
 
         let (merge_tx, merge_rx) = crossbeam_channel::unbounded::<Vec<u8>>();
-        let (_out_stop_tx, out_stop_rx) = mpsc::channel::<()>();
-        let (_err_stop_tx, err_stop_rx) = mpsc::channel::<()>();
-        let t1 = spawn_line_drain(out_r, out_stop_rx, merge_tx.clone());
-        let t2 = spawn_line_drain(err_r, err_stop_rx, merge_tx.clone());
+        let (_out_stop, out_stop_guard) = DrainStop::pair();
+        let (_err_stop, err_stop_guard) = DrainStop::pair();
+        let t1 = spawn_line_drain(out_r, out_stop_guard, merge_tx.clone());
+        let t2 = spawn_line_drain(err_r, err_stop_guard, merge_tx.clone());
         // The drains deliver a completion message over their channel before the
         // thread exits (see `spawn_line_drain`); wait for it, then reap.
         t1.1.recv().expect("stdout drain completion");

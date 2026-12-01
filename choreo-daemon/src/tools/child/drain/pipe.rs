@@ -2,9 +2,11 @@
 //!
 //! # Two platforms, two bounds
 //!
-//! Unix drains in `poll(2)` slices, so the stop signal sent once the direct child
-//! is reaped is observed within one slice: a surviving grandchild that inherited
-//! the pipe write-end can keep producing without holding the tool open. Windows
+//! A Unix drain waits in `poll(2)` on two fds at once: the child's pipe and a
+//! self-pipe of its own. The self-pipe is the stop signal — one byte written into
+//! it once the direct child is reaped wakes the wait immediately — so a stop is an
+//! event the drain observes at once, and a surviving grandchild that inherited the
+//! pipe write-end can keep producing without holding the tool open. Windows
 //! anonymous pipes have neither `poll` nor a non-blocking mode, so a drain there
 //! is a plain blocking read bounded by the Job Object instead — terminating the
 //! job closes every descendant's write-end, the only thing that unblocks the
@@ -26,67 +28,169 @@
 use super::Drain;
 use crate::tools::MAX_TOOL_OUTPUT_BYTES;
 use choreo_sanitize::ByteBudget;
+#[cfg(unix)]
+use rustix::event::{PollFd, PollFlags};
 use std::io::Read;
+#[cfg(unix)]
+use std::io::{PipeReader, PipeWriter};
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
 use std::sync::mpsc;
-#[cfg(unix)]
-use std::time::Duration;
 use tracing::debug;
 
-/// Bounded wait used by the Unix pipe-drain helpers: `poll(2)` in 100ms slices
-/// so a stop signal (sent once the direct child is reaped) is observed quickly.
-/// See [`poll_readable`] for why the drain must be bounded.
-#[cfg(unix)]
-pub(super) const DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(100);
-
-/// Wait up to `poll` for `fd` to become readable or hit EOF, using `poll(2)`.
-/// Returns `true` when a read should be attempted (data or EOF pending); returns
-/// `false` when the stop channel was signalled or `poll` failed, in which case
-/// the caller should stop draining.
+/// The sending side of a drain's stop signal.
 ///
-/// The bounded poll is what makes the pipe drain safe: after the direct child is
-/// reaped, a surviving grandchild (e.g. a backgrounded `sleep 10 &` that
-/// inherited the stdout pipe) would otherwise keep a blocking `read(2)` in the
-/// drain thread open until the grandchild exits on its own — turning a 500ms tool
-/// budget into a multi-second hang. Draining in poll slices lets the stop signal
-/// (sent by [`Sink::finish`](super::Sink::finish) once the child is reaped) cut
-/// the wait short.
+/// A Unix drain waits in `poll(2)` on its child's pipe, a wait with no other exit
+/// while a surviving grandchild keeps that pipe's write end open — so the stop has
+/// to arrive as another fd becoming readable. [`DrainStop::stop`] writes one byte
+/// into a self-pipe and [`poll_readable`] waits on its read end beside the child's
+/// pipe; the byte is never read, only waited on.
 #[cfg(unix)]
-fn poll_readable(
-    fd: rustix::fd::BorrowedFd<'_>,
-    stop_rx: &mpsc::Receiver<()>,
-    poll: Duration,
-) -> bool {
-    // Poll for readability/EOF on the pipe fd. The PollFd borrows the fd for the
-    // duration of each call, so no raw-fd/unsafe handling is needed.
-    let mut pfds = [rustix::event::PollFd::new(
-        &fd,
-        rustix::event::PollFlags::IN,
-    )];
-    // poll(2) takes a timespec; the drain slices come in as a Duration.
-    // (`Timespec` is re-exported from rustix::event; rustix::timespec is private.)
-    // u64→i64 seconds: poll slices are bounded by tool budgets (minutes), never
-    // anywhere near i64::MAX.
-    #[expect(clippy::cast_possible_wrap)]
-    let timeout = rustix::event::Timespec {
-        tv_sec: poll.as_secs() as i64,
-        tv_nsec: i64::from(poll.subsec_nanos()),
-    };
-    loop {
-        // rustix does not auto-retry EINTR, so the INTR branch loops back to
-        // match libc's behaviour.
-        match rustix::event::poll(&mut pfds, Some(&timeout)) {
-            // Ok(0): nothing readable within the slice. If the direct child has
-            // been reaped (stop signalled), stop rather than wait for a survivor.
-            Ok(0) => {
-                if stop_rx.try_recv().is_ok() {
-                    return false;
-                }
+pub(super) struct DrainStop {
+    /// `None` when the stop pipe could not be created: the drain then runs with no
+    /// stop signal at all (see [`DrainStop::pair`]).
+    write_end: Option<PipeWriter>,
+}
+
+/// The drain side of the stop signal: polled beside the child's pipe, never read
+/// from.
+///
+/// Dropping the [`DrainStop`] hangs this end up as well, so a drain left running
+/// past its completion grace wakes and exits as soon as the run releases the
+/// sending side, instead of staying blocked until the survivor closes its pipe.
+#[cfg(unix)]
+pub(super) struct DrainStopGuard {
+    /// `None` for a guard that can never fire: the drain then polls its child
+    /// alone and waits for a real EOF (see [`DrainStop::pair`]).
+    read_end: Option<PipeReader>,
+}
+
+#[cfg(unix)]
+impl DrainStop {
+    /// Create the stop pair, degrading to a guard that never fires if the pipe
+    /// cannot be created.
+    ///
+    /// Losing the stop signal costs only the bound on a drain that a survivor
+    /// could hold open — the drain still reads its child to EOF — so it must not
+    /// fail the run. Returning the pair rather than a `Result` keeps that
+    /// fallback in one place instead of at each of the two drain sets.
+    pub(super) fn pair() -> (DrainStop, DrainStopGuard) {
+        match open_stop_pipe() {
+            Ok(pair) => pair,
+            Err(e) => {
+                debug!(
+                    error = %e,
+                    "could not create the drain stop pipe; draining without a stop signal"
+                );
+                (
+                    DrainStop { write_end: None },
+                    DrainStopGuard { read_end: None },
+                )
             }
-            // Data available or EOF (POLLHUP|POLLIN) — attempt a read.
-            Ok(_) => return true,
-            // EINTR: retry the poll.
+        }
+    }
+
+    /// Wake the drain's `poll(2)`.
+    ///
+    /// One byte, never blocking: the write end is non-blocking (see
+    /// [`open_stop_pipe`]), so a full pipe buffer — which can only mean the stop is
+    /// already pending — drops the byte instead of stalling the thread that reaped
+    /// the child. Errors are ignored for the same reason: a failed write says the
+    /// drain already stopped, or that there is no stop pipe at all, and neither is
+    /// a reason to fail the run.
+    pub(super) fn stop(&self) {
+        let Some(write_end) = self.write_end.as_ref() else {
+            return;
+        };
+        let _ = rustix::io::write(write_end, &[1u8]);
+    }
+}
+
+#[cfg(unix)]
+impl DrainStopGuard {
+    /// The fd to poll beside the child's pipe, or `None` for a guard that can
+    /// never fire.
+    fn pollable(&self) -> Option<rustix::fd::BorrowedFd<'_>> {
+        self.read_end.as_ref().map(AsFd::as_fd)
+    }
+}
+
+/// Create the stop pipe: a read end for the drain to poll, a write end for
+/// [`DrainStop::stop`].
+///
+/// `std::io::pipe` creates both ends close-on-exec (through `pipe2` where the
+/// kernel has it), which is what keeps a tool child the daemon spawns next from
+/// inheriting them: a control fd leaked into an unrelated process stays open for
+/// as long as that process lives, and a stop written into a self-pipe whose other
+/// end a stranger holds is a wake-up nobody is waiting for.
+///
+/// Only the write end is made non-blocking, because only it is written to; the
+/// read end is never read, only passed to `poll(2)`.
+#[cfg(unix)]
+fn open_stop_pipe() -> std::io::Result<(DrainStop, DrainStopGuard)> {
+    let (read_end, write_end) = std::io::pipe()?;
+    set_nonblocking(write_end.as_fd())?;
+    Ok((
+        DrainStop {
+            write_end: Some(write_end),
+        },
+        DrainStopGuard {
+            read_end: Some(read_end),
+        },
+    ))
+}
+
+/// Wait until the child's pipe has something to read or the drain is stopped,
+/// using `poll(2)`. Returns `true` when a read should be attempted (data or EOF
+/// pending); returns `false` when the stop fired or `poll` failed, in which case
+/// the caller stops draining.
+///
+/// The wait is event-driven on both sides and has no timeout: `poll(2)` blocks
+/// until one of the two fds is ready, and the stop wakes it through a byte written
+/// into the self-pipe (see [`DrainStop`]). The drain still has to be bounded by
+/// *something*, because after the direct child is reaped a surviving grandchild
+/// (e.g. a backgrounded `sleep 10 &` that inherited the stdout pipe) would
+/// otherwise keep a blocking `read(2)` in the drain thread open until the
+/// grandchild exits on its own — turning a 500ms tool budget into a multi-second
+/// hang.
+///
+/// The child's pipe wins a tie: when it has data or is at EOF the drain reads it
+/// even though a stop is pending, so whatever the child wrote before the stop
+/// landed is still returned and the stop ends the wait only once there is nothing
+/// left to read.
+#[cfg(unix)]
+fn poll_readable(fd: rustix::fd::BorrowedFd<'_>, stop: &DrainStopGuard) -> bool {
+    // The poll set: the child's pipe, then the stop guard. `from_borrowed_fd`
+    // takes the fds' own lifetimes instead of borrowing a temporary, so the set is
+    // built once and reused across EINTR retries. A guard that could not be
+    // created is simply absent: the child's pipe is then polled alone, waiting for
+    // data or EOF as it always has, only without a bound.
+    let mut pfds = vec![PollFd::from_borrowed_fd(fd, PollFlags::IN)];
+    if let Some(guard) = stop.pollable() {
+        pfds.push(PollFd::from_borrowed_fd(guard, PollFlags::IN));
+    }
+    loop {
+        // No timeout: the only ways out of this call are a ready fd and a failed
+        // poll.
+        match rustix::event::poll(&mut pfds, None) {
+            // poll(2) reports 0 only when the timeout expires, and this call has
+            // none, so it cannot happen here; treating it as a stop keeps a wake
+            // nobody asked for from spinning the loop.
+            Ok(0) => return false,
+            Ok(_) => {
+                // HUP and ERR count as ready: the read that follows returns the
+                // EOF or the error that ends the drain.
+                let child_ready = pfds.first().is_some_and(|child| {
+                    child
+                        .revents()
+                        .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                });
+                // Every other fd in the set is the stop guard, so a wake the
+                // child's pipe did not cause is the stop.
+                return child_ready;
+            }
+            // rustix does not auto-retry EINTR, so the INTR branch loops back to
+            // match libc's behaviour.
             Err(rustix::io::Errno::INTR) => {}
             Err(e) => {
                 debug!(error = %e, "poll on child pipe failed; stopping drain");
@@ -124,8 +228,8 @@ fn accumulate_chunk(budget: &mut Option<ByteBudget>, full: &mut Vec<u8>, chunk: 
     }
 }
 
-/// Read `reader` (whose raw fd must be `fd`) to EOF, or until `stop_rx` is
-/// signalled, returning everything read. `on_data` is invoked with each chunk
+/// Read `reader` (whose raw fd must be `fd`) to EOF, or until the drain is
+/// stopped, returning everything read. `on_data` is invoked with each chunk
 /// (used for line-streaming). [`DrainAccumulate::Capped`] bounds the returned
 /// buffer at `n` bytes — the *first* `n` bytes are kept, matching the byte-cap
 /// truncation the final tool result applies — while `on_data` still sees every
@@ -141,15 +245,14 @@ fn accumulate_chunk(budget: &mut Option<ByteBudget>, full: &mut Vec<u8>, chunk: 
 #[cfg(unix)]
 pub(super) fn drain_fd<R: Read + AsFd>(
     mut reader: R,
-    stop_rx: &mpsc::Receiver<()>,
-    poll: Duration,
+    stop: &DrainStopGuard,
     on_data: &mut dyn FnMut(&[u8]),
     accumulate: DrainAccumulate,
 ) -> Vec<u8> {
     // Keep the raw fd around purely for the trace log below; all syscalls use
     // the BorrowedFd from `reader.as_fd()`, so there is no raw-fd unsafe.
     let fd = reader.as_fd().as_raw_fd();
-    let nonblocking = set_nonblocking(reader.as_fd());
+    let nonblocking = set_nonblocking(reader.as_fd()).is_ok();
     if !nonblocking {
         debug!(
             fd,
@@ -167,7 +270,7 @@ pub(super) fn drain_fd<R: Read + AsFd>(
     };
     let mut buf = [0u8; 8192];
     loop {
-        if !poll_readable(reader.as_fd(), stop_rx, poll) {
+        if !poll_readable(reader.as_fd(), stop) {
             break;
         }
         // Drain everything currently buffered (non-blocking reads loop until
@@ -208,15 +311,51 @@ pub(super) fn drain_fd<R: Read + AsFd>(
     full
 }
 
-/// Put `fd` in non-blocking mode. Returns `false` if `fcntl` fails.
+/// Put `fd` in non-blocking mode.
 #[cfg(unix)]
-fn set_nonblocking(fd: rustix::fd::BorrowedFd<'_>) -> bool {
+fn set_nonblocking(fd: rustix::fd::BorrowedFd<'_>) -> rustix::io::Result<()> {
     // F_GETFL then F_SETFL with O_NONBLOCK is the standard way to make a pipe
-    // read end non-blocking; only the read end's own behaviour changes (the
-    // child's writes to the other end are unaffected).
-    match rustix::fs::fcntl_getfl(fd) {
-        Ok(flags) => rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK).is_ok(),
-        Err(_) => false,
+    // non-blocking; only the fd's own behaviour changes (the child's writes to the
+    // other end of its pipe are unaffected).
+    let flags = rustix::fs::fcntl_getfl(fd)?;
+    rustix::fs::fcntl_setfl(fd, flags | rustix::fs::OFlags::NONBLOCK)
+}
+
+/// The sending side of a drain's stop signal.
+///
+/// A Windows drain is a plain blocking read that only the Job Object can unblock
+/// (see [`drain_reader`]), so nothing on this side consults the signal: the type
+/// keeps the shape it has on Unix — a channel this end sends on and the drain end
+/// never receives from — so both platforms present the same type to the drain
+/// sets.
+#[cfg(windows)]
+pub(super) struct DrainStop {
+    stop: mpsc::Sender<()>,
+}
+
+/// The drain side of the stop signal on Windows: held, never received from. The
+/// Job Object is what bounds a Windows drain.
+#[cfg(windows)]
+pub(super) struct DrainStopGuard {
+    // `_`-prefixed because nothing reads it: the receiver exists only so the
+    // sender has a peer.
+    _stop: mpsc::Receiver<()>,
+}
+
+#[cfg(windows)]
+impl DrainStop {
+    /// Create the signal pair. A channel cannot fail, so there is no fallback
+    /// here.
+    pub(super) fn pair() -> (DrainStop, DrainStopGuard) {
+        let (stop, guard) = mpsc::channel::<()>();
+        (DrainStop { stop }, DrainStopGuard { _stop: guard })
+    }
+
+    /// Send the signal. Nothing receives it on Windows (see the type docs), so this
+    /// is a no-op; a failed send means the receiver is gone, which is equally
+    /// nothing to act on.
+    pub(super) fn stop(&self) {
+        let _ = self.stop.send(());
     }
 }
 
@@ -270,19 +409,18 @@ pub(super) fn drain_reader<R: Read + Send>(
 /// reaped once the buffer has been delivered; on the give-up path it is dropped
 /// instead, detaching the (wedged) thread.
 ///
-/// Unix: non-blocking poll slices, bounded by `stop_rx`.
+/// Unix: non-blocking reads, bounded by the stop signal (see [`DrainStop`]).
 /// Windows: blocking reads, bounded by the Job Object (see [`drain_reader`]).
 #[cfg(unix)]
 pub(super) fn spawn_capped_drain<R: Read + AsFd + Send + 'static>(
     reader: R,
-    stop_rx: mpsc::Receiver<()>,
+    stop: DrainStopGuard,
 ) -> Drain<Vec<u8>> {
     let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
     let handle = std::thread::spawn(move || {
         let buf = drain_fd(
             reader,
-            &stop_rx,
-            DRAIN_POLL_INTERVAL,
+            &stop,
             &mut |_| {},
             DrainAccumulate::Capped(MAX_TOOL_OUTPUT_BYTES),
         );
@@ -294,7 +432,7 @@ pub(super) fn spawn_capped_drain<R: Read + AsFd + Send + 'static>(
 #[cfg(windows)]
 pub(super) fn spawn_capped_drain<R: Read + Send + 'static>(
     reader: R,
-    _stop_rx: mpsc::Receiver<()>, // Windows drains are bounded by the Job Object, not a stop signal
+    _stop: DrainStopGuard, // Windows drains are bounded by the Job Object, not a stop signal
 ) -> Drain<Vec<u8>> {
     let (done_tx, done_rx) = mpsc::channel::<Vec<u8>>();
     let handle = std::thread::spawn(move || {
@@ -320,21 +458,14 @@ mod tests {
     #[cfg(unix)]
     fn drain_fd_reads_to_eof_without_stop_signal() {
         // A pipe whose write end is closed immediately: drain_fd must return
-        // everything without needing a stop signal. Deterministic — the data is
-        // buffered and EOF is signalled by drop, so no real time passes
-        // (poll_ms = 0).
+        // everything without the stop ever firing. Deterministic — the data is
+        // buffered and EOF is signalled by drop, so nothing waits on a clock.
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         writer.write_all(b"line1\nline2\n").expect("write");
         drop(writer); // EOF
 
-        let (_stop_tx, stop_rx) = mpsc::channel::<()>();
-        let got = drain_fd(
-            reader,
-            &stop_rx,
-            Duration::ZERO,
-            &mut |_| {},
-            DrainAccumulate::None,
-        );
+        let (_stop, guard) = DrainStop::pair();
+        let got = drain_fd(reader, &guard, &mut |_| {}, DrainAccumulate::None);
         assert_eq!(got, b"line1\nline2\n");
     }
 
@@ -350,14 +481,8 @@ mod tests {
         writer.write_all(&payload).expect("write");
         drop(writer); // EOF
 
-        let (_stop_tx, stop_rx) = mpsc::channel::<()>();
-        let got = drain_fd(
-            reader,
-            &stop_rx,
-            Duration::ZERO,
-            &mut |_| {},
-            DrainAccumulate::None,
-        );
+        let (_stop, guard) = DrainStop::pair();
+        let got = drain_fd(reader, &guard, &mut |_| {}, DrainAccumulate::None);
         assert_eq!(got, payload);
     }
 
@@ -366,21 +491,19 @@ mod tests {
     fn drain_fd_stops_when_signalled_even_with_open_writer() {
         // A pipe whose write end stays open simulates a surviving grandchild
         // holding the shell's stdout pipe after the direct child is reaped.
-        // Signalling the stop channel must end the drain promptly instead of
-        // waiting for the writer to close, and already-buffered data is still
-        // returned. poll_ms = 0 keeps the test free of real-time waits.
+        // Signalling the stop must end the drain instead of leaving it waiting for
+        // the writer to close, and already-buffered data is still returned.
+        //
+        // This is also the proof that the wait is event-driven rather than sliced:
+        // the poll has no timeout, so observing the guard is the only way the drain
+        // can return here. The stop fires before the drain starts and the writer
+        // never closes, so nothing in the test waits on a clock.
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         writer.write_all(b"hello").expect("write");
-        let (stop_tx, stop_rx) = mpsc::channel::<()>();
-        stop_tx.send(()).expect("signal stop");
+        let (stop, guard) = DrainStop::pair();
+        stop.stop();
 
-        let got = drain_fd(
-            reader,
-            &stop_rx,
-            Duration::ZERO,
-            &mut |_| {},
-            DrainAccumulate::None,
-        );
+        let got = drain_fd(reader, &guard, &mut |_| {}, DrainAccumulate::None);
         assert_eq!(
             got, b"hello",
             "buffered data must be drained before stopping"
@@ -394,20 +517,19 @@ mod tests {
         // The accumulation cap must bound the returned buffer while still
         // consuming every byte (no pipe deadlock) and invoking on_data for each
         // chunk. Deterministic — all data is buffered and EOF is signalled by
-        // drop before the drain starts (poll_ms = 0). The payload must stay under
-        // the OS pipe buffer (16 KiB on macOS, 64 KiB on Linux) or the blocking
-        // write_all would deadlock against a drain that has not started yet.
+        // drop before the drain starts. The payload must stay under the OS pipe
+        // buffer (16 KiB on macOS, 64 KiB on Linux) or the blocking write_all would
+        // deadlock against a drain that has not started yet.
         let (reader, mut writer) = std::io::pipe().expect("pipe");
         let payload = vec![b'x'; 12 * 1024];
         writer.write_all(&payload).expect("write");
         drop(writer); // EOF
 
-        let (_stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (_stop, guard) = DrainStop::pair();
         let mut seen = 0usize;
         let got = drain_fd(
             reader,
-            &stop_rx,
-            Duration::ZERO,
+            &guard,
             &mut |chunk: &[u8]| seen += chunk.len(),
             DrainAccumulate::Capped(8 * 1024),
         );
