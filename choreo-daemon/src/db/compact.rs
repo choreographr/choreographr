@@ -149,7 +149,7 @@ pub(crate) fn compact_at_startup(store: &mut Store, path: &Path) -> StartupCompa
     }
 }
 
-/// Test-only seam for [`compact_at_startup`], so the crate's integration suite
+/// Test-only seam for `compact_at_startup`, so the crate's integration suite
 /// can drive the REAL startup pass (its `Maximum` mode and its failure
 /// decisions, which a test re-implementing the `redb` call would silently stop
 /// matching) against a store on a real file.

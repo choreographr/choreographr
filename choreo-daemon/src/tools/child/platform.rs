@@ -260,7 +260,7 @@ pub(super) fn await_child_exit(_pid: u32, child: &mut Child) -> std::io::Result<
 /// The re-checks are what make the graceful escalation safe *and* effective. The
 /// `SIGKILL` comes some time after the `SIGTERM`, by which point the leader may
 /// have exited; the reaper therefore holds it in a waitable state instead of
-/// reaping it (see [`await_child_exit`]), so its pid — hence its group id — is
+/// reaping it (see `await_child_exit`), so its pid — hence its group id — is
 /// still allocated, `getpgid` still answers with it, and the sweep reaches the
 /// descendants that ignored the `SIGTERM`. Reaping the leader first would free
 /// that id and the pinned signal would answer `ESRCH`, skipping the `killpg`

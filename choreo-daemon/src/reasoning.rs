@@ -22,8 +22,8 @@ use crate::wire::{RepairCounts, repair_replayed_calls};
 
 /// Build the provider request messages for a session without recording the
 /// wire-repair counts — the bytes-only view the tests assert on. A production
-/// send uses [`build_chat_request_messages_recording`], which returns the same
-/// bytes plus the metric; both go through [`assemble_request_messages`], so the
+/// send uses `build_chat_request_messages_recording`, which returns the same
+/// bytes plus the metric; both go through `assemble_request_messages`, so the
 /// test view cannot drift from the wire.
 ///
 /// Compiled only for test builds (`cfg(test)`) and for the integration tests,

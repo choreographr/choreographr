@@ -681,10 +681,14 @@ install args="":
 # Fail on any rustdoc warning across the migrated crates (`doc_crates`): broken
 # and private intra-doc links, bare URLs, invalid HTML/code blocks, redundant
 # links. `--no-deps` documents only the named crates, so a dependency's docs
-# never fail our gate. A `pre-commit` step; the crate list grows as the
-# ARCHITECTURE.md → rustdoc migration advances.
+# never fail our gate. `--all-features` gives rustdoc the feature surface
+# `clippy-strict` already compiles: a link inside a feature-gated module is only
+# reachable — and so only checked — with that feature on, so a default-features
+# build leaves a broken link there invisible until a release enables the feature.
+# A `pre-commit` step; the crate list grows as the ARCHITECTURE.md → rustdoc
+# migration advances.
 doc-check: _require-zig
-    RUSTDOCFLAGS="-D warnings" cargo doc {{ CARGO_FLAGS }} --no-deps {{ doc_crates }}
+    RUSTDOCFLAGS="-D warnings" cargo doc {{ CARGO_FLAGS }} --no-deps --all-features {{ doc_crates }}
 
 # Build API documentation for the workspace (without dependencies)
 doc: _require-zig

@@ -137,7 +137,7 @@ pub enum Kill {
     /// tree that is already gone is swept at once (see `platform::stop_tree`).
     /// Windows has no group signal to send, so the grace is a wait: it is time
     /// for the child to finish on its own before the Job Object is terminated,
-    /// and a child that does keeps its real result (see [`Stopped`]).
+    /// and a child that does keeps its real result (see `Stopped`).
     Graceful {
         /// How long the tree has to exit after `SIGTERM` before the hard kill.
         grace: Duration,
