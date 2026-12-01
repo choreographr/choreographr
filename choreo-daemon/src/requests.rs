@@ -22,6 +22,7 @@ mod system_content;
 mod tokens;
 mod tool_execution;
 mod tool_use_turn;
+mod turn_record;
 pub(crate) use config_tools::*;
 // Named, not globbed: the recovery unit is driven from the agent loop and a
 // handful of tests, so spelling out its surface keeps an accidental rename from
@@ -34,6 +35,7 @@ pub(crate) use stream::*;
 pub(crate) use system_content::*;
 pub(crate) use tokens::*;
 pub(crate) use tool_execution::*;
+pub(crate) use turn_record::*;
 // The two turn arms are called only from `run_agent_loop`, so their surface is
 // imported rather than re-exported: no other module needs a name from them.
 use final_text::{FinalTextTurnOutcome, FinalTextTurnParams, handle_final_text_turn};
