@@ -459,8 +459,11 @@ fn an_idle_connection_between_messages_survives() {
     let addr = listener.local_addr().expect("local addr");
 
     // Short enough that an "idle counts as stalled" implementation fails fast, long
-    // enough that the write below is not racing the assertion.
-    let stall = Duration::from_millis(250);
+    // enough that the write below is not racing the assertion: the silence is 4x
+    // this stall (160 ms below), i.e. four independent stalled-read windows, while
+    // 40 ms is still ~40 loopback round trips, so the message the peer finally
+    // sends cannot be mistaken for a message that stopped arriving mid-frame.
+    let stall = Duration::from_millis(40);
 
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {

@@ -218,16 +218,36 @@ pub(crate) fn raw_handshake_initiator(
 /// The responder budget the dribble helpers arm: far shorter than the total a
 /// dribbling peer would need, so what the test proves is that the ABSOLUTE
 /// deadline cuts the peer off (a per-recv timeout would let it continue).
-const DRIBBLE_BUDGET: Duration = Duration::from_millis(500);
+///
+/// Sized against [`DRIBBLE_GAP`] and [`DRIBBLE_BYTES`] by the two constraints
+/// the property needs: one gap sits at a quarter of the budget (so no single
+/// read can be the one that stalls out, and a budget-sized read timeout is the
+/// wrong explanation for the responder giving up), and the peer's total dribble
+/// overruns the budget by 2.5x (see [`DRIBBLE_BYTES`]). The budget is the knob
+/// both follow, so it is what bounds the test's wall clock: the run costs the
+/// dribble's total run time, and 60 ms puts that in the low hundreds of
+/// milliseconds while keeping both margins.
+const DRIBBLE_BUDGET: Duration = Duration::from_millis(60);
 
 /// The dribbler's pace: one byte per gap, each well inside any single read's
-/// window, with the total stretching far past [`DRIBBLE_BUDGET`].
-const DRIBBLE_GAP: Duration = Duration::from_millis(150);
+/// window, with the total stretching past [`DRIBBLE_BUDGET`].
+///
+/// A quarter of the budget, so every byte lands long before a budget-sized read
+/// would expire — a per-recv socket timeout is re-armed by each arrival and so
+/// never fires, which is exactly the slow-loris shape the absolute deadline
+/// exists to cut off.
+const DRIBBLE_GAP: Duration = Duration::from_millis(15);
 
-/// How many dribbled bytes to attempt. Enough for the total to pass the budget
-/// several times over; later writes may fail once the responder has errored and
-/// closed the socket, which is the outcome under test.
-const DRIBBLE_BYTES: usize = 8;
+/// How many dribbled bytes to attempt.
+///
+/// Ten gaps is 150 ms against the 60 ms budget, so at the instant the deadline
+/// fires the peer has written four bytes and still has six to go: it is
+/// mid-dribble, which is what makes the absolute deadline the only explanation
+/// for the responder giving up. A peer that had already fallen silent would
+/// leave one plain stalled read, which a naive implementation also reaps. Later
+/// writes may fail once the responder has errored and closed the socket, which
+/// is the outcome under test.
+const DRIBBLE_BYTES: usize = 10;
 
 /// Drive the `mode` responder from a peer that claims a `frame_len`-byte
 /// handshake message and then dribbles it one byte per [`DRIBBLE_GAP`], and
