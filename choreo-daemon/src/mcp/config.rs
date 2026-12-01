@@ -3,11 +3,14 @@
 //! Parses the standard MCP `mcpServers` shape — `command`/`args`/`env`/`cwd`
 //! for a stdio server, `url`/`headers` for a remote one, with an explicit
 //! `transport` overriding inference from the keys present — expands `${VAR}`
-//! references and a leading `~` in `cwd`, and produces the `choreo-mcp`
-//! server config the manager connects with. A project tier's entries are
-//! expanded only when the project root is trusted (an untrusted project is
-//! read for status but never expanded and never spawned).
+//! references and a leading `~` in `cwd` through the shared tool path helper
+//! (so a server's working directory expands exactly as a tool's path does),
+//! and produces the `choreo-mcp` server config the manager connects with. A
+//! project tier's entries are expanded only when the project root is trusted
+//! (an untrusted project is read for status but never expanded and never
+//! spawned).
 
+use crate::tools::expand_tilde;
 use anyhow::{Context, Result};
 use choreo_mcp::{McpProtocolMode, McpServerConfig, McpTransport, McpTransportKind};
 use serde::Deserialize;
@@ -206,6 +209,10 @@ fn resolve_transport(
                 command,
                 args: entry.args.clone(),
                 env: maybe_expand_env_map(&entry.env, expand_env),
+                // The configured `cwd` goes through the same expansion as a
+                // tool's `path` argument, so a leading `~` means one thing in
+                // both places — and an unresolvable home directory is reported
+                // the same way too.
                 cwd: entry.cwd.as_deref().map(expand_tilde),
                 log_path: Some(server_log_path(identity, slug)),
             })
@@ -345,27 +352,6 @@ fn log_file_stem(identity: &str, slug: &str) -> String {
         "mcp-{safe}-{}",
         choreo_mcp::short_hash(&format!("{identity}\0{slug}"))
     )
-}
-
-/// Expand a leading `~` (or `~/`) in `path` to the user's home directory.
-///
-/// A config author writes `~/work` expecting a shell-like expansion, not a
-/// literal directory named `~`. Expansion applies only to a *leading* `~`; an
-/// embedded `~` is left alone (it is a valid path character). When the home
-/// directory cannot be resolved the path is returned unchanged.
-fn expand_tilde(path: &str) -> String {
-    if path == "~" {
-        return dirs::home_dir().map_or_else(
-            || path.to_string(),
-            |home| home.to_string_lossy().into_owned(),
-        );
-    }
-    if let Some(rest) = path.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir()
-    {
-        return home.join(rest).to_string_lossy().into_owned();
-    }
-    path.to_string()
 }
 
 /// Expand `${VAR}` references in every value of `map` from the environment.
@@ -811,18 +797,6 @@ mod tests {
             McpTransport::Stdio { cwd, .. } => assert_eq!(cwd.as_deref(), Some("/srv/mcp")),
             other @ McpTransport::Http { .. } => panic!("expected stdio, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn expand_tilde_expands_leading_tilde_only() {
-        // `~` and `~/x` expand; an embedded or mid-string `~` is untouched.
-        if let Some(home) = dirs::home_dir() {
-            let home_s = home.to_string_lossy();
-            assert_eq!(expand_tilde("~"), home_s);
-            assert_eq!(expand_tilde("~/work"), home.join("work").to_string_lossy());
-        }
-        assert_eq!(expand_tilde("/abs/path"), "/abs/path");
-        assert_eq!(expand_tilde("rel/~/path"), "rel/~/path");
     }
 
     #[test]

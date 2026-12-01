@@ -21,6 +21,13 @@ use std::path::Path;
 /// Handles `~` alone (maps to home dir), `~/path` (prepends home dir),
 /// and plain paths (returned unchanged).  Does **not** handle `~user`
 /// forms — those are passed through unmodified.
+///
+/// Home is prepended verbatim rather than joined onto, so a remainder that
+/// itself starts with a separator (`~//work`) stays inside the home directory
+/// instead of becoming an absolute path that displaces it.
+///
+/// This is the one expansion the daemon uses — a tool's `path` argument and an
+/// MCP server's configured `cwd` resolve the same way.
 pub(crate) fn expand_tilde(path: &str) -> String {
     if path == "~" || path.starts_with("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -178,7 +185,26 @@ mod tests {
 
     #[test]
     fn expand_tilde_mid_path_left_alone() {
-        // Tilde not at the start is not expanded.
+        // A tilde anywhere but the start is an ordinary path character, so both
+        // an absolute and a relative path keep it verbatim.
         assert_eq!(expand_tilde("/path/~foo"), "/path/~foo");
+        assert_eq!(expand_tilde("rel/~/path"), "rel/~/path");
+    }
+
+    #[test]
+    fn expand_tilde_keeps_an_absolute_remainder_inside_home() {
+        // `~//work` leaves the second `/` in place, so the remainder can never
+        // be an absolute path that displaces the home directory: joining it
+        // onto home (`home.join("//work")`) would resolve to `/work`, outside
+        // home. The expansion prepends home to the remainder verbatim, which is
+        // what a shell does.
+        let expanded = expand_tilde("~//work");
+        let home = dirs::home_dir().expect("home dir should exist in test env");
+        assert_eq!(expanded, format!("{}//work", home.to_string_lossy()));
+        assert!(
+            Path::new(&expanded).starts_with(&home),
+            "{expanded} must stay inside {}",
+            home.display()
+        );
     }
 }
