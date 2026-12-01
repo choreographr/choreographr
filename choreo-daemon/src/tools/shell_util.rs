@@ -330,6 +330,22 @@ pub fn run_shell_streaming(
 /// *running* command; one that arrived before it started never reaches this
 /// function, because the spawn itself was refused (see
 /// [`spawn_with_watchdog`]).
+///
+/// # The two texts a cancelled call can leave
+///
+/// A cancelled shell call usually shows the **dispatcher's** line in the
+/// transcript — `tool '<name>' cancelled` — because the dispatcher's wait loop
+/// fires the call's cancel signal and then reports the stop itself, without
+/// waiting for the tool's result. The `[command cancelled]` record rendered here
+/// is what a caller sees when the tool observes the stop itself and delivers its
+/// result first (the waiter drains a queued result ahead of synthesizing its own
+/// message), and what a direct caller of [`run_shell_streaming`] sees.
+///
+/// The two texts are not interchangeable: this record keeps the command header
+/// and ends with the `Exit code: -1` sentinel — the same sentinel the timeout
+/// record ends with, and the one a signalled child's missing exit code renders
+/// as — while the dispatcher's line carries no shell record and no exit code at
+/// all. Match on either, but name which one when the distinction matters.
 pub(crate) fn format_shell_output(
     display_cmd: &str,
     output: &Output,
@@ -348,6 +364,10 @@ pub(crate) fn format_shell_output(
             );
         }
         Some(Stop::Cancelled) => {
+            // A stop this tool observed itself. A cancel the dispatcher's wait
+            // loop fired without receiving a result is reported with the
+            // dispatcher's own `tool '<name>' cancelled` line instead, which
+            // carries no shell record and no exit code (see the doc comment).
             return finish_tool_output_sanitized(
                 &format!("$ {display_cmd}"),
                 Some("\n[command cancelled]\n\nExit code: -1".to_string()),

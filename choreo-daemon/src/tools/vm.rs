@@ -13,8 +13,8 @@
 //! effect it does have goes through a tool in the registry — and the syscall
 //! handler hands those calls the *caller's* `x_credentials`, `working_dir`, and
 //! `ToolContext`, so a guest's tool calls run with the same authority as the host
-//! agent's own (the reason [`RunRiscV`] is a manual [`Tool`] impl rather than a
-//! `define_tool!` one, which wires only args + working dir).
+//! agent's own (the reason [`RunRiscV`] is a manual [`Tool`] impl: neither
+//! `define_tool!` form forwards `x_credentials`).
 //!
 //! Dispatch is by registry name and ignores tool-group state: group gating is a
 //! *discovery* mechanism for the model's API `tools` array, not access control,
@@ -1616,8 +1616,8 @@ fn drain_vm_output(rx: &crossbeam_channel::Receiver<Vec<u8>>) -> Vec<u8> {
 ///
 /// A manual [`Tool`] impl rather than a `define_tool!` so the guest syscall
 /// handler can be handed the caller's `x_credentials` and `working_dir`: the
-/// guest's tool calls must run with the same context as the host agent's
-/// (the macro wires only `args` + `working_dir`).
+/// guest's tool calls must run with the same context as the host agent's, and
+/// neither macro form forwards `x_credentials`.
 pub(crate) struct RunRiscV {
     registry: Weak<ToolRegistry>,
 }

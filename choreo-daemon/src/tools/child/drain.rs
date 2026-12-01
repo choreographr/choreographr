@@ -754,7 +754,11 @@ fn flush_partial_line(pending: &mut Vec<u8>, on_line: &mut dyn FnMut(Vec<u8>)) {
     // the split is always ≥ 1 — the flush always makes progress and never emits
     // an empty chunk.
     let split = pending.len() - partial_tail_len(pending);
-    let line: Vec<u8> = pending.drain(..split).collect();
+    // `split_off` moves only the tail into a fresh buffer and leaves the flushed
+    // line owning `pending`'s original allocation, so emitting a full 16 KiB
+    // chunk costs no copy: the ≤5-byte tail is all that is copied out.
+    let tail = pending.split_off(split);
+    let line = std::mem::replace(pending, tail);
     on_line(line);
 }
 
@@ -916,16 +920,30 @@ impl StreamByteCap {
     /// send (the tool's lifetime is already decided, and a permanently-wedged
     /// consumer is bounded by the merger's collect grace).
     fn forward(&self, bytes: &[u8]) -> bool {
-        if let Ok(()) = self.tx.try_send(bytes.to_vec()) {
-            true
-        } else {
-            crossbeam_channel::select! {
-                send(self.tx, bytes.to_vec()) -> res => res.is_ok(),
-                recv(self.abort_rx) -> abort => match abort {
-                    Ok(()) => false,
-                    Err(_) => self.tx.send(bytes.to_vec()).is_ok(),
-                },
-            }
+        // One copy for the non-blocking attempt: a full channel hands the buffer
+        // back inside `TrySendError::Full`, so the blocking send below reuses it
+        // instead of copying the chunk again. The backpressure path — the common
+        // one — therefore copies once.
+        let pending = match self.tx.try_send(bytes.to_vec()) {
+            Ok(()) => return true,
+            // The receiver is gone, so nothing can ever be delivered: that is the
+            // same answer the `select!` send arm would reach on its first poll,
+            // just without waiting for the abort channel to say so.
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
+            Err(crossbeam_channel::TrySendError::Full(value)) => value,
+        };
+        // Whichever arm is ready decides — and if both are, whichever the
+        // (non-biased) `select!` picks: the chunk is delivered, or the stop is
+        // honoured. `pending` is moved into the send arm, so the abort fallback
+        // below builds a fresh buffer from `bytes`.
+        crossbeam_channel::select! {
+            send(self.tx, pending) -> res => res.is_ok(),
+            recv(self.abort_rx) -> abort => match abort {
+                Ok(()) => false,
+                // A disconnected abort channel is not a stop (see above). This
+                // fallback is the one place a chunk is copied twice.
+                Err(_) => self.tx.send(bytes.to_vec()).is_ok(),
+            },
         }
     }
 }
