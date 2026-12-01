@@ -62,9 +62,10 @@ pub use command_catalog::{
 };
 pub use connection::{
     ConnectionMode, PreflightError, own_transport_pubkey, probe_server_key, run_daemon_connection,
-    run_daemon_connection_with_autostart, run_daemon_connection_with_mode, run_daemon_reader,
-    run_daemon_tcp_connection, run_daemon_tcp_connection_pinned,
-    run_daemon_tcp_connection_xx_first_contact, verify_daemon_authorization,
+    run_daemon_connection_with_autostart, run_daemon_connection_with_mode,
+    run_daemon_connection_with_stall, run_daemon_reader, run_daemon_tcp_connection,
+    run_daemon_tcp_connection_pinned, run_daemon_tcp_connection_xx_first_contact,
+    verify_daemon_authorization,
 };
 pub use credentials::{
     AutoBindAttempt, KeystoreAutoBind, attempt_keystore_auto_bind, bind_fresh_daemon,

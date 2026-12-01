@@ -1,9 +1,11 @@
 //! The local-domain Unix-socket connection path.
 //!
 //! [`run_daemon_connection`] dials, then hands an established stream to
-//! [`pump_connection`]; [`run_daemon_connection_with_autostart`] adds the
-//! "start a daemon if nothing is listening" hook. [`run_daemon_reader`] is the
-//! shared drain loop for a `BufRead` of framed daemon messages.
+//! [`pump_connection_with_stall`]; [`run_daemon_connection_with_autostart`] adds
+//! the "start a daemon if nothing is listening" hook, and
+//! [`run_daemon_connection_with_stall`] exposes the connection's per-syscall
+//! write stall as a parameter. [`run_daemon_reader`] is the shared drain loop for
+//! a `BufRead` of framed daemon messages.
 //!
 //! Both directions are length-prefixed frames: the reader decodes
 //! [`choreo_proto::read_message`], the writer encodes one whole frame and writes
@@ -20,6 +22,7 @@ use choreo_proto::{
 use crossbeam_channel::Receiver as CrossbeamReceiver;
 use std::io::{BufRead, BufReader};
 use std::net::Shutdown;
+use std::time::Duration;
 
 use super::serve::{CloseHandle, ConnectionSink, ConnectionSource, Inbound, serve, serve_source};
 
@@ -58,23 +61,39 @@ impl<R: BufRead> ConnectionSource for FramedReader<R> {
     }
 }
 
-impl ConnectionSink for UnixStream {
+/// A dialed unix stream together with the write policy it applies.
+///
+/// The stall is a field rather than a constant because it is the connection's
+/// per-syscall write bound, not the transport's: production callers all run
+/// [`CONNECTION_STALL`], while a caller with its own deadline policy — or a test
+/// that must not sit on the five-second default — supplies its own through
+/// [`run_daemon_connection_with_stall`]. Everything else about the sink is
+/// identical to writing a `UnixStream` directly.
+struct UnixSink {
+    stream: UnixStream,
+    /// The per-syscall write stall this connection applies; `CONNECTION_STALL`
+    /// for every production caller.
+    stall: Duration,
+}
+
+impl ConnectionSink for UnixSink {
     fn send_message(&mut self, msg: &ClientMessage) -> Result<(), String> {
         // `encode_frame` yields the complete length-prefixed frame, so this is one
         // bounded write with nothing left to flush afterwards; the helper derives
-        // the whole-message budget from the frame's own length.
+        // the whole-message budget from the frame's own length and applies this
+        // connection's stall per syscall.
         let frame = encode_frame(msg).map_err(|error| error.to_string())?;
-        write_frame_bounded(self, CONNECTION_STALL, &frame).map_err(|error| error.to_string())
+        write_frame_bounded(&mut self.stream, self.stall, &frame).map_err(|error| error.to_string())
     }
 
     fn close(&mut self) {
-        let _ = self.shutdown(Shutdown::Both);
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 
     fn close_handle(&self) -> Option<CloseHandle> {
         // A duplicate closes the same connection; a failure to clone means the
         // socket is already unusable, in which case there is nothing to close.
-        self.try_clone().ok().map(CloseHandle::Unix)
+        self.stream.try_clone().ok().map(CloseHandle::Unix)
     }
 }
 
@@ -96,7 +115,7 @@ pub fn run_daemon_reader<R: BufRead>(
 }
 
 /// Connect to a daemon over the Unix socket at `socket_path`, then serve the
-/// established connection (see `pump_connection`).
+/// established connection (see `pump_connection_with_stall`).
 ///
 /// # Errors
 ///
@@ -109,9 +128,13 @@ pub fn run_daemon_connection(
     from_ui: CrossbeamReceiver<ClientMessage>,
     shutdown_rx: Option<CrossbeamReceiver<()>>,
 ) -> Result<(), ClientError> {
-    tracing::info!("connecting to daemon at {socket_path}");
-    let stream = connect_unix(socket_path)?;
-    pump_connection(stream, handle_daemon_message, from_ui, shutdown_rx)
+    run_daemon_connection_with_stall(
+        socket_path,
+        CONNECTION_STALL,
+        handle_daemon_message,
+        from_ui,
+        shutdown_rx,
+    )
 }
 
 /// Connect to the daemon at `socket_path`, starting one via `ensure_daemon` if
@@ -155,20 +178,73 @@ pub fn run_daemon_connection_with_autostart(
         }
         Err(error) => return Err(error.into()),
     };
-    pump_connection(stream, handle_daemon_message, from_ui, shutdown_rx)
+    pump_connection_with_stall(
+        stream,
+        CONNECTION_STALL,
+        handle_daemon_message,
+        from_ui,
+        shutdown_rx,
+    )
 }
 
-/// Drive an ESTABLISHED daemon connection: the reader takes a duplicate of the
-/// stream, the stream itself becomes the connection's outbound sink, and
-/// [`serve`] runs both halves until the connection ends. Split out of
-/// [`run_daemon_connection`] so the autostart variant can hand over a stream it
-/// already dialed (the successful first dial is never discarded).
-fn pump_connection(
-    stream: UnixStream,
+/// [`run_daemon_connection`] with a caller-chosen per-syscall write stall
+/// instead of [`choreo_proto::CONNECTION_STALL`].
+///
+/// Production callers use [`run_daemon_connection`]. An integrator with its own
+/// deadline policy — or a test that must not wait out five seconds of kernel
+/// socket-timeout expiry — passes its own stall here, subject to the floor:
+/// `stall` goes through [`choreo_proto::effective_stall`], so a value below
+/// [`choreo_proto::MIN_SOCKET_STALL`] is raised to it rather than arming a zero
+/// timeout (which the kernel rejects instead of reading as "unbounded"). Only the
+/// WRITE side is affected; the reader bounds none of its own syscalls, so a
+/// caller shrinking the stall shortens how fast a wedged writer is detected and
+/// nothing else.
+///
+/// # Errors
+///
+/// Returns [`ClientError`] if the unix socket cannot be connected, the client
+/// end of the connection cannot be cloned, or the connection loop hits an I/O or
+/// protocol error.
+pub fn run_daemon_connection_with_stall(
+    socket_path: &str,
+    stall: Duration,
     handle_daemon_message: impl FnMut(DaemonMessage),
     from_ui: CrossbeamReceiver<ClientMessage>,
     shutdown_rx: Option<CrossbeamReceiver<()>>,
 ) -> Result<(), ClientError> {
+    tracing::info!(?stall, "connecting to daemon at {socket_path}");
+    // Validate BEFORE the dial so a config mistake is reported (and floored)
+    // whether or not a daemon happens to be listening, and so nothing downstream
+    // has to re-check the value.
+    let stall = choreo_proto::effective_stall(stall);
+    let stream = connect_unix(socket_path)?;
+    pump_connection_with_stall(stream, stall, handle_daemon_message, from_ui, shutdown_rx)
+}
+
+/// Drive an ESTABLISHED daemon connection under `stall`: the reader takes a
+/// duplicate of the stream, the stream itself becomes the connection's outbound
+/// sink, and [`serve`] runs both halves until the connection ends. Split out of
+/// the dialing entry points so they and [`run_daemon_connection_with_stall`]
+/// share one implementation — the autostart variant in particular hands over a
+/// stream it already dialed (the successful first dial is never discarded).
+fn pump_connection_with_stall(
+    stream: UnixStream,
+    stall: Duration,
+    handle_daemon_message: impl FnMut(DaemonMessage),
+    from_ui: CrossbeamReceiver<ClientMessage>,
+    shutdown_rx: Option<CrossbeamReceiver<()>>,
+) -> Result<(), ClientError> {
+    // The duplicate is taken BEFORE the sink owns the stream. This half arms no
+    // stall of its own: it blocks on a plain read until a message arrives or the
+    // transport closes, and the writer's stall firing closes the transport, so
+    // the reader sees EOF immediately. A shortened stall therefore changes only
+    // how quickly a wedged writer is reaped, never how long the reader waits.
     let reader = FramedReader(BufReader::new(stream.try_clone()?));
-    serve(reader, stream, handle_daemon_message, from_ui, shutdown_rx)
+    serve(
+        reader,
+        UnixSink { stream, stall },
+        handle_daemon_message,
+        from_ui,
+        shutdown_rx,
+    )
 }

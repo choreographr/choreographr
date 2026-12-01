@@ -33,7 +33,10 @@ pub use tcp::{
     run_daemon_tcp_connection, run_daemon_tcp_connection_pinned,
     run_daemon_tcp_connection_xx_first_contact,
 };
-pub use unix::{run_daemon_connection, run_daemon_connection_with_autostart, run_daemon_reader};
+pub use unix::{
+    run_daemon_connection, run_daemon_connection_with_autostart, run_daemon_connection_with_stall,
+    run_daemon_reader,
+};
 
 use crate::error::ClientError;
 use choreo_proto::{ClientMessage, DaemonMessage};

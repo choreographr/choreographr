@@ -15,9 +15,11 @@
 //! The first is fast and join-driven (no sleeps, no timers): its fake daemon
 //! holds the accepted connection until the test has queued its message and only
 //! then drops it, so the writer itself observes the peer's disappearance. The
-//! second has to wait out the real stall: the 1 MiB write blocks for one stall
-//! window, is partly accepted, then blocks for a second one and fails — roughly
-//! ten seconds — which is why it lives in the `#[ignore]`d suite.
+//! second has to wait out two stall windows: the 1 MiB write blocks for one,
+//! is partly accepted, then blocks for a second one and fails. Those windows are
+//! the connection's per-syscall write stall, which the test supplies as 200 ms
+//! (see [`TEST_STALL`]) instead of the five-second production default, so the
+//! same wedged-writer path costs well under a second.
 
 use std::fs;
 use std::os::unix::net::UnixListener;
@@ -25,7 +27,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use choreo_client_core::run_daemon_connection;
+use choreo_client_core::{run_daemon_connection, run_daemon_connection_with_stall};
 use choreo_proto::{ClientMessage, ClientMessageType};
 
 /// A socket path short enough for the platform's `sun_path` limit (macOS caps it
@@ -35,13 +37,21 @@ fn socket_path(tag: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("cuww-{tag}-{}.sock", std::process::id()))
 }
 
-/// A generous wall-clock cap for both cases. Only the never-reads case waits out
-/// real stall windows — about ten seconds, two five-second stalls — and those are
-/// kernel socket-timeout expiries, which a loaded machine does not stretch; the
-/// load can only delay the thread wake-ups around them, by milliseconds. The cap
-/// therefore sits at roughly double the expected teardown, and its one job is to
-/// distinguish "returned" from "hung".
+/// A generous wall-clock cap for both cases, whose one job is to distinguish
+/// "returned" from "hung" — never to measure either case's timing. Both return
+/// far sooner: the dropped-peer case is join-driven, and the never-reads case
+/// waits out two [`TEST_STALL`] windows.
 const TEARDOWN_CAP: Duration = Duration::from_secs(20);
+
+/// The per-syscall write stall the never-reads case runs its connection under.
+///
+/// Shrinking it exercises the exact same wedged-writer path production runs — a
+/// send that accepts nothing for one stall window, then another, and fails —
+/// without sitting on the five-second default; the daemon side's own
+/// stream-integrity test overrides `DaemonState::peer_stall` the same way and for
+/// the same reason. Two windows, plus the debug profile's cost of encoding the
+/// 1 MiB payload, put the case around 0.7 s instead of ten.
+const TEST_STALL: Duration = Duration::from_millis(200);
 
 /// The daemon accepted, then dropped the connection. With one message queued
 /// towards that peer, the connection must return rather than wait: the writer's
@@ -118,6 +128,10 @@ fn a_dropped_daemon_socket_tears_the_connection_down() {
 /// buffer cannot be written; the writer's stall must end it, close the
 /// transport, and let the connection return well before the message's own
 /// size-scaled budget would have expired.
+///
+/// The stall is [`TEST_STALL`], not the production default: what is under test is
+/// that the per-syscall bound reaps a peer that stopped accepting bytes, and a
+/// smaller value reaches that conclusion sooner through the identical code path.
 #[test]
 #[ignore = "integration"]
 fn a_daemon_that_never_reads_stalls_the_writer_out() {
@@ -141,7 +155,8 @@ fn a_daemon_that_never_reads_stalls_the_writer_out() {
     let (from_ui_tx, from_ui_rx) = crossbeam_channel::unbounded::<ClientMessage>();
     let (done_tx, done_rx) = mpsc::channel();
     let connection = thread::spawn(move || {
-        let result = run_daemon_connection(&path_string, |_| {}, from_ui_rx, None);
+        let result =
+            run_daemon_connection_with_stall(&path_string, TEST_STALL, |_| {}, from_ui_rx, None);
         let _ = done_tx.send(result);
     });
 

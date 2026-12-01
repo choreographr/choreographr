@@ -37,11 +37,12 @@
 //! The writer's two time bounds (`CONNECTION_STALL` and `message_budget`) are one
 //! policy shared with the daemon's writers, so they live in `choreo-proto`'s I/O
 //! policy module rather than beside either loop; the connection applies them, the
-//! transport only carries the bytes. The stall is the connection's — the reader
-//! applies it too — while the rate-derived budget is writer-only, because a reader
-//! cannot know a message's total size until it has all of it. That budget has no
-//! ceiling, so invariant 5 is what keeps a large frame on a slow-but-alive link
-//! from holding a reader that has already finished.
+//! transport only carries the bytes. The stall is the connection's — a reader
+//! applies it wherever it bounds a syscall it makes — while the rate-derived
+//! budget is writer-only, because a reader cannot know a message's total size
+//! until it has all of it. That budget has no ceiling, so invariant 5 is what
+//! keeps a large frame on a slow-but-alive link from holding a reader that has
+//! already finished.
 
 use crate::error::ClientError;
 use choreo_proto::{ClientMessage, DaemonMessage, UnixStream, WRITER_JOIN_GRACE};
