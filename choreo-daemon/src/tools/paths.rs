@@ -207,4 +207,29 @@ mod tests {
             home.display()
         );
     }
+
+    #[test]
+    fn human_size_formats() {
+        assert_eq!(human_size(0), "0 B");
+        assert_eq!(human_size(512), "512 B");
+        assert_eq!(human_size(1024), "1 KiB");
+        assert_eq!(human_size(1500), "1.5 KiB");
+        assert_eq!(human_size(1024 * 1024), "1 MiB");
+        assert_eq!(human_size(5 * 1024 * 1024), "5 MiB");
+        assert_eq!(human_size(100 * 1024 * 1024), "100 MiB");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_target_label_sanitizes_control_chars() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        // A symlink whose *target* name contains a literal newline (legal on
+        // POSIX) must render escaped so line-oriented output stays intact.
+        let target_name = "evil\ntarget.txt";
+        std::fs::write(dir.path().join(target_name), "hi").expect("write target");
+        symlink(target_name, dir.path().join("link")).expect("symlink");
+        let label = symlink_target_label(&dir.path().join("link"));
+        assert_eq!(label, "evil\\ntarget.txt");
+    }
 }
