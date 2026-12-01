@@ -437,33 +437,41 @@ fn tool_streaming_delivers_every_chunk_in_order() {
 #[test]
 #[ignore = "integration"]
 fn evicts_client_that_stops_reading() {
-    // Tiny lag caps: the per-client cap is a few KiB, so the first big
-    // OutputChunk crosses it and the daemon must evict the client (removing
-    // it from every subscriber map and tearing the connection down via the
-    // writer — notify-before-EOF when the writer is healthy, the socket write
-    // timeout when it is wedged, exactly what this test exercises).
+    // Tiny lag caps: the per-client cap is a few KiB, so a message carrying
+    // the turn's answer crosses it and the daemon must evict the client
+    // (removing it from every subscriber map and tearing the connection down
+    // via the writer — notify-before-EOF when the writer is healthy, the socket
+    // write timeout when it is wedged).
     let limits = LagLimits {
         per_client_cap: 8 * 1024,
         global_budget: 64 * 1024,
     };
-    // ~1 MiB of answer text in ~2 KiB chunks — far past the 8 KiB cap, and
-    // comfortably more than the socket buffers can absorb once the client
-    // stops reading (so the writer still wedges and the write timeout fires),
-    // but no larger than needed: the mock SSE stream is what dominates this
-    // test's wall time, and 1 MiB already exercises both the eviction and the
-    // wedged-writer reap.
+    // 64 KiB of answer text in ~2 KiB chunks. The volume has exactly one job:
+    // get a single message past the 8 KiB per-client cap, because that crossing
+    // is what evicts the client. The finalized turn's snapshot carries the
+    // whole answer, so it is that one message which crosses the cap — measured
+    // by sweeping the volume, a 3-chunk (6 KiB) answer is never evicted and the
+    // test sits out its entire 15 s EOF deadline, while a 4-chunk (8 KiB)
+    // answer trips the eviction every run. 64 KiB is 8x that threshold, and it
+    // keeps the test at ~0.4 s: the scripted SSE feed runs the answer out at
+    // ~3.7 ms per chunk over a ~0.3 s daemon start, so every extra chunk is
+    // paid for on the clock.
     let chunk = "y".repeat(2048);
-    let sse = sse_repeat_chunks(&chunk, 512);
+    let sse = sse_repeat_chunks(&chunk, 32);
 
     let mut daemon = common::SpawnedDaemon::start_with_state(
         move || {
             let mock = MockProvider::start(vec![(200, "text/event-stream", sse.clone())]);
             let mut state = common::test_daemon_state_with_limits(limits);
-            // Shrink the connection write timeout from the 5 s production
-            // default to 200 ms: the daemon under test reaps the wedged
-            // writer via this timeout (see `DaemonState::peer_stall`),
-            // so a tiny value exercises the exact same code path without
-            // making the test sit on the 5 s default.
+            // Shrink the connection's per-syscall stall from the 5 s production
+            // default to 200 ms (see `DaemonState::peer_stall`): it is the
+            // backstop that bounds the writer if this client's socket stops
+            // accepting bytes, so the test cannot sit on the production
+            // default. Measured, the reap does not need it — no write to this
+            // connection ever times out, and the `Evicted` advisory is the last
+            // frame the client reads in every run, so the teardown goes through
+            // the notify-before-EOF path and the stall stays the bound that
+            // never fires.
             state.peer_stall = std::time::Duration::from_millis(200);
             // Seed the mock account so a session created with it resolves
             // its provider lazily (via ResolveAccountCmd) against its OWN

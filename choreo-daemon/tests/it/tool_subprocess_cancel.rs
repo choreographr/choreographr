@@ -546,9 +546,15 @@ fn an_expired_budget_kills_the_tree_without_any_cancel() {
     let mut cmd = sh("sleep 60 & echo child $!; echo leader $$; wait");
     let (output, stop) = run_child(SpawnSpec {
         cmd: &mut cmd,
-        // Two seconds: long enough that `sh` starts and reaches its `wait` even on
-        // a loaded machine, short enough that the test stays quick.
-        budget: Duration::from_secs(2),
+        // One second. The budget counts from the spawn — `run_child` starts the
+        // clock immediately before `cmd.spawn()` — so what has to fit inside it
+        // is `sh` starting and running its two `echo`s, not the `wait` that
+        // follows. Measured on a 16-core host, both pid lines are written
+        // 1.5-3.3 ms after the fork when idle and at worst 8.7 ms with every
+        // core saturated, so a second is over a hundred times the headroom the
+        // shell needs; and since the deadline is what this test's wall time is,
+        // that bound is what keeps it at about a second.
+        budget: Duration::from_secs(1),
         cancel: None,
         kill: KillPolicy::cancellable(Duration::from_secs(1)),
         output: OutputMode::Buffered,
