@@ -56,6 +56,12 @@
 //!   that actually completed. A waiter therefore treats a disconnected channel
 //!   as "no signal available", not as a stop — and a disconnect does not latch
 //!   either, so only a send cancels.
+//!
+//!   That is a different channel state from [`CancelSignal::never`], which has no
+//!   sender at all: it receives no message **and never disconnects**, so a wait
+//!   armed on it simply blocks on its other arms. A dropped handle leaves a
+//!   receiver that is ready forever with an error instead, which a waiter has to
+//!   recognise and drop rather than read as a stop.
 //! - **The send is buffered.** A cancel that lands before the tool reaches its
 //!   wait is still observed when it gets there, so no wakeup is lost to timing.
 
@@ -113,12 +119,15 @@ impl CancelSignal {
     /// A signal that never fires, for direct and test calls with no request
     /// behind them.
     ///
-    /// Backed by [`crossbeam_channel::never`]: a receiver with no live sender, so
-    /// no `()` can ever arrive. A wait that selects on it simply stays blocked on
-    /// its other arms, and the "disconnect is not a cancel" rule keeps it from
-    /// reporting a stop. Its latch has no handle pointing at it either, so
-    /// [`is_cancelled`](CancelSignal::is_cancelled) stays `false` for its whole
-    /// life — which is what a call nothing can cancel means.
+    /// Backed by [`crossbeam_channel::never`], which is not a channel whose sender
+    /// was dropped but a channel that has no sender at all: it never receives a
+    /// message **and never disconnects**. A wait that selects on it therefore
+    /// simply blocks on its other arms, and it never reads as a cancel — nothing
+    /// ever arrives, so there is nothing to mistake for a stop. (The "a disconnect
+    /// is not a cancel" rule covers the opposite shape: a *dropped* handle, whose
+    /// receiver is ready forever with an error.) Its latch has no handle pointing
+    /// at it either, so [`is_cancelled`](CancelSignal::is_cancelled) stays `false`
+    /// for its whole life — which is what a call nothing can cancel means.
     #[must_use]
     pub fn never() -> Self {
         Self {
@@ -203,16 +212,20 @@ impl CancelHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossbeam_channel::TryRecvError;
 
-    /// `never()` must never deliver a message: it is the signal for calls with
-    /// no request behind them, so any wakeup would be a spurious cancel. A
-    /// disconnected channel satisfies this, and `try_recv` cannot tell the two
-    /// apart — which is exactly right, because the contract is about the `()` that
-    /// arrives, not about the channel state.
+    /// `never()` must never deliver a message: it is the signal for calls with no
+    /// request behind them, so any wakeup would be a spurious cancel.
+    ///
+    /// The assertion is on `Empty`, not on "some error": the two absent-signal
+    /// shapes are different channel states, and a waiter has to tell them apart
+    /// (`tools::child`'s wait drops the disconnected arm and keeps the never-ready
+    /// one). A dropped handle is `Disconnected` (see the latch case below);
+    /// `never()` is empty forever.
     #[test]
     fn never_signal_delivers_nothing() {
         let signal = CancelSignal::never();
-        assert!(signal.receiver().try_recv().is_err());
+        assert_eq!(signal.receiver().try_recv(), Err(TryRecvError::Empty));
         assert!(!signal.is_cancelled());
     }
 
@@ -274,7 +287,7 @@ mod tests {
         // Reading is not consuming: a repeated check answers the same thing, and
         // drains nothing.
         assert!(!signal.is_cancelled());
-        assert!(signal.receiver().try_recv().is_err());
+        assert_eq!(signal.receiver().try_recv(), Err(TryRecvError::Empty));
     }
 
     /// A disconnect is NOT a cancel, and that holds for the latch too: only a
@@ -285,10 +298,14 @@ mod tests {
         let (signal, handle) = cancel_pair();
         drop(handle);
         assert!(!signal.is_cancelled(), "a dropped handle cancels nothing");
-        // The channel is disconnected (every receive fails) and the latch is
-        // still clear — the two are independent, and only the latch means
-        // "cancelled".
-        assert!(signal.receiver().try_recv().is_err());
+        // The channel is *disconnected* — every receive fails with
+        // `Disconnected`, unlike the `Empty` a `never()` receiver answers forever —
+        // and the latch is still clear. The two are independent, and only the
+        // latch means "cancelled".
+        assert_eq!(
+            signal.receiver().try_recv(),
+            Err(TryRecvError::Disconnected)
+        );
         assert!(!signal.is_cancelled());
     }
 

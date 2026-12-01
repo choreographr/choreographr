@@ -586,27 +586,43 @@ fn await_wake(
     }
 }
 
+/// A receiver that is never ready, standing in for a call with no cancel signal:
+/// one arm shape in [`wait_round`] instead of two.
+///
+/// [`crossbeam_channel::never`] is a channel that receives nothing **and never
+/// disconnects** — it has no sender at all, so there is none to lose. An arm built
+/// on it is simply never ready, which is what "nothing can cancel this call"
+/// means. That is a different state from the disconnected channel a dropped
+/// [`CancelHandle`](super::cancel::CancelHandle) leaves behind: that one is ready
+/// forever with an error (see [`await_wake`]).
+static NEVER_RECEIVED: std::sync::LazyLock<Receiver<()>> =
+    std::sync::LazyLock::new(crossbeam_channel::never);
+
 /// One round of [`await_wake`]: whichever arm is ready first, biased
 /// exit → cancel → deadline. `None` means the cancel channel disconnected.
+///
+/// The arm order is load-bearing and is written once: a call with no cancel signal
+/// selects on [`NEVER_RECEIVED`] rather than dropping the arm, so both shapes go
+/// through the same bias. The exit notice comes first because a child that has
+/// already terminated reports its real result, the cancel next because a stop the
+/// call asked for is not a timeout, and the timer last.
 fn wait_round(
     exited: &Receiver<()>,
     cancel: Option<&Receiver<()>>,
     remaining: Duration,
 ) -> Option<Wake> {
-    if let Some(cancel) = cancel {
-        crossbeam_channel::select_biased! {
-            recv(exited) -> msg => Some(wake_from_exit(msg)),
-            recv(cancel) -> msg => match msg {
-                Ok(()) => Some(Wake::Cancelled),
-                Err(_) => None,
-            },
-            recv(crossbeam_channel::after(remaining)) -> _ => Some(Wake::Deadline),
-        }
-    } else {
-        crossbeam_channel::select_biased! {
-            recv(exited) -> msg => Some(wake_from_exit(msg)),
-            recv(crossbeam_channel::after(remaining)) -> _ => Some(Wake::Deadline),
-        }
+    let cancel = cancel.unwrap_or(&NEVER_RECEIVED);
+    crossbeam_channel::select_biased! {
+        recv(exited) -> msg => Some(wake_from_exit(msg)),
+        // `Err` is a **disconnect with nothing queued** — the requester went away
+        // without cancelling — which is not a stop: report it as `None` so
+        // `await_wake` drops the arm instead of re-arming a receiver that would
+        // win every round.
+        recv(cancel) -> msg => match msg {
+            Ok(()) => Some(Wake::Cancelled),
+            Err(_) => None,
+        },
+        recv(crossbeam_channel::after(remaining)) -> _ => Some(Wake::Deadline),
     }
 }
 
@@ -832,6 +848,20 @@ mod tests {
     // clock. The exit notice is an empty message, so each arm is identified by its
     // variant alone.
 
+    /// The wait ended on its timer arm. Every other variant is named explicitly,
+    /// because the shape this guards is a disconnected cancel arm reading as a
+    /// cancel — and a re-armed one spinning the select, which hangs the test
+    /// rather than failing it.
+    #[track_caller]
+    fn assert_deadline(wake: &Wake) {
+        match wake {
+            Wake::Deadline => {}
+            Wake::Cancelled => panic!("a cancel that never fired must not be reported"),
+            Wake::Exited => panic!("no exit notice was queued"),
+            Wake::ReaperDied => panic!("the exit channel is live"),
+        }
+    }
+
     #[test]
     fn a_ready_exit_beats_a_ready_cancel() {
         // Both arms are ready at the same instant; the exit arm is biased first, so
@@ -865,22 +895,26 @@ mod tests {
         );
     }
 
+    /// A `never()` signal is a **connected, never-ready** receiver: nothing can
+    /// ever arrive on it, and it never disconnects. The wait therefore has no
+    /// cancel arm that can win and ends on its timer — the shape a direct or test
+    /// call has.
+    ///
+    /// This is deliberately not the dropped-handle case below: `never()` exercises
+    /// "no cancel fires", while only a real disconnect exercises "the requester
+    /// went away".
     #[test]
-    fn a_disconnected_cancel_channel_does_not_stop_the_wait() {
-        // Only a received `()` is a cancel. A dropped handle means the requester
-        // is gone and the call may still deliver a real result — so the wait
-        // falls through to its timer arm rather than reporting a cancel.
+    fn a_never_signal_does_not_stop_the_wait() {
         let (_exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(1);
         let signal = CancelSignal::never();
         let wake = await_wake(&exited_rx, Some(&signal), Duration::ZERO, Instant::now());
-        assert!(
-            matches!(wake, Wake::Deadline),
-            "a disconnected cancel must not be reported as a cancel"
-        );
+        assert_deadline(&wake);
     }
 
+    /// A `never()` signal does not mask a real result either: with no cancel arm
+    /// able to win, the exit notice still reports the child's own exit.
     #[test]
-    fn a_disconnected_cancel_channel_still_reports_an_exit() {
+    fn a_never_signal_still_reports_an_exit() {
         let (exited_tx, exited_rx) = crossbeam_channel::bounded(1);
         let signal = CancelSignal::never();
         exited_tx.send(()).expect("queue the exit notice");
@@ -890,7 +924,55 @@ mod tests {
             Duration::from_secs(600),
             Instant::now(),
         );
-        assert!(matches!(wake, Wake::Exited));
+        assert!(
+            matches!(wake, Wake::Exited),
+            "the exit arm must report the child's real result"
+        );
+    }
+
+    /// A **dropped handle** disconnects the channel, and a disconnected receiver is
+    /// ready *forever* with `Err` — unlike `never()`, which is connected and never
+    /// ready. A disconnect is still not a cancel: the requester being gone means the
+    /// call may yet deliver a real result, so the first round reports it as `None`,
+    /// `await_wake` drops the arm, and the second round falls through to the timer.
+    ///
+    /// The `Duration::ZERO` budget is what makes this the recovery test rather than
+    /// another "no signal fires" case: the timer is ready on the first round too, so
+    /// the disconnected cancel arm has to win it (bias order), answer `None`, and
+    /// leave the retry to the deadline. Re-arming it instead would spin the select
+    /// at 100% CPU — which hangs this test rather than failing it — so reaching the
+    /// assertion at all is part of what it proves.
+    #[test]
+    fn a_dropped_cancel_handle_does_not_stop_the_wait() {
+        let (_exited_tx, exited_rx) = crossbeam_channel::bounded::<()>(1);
+        let (signal, handle) = cancel_pair();
+        drop(handle);
+        let wake = await_wake(&exited_rx, Some(&signal), Duration::ZERO, Instant::now());
+        assert_deadline(&wake);
+        // Only a send latches, and this handle went away without sending: the
+        // disconnect is not a cancel in the latch either.
+        assert!(!signal.is_cancelled(), "a dropped handle cancels nothing");
+    }
+
+    /// A disconnect must not shadow a real result: with the exit notice already
+    /// queued, the exit arm is biased first and reports the child's own exit even
+    /// though the cancel channel is disconnected and therefore also ready.
+    #[test]
+    fn a_dropped_cancel_handle_still_reports_an_exit() {
+        let (exited_tx, exited_rx) = crossbeam_channel::bounded(1);
+        let (signal, handle) = cancel_pair();
+        drop(handle);
+        exited_tx.send(()).expect("queue the exit notice");
+        let wake = await_wake(
+            &exited_rx,
+            Some(&signal),
+            Duration::from_secs(600),
+            Instant::now(),
+        );
+        assert!(
+            matches!(wake, Wake::Exited),
+            "the exit arm must report the child's real result"
+        );
     }
 
     #[test]
