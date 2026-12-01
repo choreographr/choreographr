@@ -275,15 +275,26 @@ pub mod cancel;
 /// suite — the one consumer outside the crate — reaches the primitive through
 /// the feature-gated `test_support` seam re-exported below.
 mod child;
-// The spawn primitive's seam, hoisted to this public level because `child`
-// itself is crate-private: the `pub` items a private module holds are reachable
-// from outside only through an explicit re-export, and this one exists only
-// under the crate's `test-utils` feature (its own dev-dependency enables it for
-// test builds), hidden from the published docs — the same shape as `vm`'s
-// `format_rust_source_for_test`.
+/// The integration suite's seam into the parts of the tool stack that are
+/// crate-private: the spawn primitive (`run_child`, the spec it takes, the kill
+/// policy it arms, the platform helpers a test observes them with) and the git
+/// group's push, whose kill policy is a value so a case can arm a grace of its
+/// own.
+///
+/// The modules it draws on are crate-private (`child`, `git::push`), and the
+/// `pub` items such a module holds are reachable from outside only through an
+/// explicit re-export. This one exists only under the crate's `test-utils`
+/// feature (its own dev-dependency enables it for test builds) and is hidden from
+/// the published docs, the same shape as `vm`'s `format_rust_source_for_test`.
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
-pub use child::test_support;
+pub mod test_support {
+    pub use super::child::test_support::*;
+    // The push spawns the real `git` binary, so its escalation case belongs in
+    // the subprocess suite; that case supplies its own grace rather than the git
+    // group's production one, which is why this entry point exists at all.
+    pub use super::git::push::git_push_with_policy_for_test;
+}
 
 /// The session-level [`ToolContext`](context::ToolContext) and configuration
 /// threaded through tool execution.

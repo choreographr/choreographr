@@ -7,9 +7,10 @@ use std::time::Duration;
 use url::Url;
 
 use super::{
-    GIT_TIMEOUT, append_command_output, current_branch_name, describe_head,
+    GIT_CANCEL_GRACE, GIT_TIMEOUT, append_command_output, current_branch_name, describe_head,
     normalize_nonempty_argument, open_repo, repo_work_dir_display, run_git_command, yes_no,
 };
+use crate::tools::child::KillPolicy;
 use crate::tools::context::ToolContext;
 
 /// Arguments for the `git_push` tool ([`execute_git_push_tool`]).
@@ -62,6 +63,11 @@ pub fn execute_git_push_tool(
 /// The [`GitPush`] tool passes the context; the public entry point above calls
 /// with `None`, because a direct call has no dispatcher behind it to resolve a
 /// budget or raise a cancel.
+///
+/// This is where a real push arms its kill policy: [`KillPolicy::cancellable`]
+/// with the git group's own [`GIT_CANCEL_GRACE`]. [`git_push_impl`] takes the
+/// policy as a value so that choice sits here, at the production call site,
+/// rather than at the bottom of the spawn chain.
 pub(crate) fn execute_git_push_with(
     args: &GitPushArgs,
     working_dir: Option<&std::path::Path>,
@@ -71,8 +77,47 @@ pub(crate) fn execute_git_push_with(
         args,
         working_dir,
         RunControl::from_context(ctx, GIT_TIMEOUT),
+        KillPolicy::cancellable(GIT_CANCEL_GRACE),
     )?;
     Ok(truncate_tool_output(&output))
+}
+
+/// [`git_push_impl`] with the kill policy as an argument, for the integration
+/// suite's escalation case.
+///
+/// That case pins the **order** of the two signals a cancel sends — the shim's
+/// `SIGTERM` handler must run before the `SIGKILL` — which no production grace
+/// length can guarantee on a loaded machine, so it arms a grace generous enough
+/// that the race cannot be lost. Everything else is the real thing: the tool's
+/// own [`GitPushArgs`] parsed from its argument JSON and the one spawn chain a
+/// dispatch runs, including the call's budget and cancel signal arriving through
+/// the context rather than being reimplemented here.
+///
+/// Compiled only under the crate's `test-utils` feature and reached through
+/// [`crate::tools::test_support`]; hidden from the published docs, like the rest
+/// of that seam.
+///
+/// # Errors
+///
+/// The same failures as [`execute_git_push_tool`], flattened to a string so the
+/// caller needs no tool-error type.
+#[cfg(feature = "test-utils")]
+#[doc(hidden)]
+pub fn git_push_with_policy_for_test(
+    args_json: &str,
+    working_dir: Option<&std::path::Path>,
+    ctx: Option<&ToolContext>,
+    kill: KillPolicy,
+) -> Result<String, String> {
+    let args: GitPushArgs = serde_json::from_str(args_json).map_err(|error| error.to_string())?;
+    git_push_impl(
+        &args,
+        working_dir,
+        RunControl::from_context(ctx, GIT_TIMEOUT),
+        kill,
+    )
+    .map(|output| truncate_tool_output(&output))
+    .map_err(|error| error.to_string())
 }
 
 /// Build the argument vector for `git push`.
@@ -113,6 +158,9 @@ fn build_push_args(
 /// stdout/stderr, so the model sees git's reason (a rejected non-fast-forward, a
 /// missing remote) instead of a bare "push failed".
 ///
+/// `kill` is how a stopped push's process group is signalled; it is a parameter
+/// so the grace is the caller's choice — see [`run_git_command`].
+///
 /// The remote and the command's output are both passed through
 /// [`redact_credentials`] on the way into the body: a remote may be a URL with an
 /// inline credential, and git echoes the URL it talked to — so the raw value
@@ -121,6 +169,7 @@ fn git_push_impl(
     args: &GitPushArgs,
     working_dir: Option<&std::path::Path>,
     run: RunControl<'_>,
+    kill: KillPolicy,
 ) -> Result<String, ToolError> {
     let repo = open_repo(args.repo_path.as_deref(), working_dir)?;
     let remote = normalize_nonempty_argument(&args.remote, "remote")?;
@@ -134,7 +183,7 @@ fn git_push_impl(
 
     let argv = build_push_args(remote, &branch, dry_run, set_upstream, force_with_lease);
 
-    let output = run_git_command(&repo, &argv, run)?;
+    let output = run_git_command(&repo, &argv, run, kill)?;
     // Both streams are redacted before they are formatted into the body, not
     // after: a URL git quoted is the same secret whichever line it sits on.
     let stdout = redact_credentials(String::from_utf8_lossy(&output.stdout).trim());

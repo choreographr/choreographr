@@ -6,8 +6,10 @@
 //! `git_push` is the one invocation that has to be the real `git` binary (it
 //! talks to a remote, and the transport is not something `gix` gives us), so it
 //! is also the one that runs through [`run_git_command`]: the shared spawn
-//! primitive, a ten-minute [`GIT_TIMEOUT`], and the call's run control — its
-//! budget and its cancel signal ([`RunControl`]).
+//! primitive, a ten-minute [`GIT_TIMEOUT`], the call's run control — its budget
+//! and its cancel signal ([`RunControl`]) — and the [`KillPolicy`] its caller
+//! supplies, which keeps the grace a decision of the call site rather than of the
+//! bottom of the spawn chain.
 
 use gix::{
     ObjectId,
@@ -34,7 +36,10 @@ use zlob::{ZlobFlags, ZlobPattern};
 mod commit;
 mod diff;
 mod log;
-mod push;
+// `pub(crate)` rather than private so the crate-level `test-utils` seam
+// (`crate::tools::test_support`) can name the policy-taking push entry point
+// directly, with no intermediate re-export to keep in step.
+pub(crate) mod push;
 mod show;
 mod stage;
 mod status;
@@ -149,14 +154,21 @@ pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 /// was cancelled mid-transfer leaves the lock behind and wedges the next
 /// invocation. The deadline path stays hard: a command that already overran its
 /// budget has nothing left to be polite about.
+///
+/// This is the git group's **production choice**, not a number the spawn chain
+/// owns: [`run_git_command`] takes a [`KillPolicy`] as a value, and
+/// [`execute_git_push_with`] is the one production call site that builds one from
+/// this constant. A caller whose subject is the escalation itself — the
+/// integration suite's cancelled-push case — supplies a grace of its own without
+/// touching what a real push ships.
 const GIT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 
 /// The step name a stopped invocation is reported under, so the two places that
 /// report one cannot drift.
 const GIT_STEP: &str = "git command";
 
-/// Run one `git` invocation in the repository's work tree and capture its
-/// output.
+/// Run one `git` invocation in the repository's work tree under `kill`, and
+/// capture its output.
 ///
 /// The command goes through [`run_child`], so it is bounded by `run`'s budget,
 /// stopped when its cancel signal fires, and its whole process group is killed —
@@ -164,21 +176,27 @@ const GIT_STEP: &str = "git command";
 /// partial result a caller could render as a completed push. An invocation that
 /// the call's latch refuses to start is that same error rather than a "failed to
 /// run git" one: the binary is fine, the call was cancelled.
+///
+/// `kill` is the caller's, because how long a stopping tree has to clean up is a
+/// policy of the group that owns the invocation, not of the primitive that sends
+/// the signal. The git group's production choice is [`GIT_CANCEL_GRACE`]: a
+/// cancel reaches the whole group gracefully so `git` can drop `.git/index.lock`
+/// and tear down the transport helpers it spawned before the `SIGKILL`, while an
+/// expired deadline is already too late for politeness and kills at once. Taking
+/// the policy as a value keeps that dependency visible at the call site instead
+/// of reaching for a module constant down here.
 pub(crate) fn run_git_command(
     repo: &gix::Repository,
     args: &[String],
     run: RunControl<'_>,
+    kill: KillPolicy,
 ) -> Result<std::process::Output, ToolError> {
     let mut cmd = git_command(repo_work_dir(repo), args);
     let (output, stop) = match run_child(SpawnSpec {
         cmd: &mut cmd,
         budget: run.budget(),
         cancel: run.cancel(),
-        // A cancel reaches the whole group through `GIT_CANCEL_GRACE` so `git`
-        // can drop `.git/index.lock` and tear down the transport helpers it
-        // spawned before the `SIGKILL`; the deadline is already too late for
-        // politeness and kills at once.
-        kill: KillPolicy::cancellable(GIT_CANCEL_GRACE),
+        kill,
         output: OutputMode::Buffered,
         // Nothing is streamed: the caller formats a push result from the
         // captured stdout/stderr once the command is over.

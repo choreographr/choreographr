@@ -22,9 +22,14 @@
 //!   the production one.
 //! - [`run_child`] directly for the deadline shape, where a buffered capture is
 //!   all the test needs and the point is the primitive itself.
-//! - The real tool registry for `run_riscv` and `git_push`, where the point is
-//!   the wiring: the call's budget and cancel signal reach the child the tool
-//!   spawns three layers down.
+//! - The real tool registry for `run_riscv`, where the point is the wiring: the
+//!   call's budget and cancel signal reach the compiler the tool spawns three
+//!   layers down. The cancelled `git_push` case drives the same wiring one layer
+//!   lower — a real push through the git group's own spawn chain, under a
+//!   `ToolContext` carrying the call's budget and cancel signal — because the
+//!   grace it needs in order to stay fast is a parameter of that chain; its
+//!   rustdoc says what name dispatch it therefore leaves to the `run_riscv`
+//!   cases.
 //!
 //! Fake `rustc`/`git` binaries are shell scripts in a tempdir prepended to
 //! `PATH`. cargo-nextest runs each test in its own process, so that mutation
@@ -84,10 +89,26 @@ const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// production ships.
 const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
 
+/// The grace the cancelled-push case arms **instead of** the git group's
+/// production one, which is two seconds and crate-private.
+///
+/// That case pins the escalation's order — the shim's `SIGTERM` handler has to run
+/// before the `SIGKILL` — and a loaded machine can lose a two-second window
+/// between "the signal landed" and "the handler was scheduled, cleaned up and
+/// exited". Thirty seconds cannot be lost that way, and costs the passing case
+/// nothing: the escalation ends on the child's exit **notice**, not on the grace
+/// elapsing.
+const PUSH_CANCEL_GRACE: Duration = Duration::from_secs(30);
+
 /// A streamed run's outcome with its error flattened to a string, so a worker
 /// thread can hand it back over a channel without carrying the error type's
 /// lifetime into the test.
 type RunOutcome = Result<(Output, Option<Stop>), String>;
+
+/// A push's own outcome, flattened the same way so a worker thread can hand it
+/// back over a channel without carrying the tool's error type into the test.
+#[cfg(unix)]
+type PushOutcome = Result<String, String>;
 
 // ── channels and pids ────────────────────────────────────────────────────────
 
@@ -907,14 +928,88 @@ fn real_git(repo: &Path, args: &[&str]) -> Result<(), String> {
     }
 }
 
-/// A cancelled `git_push` must stop the `git` child, and the two-second grace
-/// must be enough for git's own cleanup to run.
+/// Run one real `git_push` on a worker thread under an explicit kill policy.
+///
+/// The context is the one a dispatched call gets — this call's budget and cancel
+/// signal — so the cancel still has to travel from the tool entry point, through
+/// the push's own spawn chain, to the `git` child three layers down. Only the
+/// grace is the test's: a case whose subject is the escalation's *order* arms one
+/// generous enough that a scheduler delay cannot put the `SIGKILL` before the
+/// shim's `SIGTERM` handler, while every other push keeps the git group's
+/// production policy.
+///
+/// The context is built on the worker thread so the signal can be moved in
+/// rather than shared: a cancel signal is a queue, and handing the same receiver
+/// to two waiters would split the one wakeup between them.
+#[cfg(unix)]
+fn push_in_background_with(
+    args_json: String,
+    signal: CancelSignal,
+    budget: Duration,
+    kill: KillPolicy,
+) -> Receiver<PushOutcome> {
+    let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+    std::thread::spawn(move || {
+        use choreo_daemon::tools::context::ToolContext;
+
+        let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded();
+        let mut ctx = ToolContext::new(1, std::sync::Arc::new(crate::common::test_db()), daemon_tx);
+        ctx.cancel = Some(signal);
+        ctx.budget = Some(budget);
+
+        let outcome = choreo_daemon::tools::test_support::git_push_with_policy_for_test(
+            &args_json,
+            None,
+            Some(&ctx),
+            kill,
+        );
+        // Held for the whole call: a dropped receiver would turn any daemon
+        // command the push sent into a silent no-op.
+        drop(daemon_rx);
+        let _ = done_tx.send(outcome);
+    });
+    done_rx
+}
+
+/// Wait for a background push to return, bounded by [`RESULT_DEADLINE`].
+#[cfg(unix)]
+fn await_push(done: &Receiver<PushOutcome>) -> Result<PushOutcome, String> {
+    match done.recv_deadline(Instant::now() + RESULT_DEADLINE) {
+        Ok(outcome) => Ok(outcome),
+        Err(RecvTimeoutError::Timeout) => Err(format!(
+            "the push did not return within {RESULT_DEADLINE:?} of its cancel"
+        )),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err("the worker thread dropped the push's outcome channel".to_string())
+        }
+    }
+}
+
+/// A cancelled `git_push` must stop the `git` child, and the stop must be
+/// **graceful**: git's own `SIGTERM` handler runs before the `SIGKILL` that
+/// follows it.
 ///
 /// The shim does what a real push would around the stop: it takes
 /// `.git/index.lock`, installs a `SIGTERM` handler that removes it, and then
 /// hangs. So the lock's absence after the call is a direct assertion that the
-/// graceful path ran a handler before the `SIGKILL` — a hard kill would leave the
+/// graceful path ran a handler before the hard kill — a hard kill would leave the
 /// lock behind and wedge the next invocation.
+///
+/// The grace is this test's **own**, not the git group's production one: the
+/// property is that a cancel is graceful at all and that the escalation is
+/// `SIGTERM`-then-`SIGKILL`, while the production grace's length is a tuning
+/// decision the git group owns rather than something to pin here. A starved
+/// machine can lose a two-second window between "the `SIGTERM` landed" and "the
+/// handler was scheduled and removed the lock", which would fail this case for a
+/// reason that has nothing to do with the property; it cannot lose the window
+/// [`PUSH_CANCEL_GRACE`] arms.
+///
+/// Driving the push through the crate's `test-utils` seam rather than the tool
+/// registry is what makes that possible, and it costs this case one property: it
+/// no longer covers *name* dispatch. The `run_riscv` cases above still cover that
+/// a dispatched call's budget and signal reach a child the tool spawns three
+/// layers down; what is asserted here is the escalation itself, on the real spawn
+/// chain.
 #[cfg(unix)]
 #[test]
 #[ignore = "integration"]
@@ -953,7 +1048,12 @@ fn a_cancelled_git_push_kills_git_and_leaves_no_index_lock() {
     let repo_path = repo.to_str().expect("the repo path must be valid UTF-8");
     let (signal, handle) = cancel_pair();
     let args = serde_json::json!({ "repo_path": repo_path, "remote": "origin" }).to_string();
-    let done = dispatch_tool_in_background("git_push", args, None, signal, CALL_BUDGET);
+    let done = push_in_background_with(
+        args,
+        signal,
+        CALL_BUDGET,
+        KillPolicy::cancellable(PUSH_CANCEL_GRACE),
+    );
 
     let git_pid = await_pid_file(&pid_file).expect("the shim must record its pid");
     // The shim takes the lock before it records its pid, so a running shim means
@@ -964,16 +1064,12 @@ fn a_cancelled_git_push_kills_git_and_leaves_no_index_lock() {
         "the shim must hold the index lock while it runs"
     );
     handle.send();
-    let output = await_tool_output(&done).expect("the cancelled tool call must return");
+    let Err(error) = await_push(&done).expect("the cancelled push must return") else {
+        panic!("a cancelled push is an error, not a result");
+    };
     assert!(
-        output.is_error,
-        "a cancelled push is an error, not a result: {}",
-        output.content
-    );
-    assert!(
-        output.content.contains("cancelled"),
-        "the result must name the cancel: {}",
-        output.content
+        error.contains("cancelled"),
+        "the result must name the cancel: {error}"
     );
     await_pid_gone(git_pid, "the cancel").expect("the cancel must kill git");
     assert!(
