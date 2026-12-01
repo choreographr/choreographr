@@ -2,9 +2,10 @@
 //!
 //! These drive the REAL session agent loop (`session_main` +
 //! `run_request_worker` + `run_agent_loop`) with a scripted OpenAI-compatible
-//! provider, a long simulated tool call, and a SHORT prompt-cache TTL, so the
-//! warmer's timer fires while the tool blocks — the exact window the feature
-//! exists for. They assert:
+//! provider, a simulated tool call that outlives the warm delay, and the
+//! shortest prompt-cache TTL still eligible for warming, so the warmer's timer
+//! fires while the tool blocks — the exact window the feature exists for. They
+//! assert:
 //!
 //! * a warm ping fires, with a 1-token output cap (`max_tokens == 1`) and the
 //!   SAME message prefix the just-sent turn used;
@@ -68,12 +69,16 @@ impl Drop for CatalogGuard {
     }
 }
 
-/// Install a one-provider/one-model catalog whose `openai` entry declares a
-/// SHORT (13 s) prompt-cache TTL. 13 s yields a warm delay of
-/// `min(13*0.9, 13-10) == 3 s` (see `cache_warm::warm_delay_secs`), so the ping
-/// fires ~3 s into the tool run; the tool runs ~4 s, so exactly ONE ping lands
-/// inside it (the plan arms the next ping 3 s after the first — past the tool's
-/// end, and the request is stopped before it fires).
+/// Install a one-provider/one-model catalog whose `openai` entry declares an
+/// 11 s prompt-cache TTL — the SHORTEST TTL that can be warmed at all. The
+/// ineligibility check in `cache_warm::policy` rejects any TTL at or below its
+/// 10 s `MIN_TTL_SECS`, so 11 s is the floor, and it yields the minimum warm
+/// delay of `min(11*0.9, 11-10) == 1 s` (see `cache_warm::warm_delay_secs`).
+/// The ping therefore fires ~1 s into the tool run, which these tests size at
+/// ~2 s so the tool comfortably outlives the delay. A second ping is re-armed
+/// 1 s after the first, so it can land just as the tool finishes; the mock
+/// repeats its last response and a failed ping is swallowed by the warmer, so
+/// neither disturbs the assertions.
 fn install_short_ttl_catalog() -> CatalogGuard {
     let saved = catalog_snapshot();
     let entry = ProviderEntry {
@@ -84,9 +89,10 @@ fn install_short_ttl_catalog() -> CatalogGuard {
         },
         base_url: "https://api.openai.com/v1".into(),
         default_model: MODEL.into(),
-        // 13 s short tier -> a 3 s warm delay; no extended tier.
+        // 11 s short tier (the minimum warmable TTL) -> a 1 s warm delay; no
+        // extended tier.
         prompt_cache: Some(PromptCacheTtl {
-            short_secs: Some(13),
+            short_secs: Some(11),
             long_secs: None,
         }),
         request_compression: choreo_ai_protocols::RequestCompression::Identity,
@@ -281,10 +287,11 @@ fn tokens_policy() -> WarmPolicy {
 fn warm_ping_fires_during_a_tool_run_and_stays_out_of_context() {
     let _catalog = install_short_ttl_catalog();
 
-    // Turn 1: a tool call that blocks ~4 s. The ping (delay ~3 s) fires during
-    // it. The ping response is the non-SSE JSON body. Turn 2: the final answer.
+    // Turn 1: a tool call that blocks ~2 s. The ping (delay ~1 s) fires during
+    // it, leaving ~1 s of margin. The ping response is the non-SSE JSON body.
+    // Turn 2: the final answer.
     let mock = MockProvider::start(vec![
-        (200, "text/event-stream", sse_tool_use("sleep 4")),
+        (200, "text/event-stream", sse_tool_use("sleep 2")),
         (200, "application/json", ping_body()),
         (200, "text/event-stream", sse_text_stream("final answer")),
     ]);
@@ -358,7 +365,10 @@ fn requests_metered_account_never_pings() {
     let _catalog = install_short_ttl_catalog();
 
     let mock = MockProvider::start(vec![
-        (200, "text/event-stream", sse_tool_use("sleep 4")),
+        // The tool still outlives the ~1 s warm delay, so a ping WOULD have
+        // fired inside this window had the meter allowed one — that is what a
+        // negative case must preserve to prove anything.
+        (200, "text/event-stream", sse_tool_use("sleep 2")),
         // Only two responses needed: no ping fires, so turn 2 takes the second.
         (200, "text/event-stream", sse_text_stream("final answer")),
     ]);
