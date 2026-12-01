@@ -111,8 +111,9 @@ pub fn setup_child(cmd: &mut Command) {
 ///
 /// The parent can already be gone by the time the child arms the signal, and a
 /// signal armed after the parent died never fires. So the child re-reads
-/// `getppid()` after arming and terminates itself when it no longer names the
-/// process that spawned it.
+/// `getppid()` after arming and, when it no longer names the process that spawned
+/// it, ends itself with `SIGKILL` — the one signal whose disposition nothing
+/// inherited can change.
 #[cfg(target_os = "linux")]
 fn arm_parent_death_signal(cmd: &mut Command) {
     let parent = rustix::process::getpid();
@@ -127,11 +128,18 @@ fn arm_parent_death_signal(cmd: &mut Command) {
             rustix::process::set_parent_process_death_signal(Some(Signal::TERM))
                 .map_err(std::io::Error::from)?;
             if rustix::process::getppid() != Some(parent) {
-                // The parent died in the fork→prctl window. Raising the very
-                // signal the kernel would have delivered keeps one code path for
-                // "my parent is gone"; the disposition is the default one, so
-                // this ends the child.
-                let _ = rustix::process::kill_process(rustix::process::getpid(), Signal::TERM);
+                // The parent died in the fork→prctl window, so the signal armed
+                // just above will never fire and this re-check is the only thing
+                // that can end the child. It ends it with `SIGKILL` rather than
+                // the `SIGTERM` the kernel would have delivered, because a
+                // child's signal dispositions are inherited across `fork` and
+                // only reset at `exec`: a `SIGTERM` raised here runs whatever
+                // handler the daemon installed (or is ignored outright), and the
+                // child then carries on to `exec` with no parent at all.
+                // `SIGKILL` is the one signal with no disposition to inherit —
+                // the kernel refuses to let it be caught, ignored, or blocked —
+                // so this terminates the child unconditionally.
+                let _ = rustix::process::kill_process(rustix::process::getpid(), Signal::KILL);
             }
             Ok(())
         });
