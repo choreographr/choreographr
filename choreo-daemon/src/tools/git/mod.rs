@@ -28,7 +28,7 @@ use std::{
 };
 
 use super::ToolError;
-use super::child::{KillPolicy, OutputMode, SpawnSpec, run_child};
+use super::child::{KillPolicy, OutputMode, SpawnError, SpawnSpec, run_child};
 use super::run::{RunControl, cancelled_message};
 use super::shell_util::RecordFraming;
 use zlob::{ZlobFlags, ZlobPattern};
@@ -174,8 +174,9 @@ const GIT_STEP: &str = "git command";
 /// stopped when its cancel signal fires, and its whole process group is killed —
 /// the same primitive every shell tool uses. A stopped run is an error, never a
 /// partial result a caller could render as a completed push. An invocation that
-/// the call's latch refuses to start is that same error rather than a "failed to
-/// run git" one: the binary is fine, the call was cancelled.
+/// the call's latch refuses to start comes back as [`SpawnError::Cancelled`] and
+/// is reported as the cancellation — never as a "failed to run git" one: the
+/// binary is fine, the call was cancelled.
 ///
 /// `kill` is the caller's, because how long a stopping tree has to clean up is a
 /// policy of the group that owns the invocation, not of the primitive that sends
@@ -203,13 +204,18 @@ pub(crate) fn run_git_command(
         framing: RecordFraming::none(),
     }) {
         Ok(outcome) => outcome,
-        // [`run_child`] refuses to spawn for a latched cancel, so this failure can
-        // be the cancellation itself. Reporting it as a failure to run git would
-        // tell the model the binary is broken when the user simply cancelled.
-        Err(_) if run.is_cancelled() => {
+        // The refusal is typed, so this is an answer rather than a guess: the
+        // call's latch stopped the step before it ran, and the binary is fine.
+        // Reporting that as a failure to run git would tell the model the tool is
+        // broken when the user simply cancelled.
+        Err(SpawnError::Cancelled) => {
             return Err(ToolError::Other(cancelled_message(GIT_STEP)));
         }
-        Err(error) => return Err(ToolError::Other(format!("failed to run git: {error}"))),
+        // A genuine failure keeps its own message under the group's framing,
+        // whether or not the call happened to be cancelled at the same time.
+        Err(SpawnError::Failed(error)) => {
+            return Err(ToolError::Other(format!("failed to run git: {error}")));
+        }
     };
     // [`run_child`] reports a stop only for a trigger that actually landed, so a
     // timed-out or cancelled push must surface as an error: rendered as a

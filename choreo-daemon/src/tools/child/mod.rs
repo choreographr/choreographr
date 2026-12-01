@@ -72,6 +72,14 @@
 //! the pre-spawn latch read, and a cancel that has not happened yet is delivered
 //! to the wait through the channel.
 //!
+//! The refusal is a variant of its own ([`SpawnError::Cancelled`]), not a message:
+//! a caller that received one string for both shapes would have to ask the latch
+//! afterwards whether a failed spawn was really a cancel, and that guess is wrong
+//! exactly when the two coincide — a step that genuinely could not start on a call
+//! that was also cancelled. With the shapes kept apart, every tool renders the
+//! cancel in the one shared stop vocabulary (`super::run::spawn_error`) under the
+//! name of the step that never ran, and reports a real failure as itself.
+//!
 //! # The safety precondition: this module owns the spawn
 //!
 //! Killing a process group is only correct for a child that *is* that group's
@@ -284,6 +292,66 @@ pub(crate) fn clamp_to_remaining(budget: Duration, remaining: Option<Duration>) 
     remaining.map_or(budget, |remaining| budget.min(remaining))
 }
 
+/// Why [`run_child`] produced no output.
+///
+/// Two user actions, kept apart by the type rather than described by a message: a
+/// cancel that arrived before the spawn ran nothing at all, while a failure tried
+/// to start a child (or did start one) and something went wrong. A single string
+/// for both would force every caller to ask the call's latch afterwards which one
+/// it got — a guess that reports a cancel for a spawn that genuinely broke on a
+/// call that happened to be cancelled too.
+#[derive(Debug)]
+pub enum SpawnError {
+    /// The call was already cancelled when the step reached the spawn, so nothing
+    /// ran. Typed rather than a message so a caller cannot mistake a cancel for a
+    /// broken binary, and so every tool reports it in the shared stop vocabulary.
+    Cancelled,
+    /// The child could not be spawned, its platform isolation could not be
+    /// installed, a streamed run's pipes were not piped, or the wait failed.
+    Failed(ToolExecError),
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            // The step-less fallback, for a caller that flattens the error instead
+            // of naming its step through `tools::run::spawn_error` (a test, a log
+            // line). It still says a cancel rather than naming a program that was
+            // never run.
+            Self::Cancelled => f.write_str("the call was cancelled before this step started"),
+            Self::Failed(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+// The wrapped failure is this type's source, so a caller that prints a
+// `SpawnError` with its cause chain still reaches the OS error underneath. The
+// cancel has none: nothing ran, so there is nothing deeper to report.
+impl std::error::Error for SpawnError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Cancelled => None,
+            Self::Failed(error) => Some(error),
+        }
+    }
+}
+
+// Every `?`-able failure in [`run_child`]'s body is one of these two, so both
+// arrive as `Failed` without the body restating it at each site. The reverse
+// conversion (a `SpawnError` into a `ToolExecError`) deliberately does not exist:
+// that would let a call site keep the generic text instead of naming its step.
+impl From<ToolExecError> for SpawnError {
+    fn from(error: ToolExecError) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<std::io::Error> for SpawnError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Failed(error.into())
+    }
+}
+
 /// Spawn one child, watch it, and stop its whole tree when the call is cancelled
 /// or the budget expires.
 ///
@@ -291,10 +359,11 @@ pub(crate) fn clamp_to_remaining(budget: Duration, remaining: Option<Duration>) 
 ///
 /// # Errors
 ///
-/// Returns `Err` when the call is **already cancelled** — the latch is read before
-/// anything is spawned, so a child that must not run never exists — and when the
-/// child cannot be spawned, the platform kill switch cannot be installed, a
-/// streamed run's pipes were not piped, or waiting for the child fails.
+/// Returns [`SpawnError::Cancelled`] when the call is **already cancelled** — the
+/// latch is read before anything is spawned, so a child that must not run never
+/// exists — and [`SpawnError::Failed`] when the child cannot be spawned, the
+/// platform kill switch cannot be installed, a streamed run's pipes were not piped,
+/// or waiting for the child fails.
 ///
 /// The cancellation refusal deliberately returns no [`Output`]. A caller that
 /// renders a [`Stop`] never reads the status, and a call cancelled this early is
@@ -303,7 +372,12 @@ pub(crate) fn clamp_to_remaining(budget: Duration, remaining: Option<Duration>) 
 /// success code would be the one shape a caller could mistake for a real result.
 /// A cancel that arrives *after* the spawn keeps the other shape: the wait arms,
 /// the tree is killed, and `Stop::Cancelled` comes back with the captured output.
-pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), ToolExecError> {
+///
+/// The two failure shapes are separate variants, never one message, so a caller
+/// names the step that did not run and takes the cancel from the return value
+/// rather than from a second look at the latch (see `super::run::spawn_error` for
+/// the one mapping into the model-facing vocabulary).
+pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), SpawnError> {
     let SpawnSpec {
         cmd,
         budget,
@@ -319,9 +393,7 @@ pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), ToolExec
     // cancelled.
     if cancel.is_some_and(CancelSignal::is_cancelled) {
         debug!("refusing to spawn a child for an already-cancelled tool call");
-        return Err(ToolExecError(
-            "the call was cancelled before this step started".to_string(),
-        ));
+        return Err(SpawnError::Cancelled);
     }
     // This module owns the spawn so the group kill is always safe: the child
     // becomes its own group's leader here, and only a leader's `killpg` targets
@@ -377,7 +449,9 @@ pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), ToolExec
     };
 
     let watched = watch(&isolation, &mut reaper, cancel, budget, kill, started);
-    sink.finish(&isolation, watched)
+    // The drains' own failure becomes `Failed` like every other one: a run that
+    // could not finish reporting its output never produced a result either.
+    sink.finish(&isolation, watched).map_err(SpawnError::from)
 }
 
 /// One child's finished state.
@@ -735,8 +809,12 @@ pub mod test_support {
     pub use super::platform::{open_pidfd, signal_child_tree};
     // `Kill` rides along because it is `KillPolicy`'s field type: a seam that
     // handed out the policy without the kill style it is made of could not be
-    // used to build a `SpawnSpec`.
-    pub use super::{Kill, KillPolicy, OutputMode, RecordFraming, SpawnSpec, Stop, run_child};
+    // used to build a `SpawnSpec`. `SpawnError` completes that surface for the
+    // same reason — it is the shape `run_child` fails with — so a case that needs
+    // "refused" or "failed" reads it from the type rather than from the message.
+    pub use super::{
+        Kill, KillPolicy, OutputMode, RecordFraming, SpawnError, SpawnSpec, Stop, run_child,
+    };
     // The shell group's wrappers are the layer most of the suite drives (a
     // streamed run is what lets a test fire a cancel on a *live* child), and
     // they take the same spec types, so they belong in the same seam.
@@ -877,14 +955,15 @@ mod tests {
     //
     // `run_child` refuses to start a child for a call that is already cancelled.
     // The program below cannot exist, so an *attempted* spawn fails with the OS's
-    // "not found" and a *refused* spawn fails with the cancel message — which is
-    // what lets these tests tell the two apart without starting a process.
+    // "not found" (`SpawnError::Failed`) and a *refused* spawn answers
+    // `SpawnError::Cancelled` — which is what lets these tests tell the two apart
+    // without starting a process.
 
     /// Run [`run_child`] against a program that cannot exist, so the returned
     /// error names which path was taken: the cancel gate or the OS.
     fn run_unspawnable(
         cancel: Option<&CancelSignal>,
-    ) -> Result<(Output, Option<Stop>), ToolExecError> {
+    ) -> Result<(Output, Option<Stop>), SpawnError> {
         let mut cmd = std::process::Command::new("/nonexistent/choreo-test-program-3f9a2");
         run_child(SpawnSpec {
             cmd: &mut cmd,
@@ -897,32 +976,24 @@ mod tests {
     }
 
     /// A call cancelled before the step starts must not spawn anything, and the
-    /// error must say so.
+    /// refusal must be its own variant.
     ///
     /// The unspawnable program is the proof of the refusal: had the gate been
-    /// missed, the error would be the OS's ENOENT for that path instead of the
-    /// cancellation, and the tool would have reported a broken binary for a call
-    /// the user stopped.
+    /// missed, the answer would be `Failed` carrying the OS's ENOENT for that path
+    /// instead of the cancel, and the tool would have reported a broken binary for
+    /// a call the user stopped.
     #[test]
     fn a_latched_cancel_refuses_to_spawn() {
         let (signal, handle) = cancel_pair();
         handle.send();
 
-        let Err(error) = run_unspawnable(Some(&signal)) else {
-            panic!("a latched cancel must refuse the spawn");
-        };
-        assert!(
-            error.to_string().contains("cancelled"),
-            "the error must name the cancel: {error}"
-        );
-        assert!(
-            !error.to_string().contains("nonexistent"),
-            "the program path must never appear in a cancellation message: {error}"
-        );
-        assert!(
-            !error.to_string().contains("No such file"),
-            "the spawn must not have been attempted: {error}"
-        );
+        match run_unspawnable(Some(&signal)) {
+            Err(SpawnError::Cancelled) => {}
+            Err(SpawnError::Failed(error)) => {
+                panic!("the spawn must not have been attempted: {error}")
+            }
+            Ok(_) => panic!("a latched cancel must refuse the spawn"),
+        }
     }
 
     /// The gate reads the latch, not the queue — the case that swallowed a
@@ -935,13 +1006,13 @@ mod tests {
         // The earlier child's wait takes the one wakeup.
         assert_eq!(signal.receiver().try_recv(), Ok(()));
 
-        let Err(error) = run_unspawnable(Some(&signal)) else {
-            panic!("a consumed cancel must still refuse the next child");
-        };
-        assert!(
-            error.to_string().contains("cancelled"),
-            "the latch, not the empty queue, must answer for the call: {error}"
-        );
+        match run_unspawnable(Some(&signal)) {
+            Err(SpawnError::Cancelled) => {}
+            Err(SpawnError::Failed(error)) => {
+                panic!("the latch, not the empty queue, must answer for the call: {error}")
+            }
+            Ok(_) => panic!("a consumed cancel must still refuse the next child"),
+        }
     }
 
     /// The gate is not a blanket refusal: with a live call the spawn is attempted
@@ -951,19 +1022,18 @@ mod tests {
     fn a_live_call_attempts_the_spawn() {
         let (signal, _handle) = cancel_pair();
 
-        let Err(error) = run_unspawnable(Some(&signal)) else {
-            panic!("a program that cannot exist must fail to spawn");
-        };
-        assert!(
-            !error.to_string().contains("cancelled"),
-            "the spawn must have been attempted: {error}"
-        );
-        // The OS's own failure, not the gate's message: `std` renders a spawn
-        // failure as the platform error text plus its code.
-        assert!(
-            error.to_string().contains("os error"),
-            "a live call's failure must be the spawn's: {error}"
-        );
+        match run_unspawnable(Some(&signal)) {
+            Err(SpawnError::Failed(error)) => {
+                // The OS's own failure, not the gate's: `std` renders a spawn
+                // failure as the platform error text plus its code.
+                assert!(
+                    error.to_string().contains("os error"),
+                    "a live call's failure must be the spawn's: {error}"
+                );
+            }
+            Err(SpawnError::Cancelled) => panic!("a live call must not refuse the spawn"),
+            Ok(_) => panic!("a program that cannot exist must fail to spawn"),
+        }
         assert!(!signal.is_cancelled(), "a live call stays live");
     }
 
@@ -971,13 +1041,31 @@ mod tests {
     /// consult, so the spawn always proceeds — `None` is not "cancelled".
     #[test]
     fn a_call_with_no_signal_attempts_the_spawn() {
-        let Err(error) = run_unspawnable(None) else {
+        match run_unspawnable(None) {
+            Err(SpawnError::Failed(_)) => {}
+            Err(SpawnError::Cancelled) => {
+                panic!("a missing signal must not read as a cancel")
+            }
+            Ok(_) => panic!("a program that cannot exist must fail to spawn"),
+        }
+    }
+
+    /// The reason the two shapes are variants: the message a caller would fall
+    /// back to still names a cancel for the refusal, and still carries the OS
+    /// error for a real failure — no caller has to ask the latch which it got.
+    #[test]
+    fn a_refusal_and_a_failure_each_carry_their_own_text() {
+        let refused = SpawnError::Cancelled.to_string();
+        assert!(
+            refused.contains("cancelled"),
+            "the refusal must name the cancel: {refused}"
+        );
+
+        let (signal, _handle) = cancel_pair();
+        let Err(SpawnError::Failed(error)) = run_unspawnable(Some(&signal)) else {
             panic!("a program that cannot exist must fail to spawn");
         };
-        assert!(
-            !error.to_string().contains("cancelled"),
-            "a missing signal must not read as a cancel: {error}"
-        );
+        assert!(!error.to_string().contains("cancelled"), "{error}");
     }
 
     // ── the kill policy ──────────────────────────────────────────────────

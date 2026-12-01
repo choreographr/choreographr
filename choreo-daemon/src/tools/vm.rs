@@ -47,9 +47,12 @@
 //! — so a call cancelled while the source was being formatted never reaches the
 //! compiler at all, and every cancel in the sequence reports the same
 //! `compilation was cancelled` text ([`cancelled_message`]) rather than a compile
-//! failure the user did not cause.
+//! failure the user did not cause. The gate is a boundary check, not a
+//! discriminator: a spawn that refused to start says so itself
+//! ([`SpawnError::Cancelled`]), so no step here re-reads the latch after a failure
+//! to work out whether the failure was really a cancel.
 
-use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
+use super::child::{KillPolicy, OutputMode, SpawnError, SpawnSpec, Stop, run_child};
 use super::run::{RunControl, cancelled_message};
 use super::shell_util::RecordFraming;
 use crate::tools::{
@@ -742,16 +745,20 @@ const VM_CANCEL_GRACE: Duration = Duration::from_secs(1);
 
 /// `Err` with this call's cancellation message once its cancel has fired.
 ///
-/// The gate in front of every child of the compile sequence, and the re-check on
-/// a child that failed to start: the signal is a one-message queue, so the first
-/// child to be waiting consumes the wakeup, and the latch read by
-/// [`RunControl::is_cancelled`] is what tells the *next* step that the call is
-/// over (see [`super::cancel`]). A non-blocking read — never a wait.
+/// The gate in front of the compiler step. The signal is a one-message queue, so
+/// the first child to be waiting consumes the wakeup, and the latch read by
+/// [`RunControl::is_cancelled`] is what tells the step that has not started yet
+/// that the call is over (see [`super::cancel`]). A non-blocking read — never a
+/// wait.
 ///
-/// One helper for all three gates so every cancel in the sequence reports the
-/// same text: the three children are a single "compilation" step as far as the
-/// caller is concerned, and naming an internal helper (`rustc +stable --version`)
-/// would describe scaffolding the model never asked for.
+/// It is only ever a gate *before* a step. A spawn that refused to start needs no
+/// re-check afterwards: [`run_child`] answers [`SpawnError::Cancelled`] itself, so
+/// the caller downstream cannot mistake a refusal for a broken toolchain.
+///
+/// One helper for both gates so every cancel in the sequence reports the same
+/// text: the three children are a single "compilation" step as far as the caller
+/// is concerned, and naming an internal helper (`rustc +stable --version`) would
+/// describe scaffolding the model never asked for.
 fn ensure_not_cancelled(run: RunControl<'_>) -> Result<(), String> {
     if run.is_cancelled() {
         Err(cancelled_message("compilation"))
@@ -783,12 +790,13 @@ pub fn format_rust_source_for_test(source: &str) -> String {
 /// call being cancelled) — because formatting is best-effort and the guest is
 /// compiled from whatever this returns.
 ///
-/// A cancel reaches here in either shape: [`run_child`] refuses the spawn (an
-/// `Err`) when the call was already cancelled by the time this step ran, and
-/// reports `Stop::Cancelled` when the cancel landed on the running formatter. Both
-/// fall back like any other failure — formatting is not worth reporting — and
-/// [`compile`] then surfaces the cancellation before it starts anything else, so a
-/// cancelled call still says it was cancelled instead of quietly proceeding.
+/// A cancel reaches here in either shape: [`run_child`] refuses the spawn
+/// ([`SpawnError::Cancelled`]) when the call was already cancelled by the time this
+/// step ran, and reports `Stop::Cancelled` when the cancel landed on the running
+/// formatter. Both fall back like any other failure — formatting is not worth
+/// reporting — and [`compile`] then surfaces the cancellation before it starts
+/// anything else, so a cancelled call still says it was cancelled instead of
+/// quietly proceeding.
 ///
 /// The source reaches `rustfmt` as its stdin, from a temp file opened as the
 /// child's stdin rather than a pipe this caller writes: [`run_child`] owns the
@@ -812,12 +820,12 @@ fn format_rust_source(source: &str, run: RunControl<'_>) -> String {
         // rustfmt explains any refusal on stderr; the fallback is the original
         // source either way, so nothing reads them.
         .stderr(Stdio::null());
-    // Any failure falls back to the source. `run_child` uses two shapes for a
-    // cancel — `Err` when the call was cancelled before the spawn, `Ok` with a stop
-    // when it landed on the running formatter — and neither is reported here: the
-    // unformatted source compiles just as well, and the next step refuses to run on
+    // Any failure falls back to the source, and both refusal shapes are named here
+    // rather than swallowed: a cancel that stopped this step before it ran is no
+    // more worth reporting than a `rustfmt` that would not start, because the
+    // unformatted source compiles just as well and the next step refuses to run on
     // a cancelled call.
-    let Ok((output, _stop)) = run_child(SpawnSpec {
+    let (output, _stop) = match run_child(SpawnSpec {
         cmd: &mut cmd,
         // The formatter is the first step of the call, so this is the ceiling
         // clamped to what the call has left rather than a fresh allowance.
@@ -828,8 +836,10 @@ fn format_rust_source(source: &str, run: RunControl<'_>) -> String {
         kill: KillPolicy::cancellable(VM_CANCEL_GRACE),
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
-    }) else {
-        return source.to_string();
+    }) {
+        Ok(outcome) => outcome,
+        Err(SpawnError::Cancelled) => return source.to_string(),
+        Err(SpawnError::Failed(_)) => return source.to_string(),
     };
 
     if !output.status.success() {
@@ -1178,23 +1188,18 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
         // The probe carries the call's signal, so a cancel that lands while it
         // runs kills this throwaway child at once — its policy is hard on both
         // triggers — instead of letting it sit out its ceiling while the user
-        // waits for the call to end. The `ensure_not_cancelled` gate after it
-        // keeps the sequence gated at every boundary: an earlier step may have
-        // consumed the call's one wakeup, and only the latch can tell the next
-        // step that the call is over.
+        // waits for the call to end.
         cancel: run.cancel(),
         kill: KillPolicy::hard(),
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
     }) {
         Ok(outcome) => outcome,
-        Err(e) => {
-            // `run_child` refuses to start a child for a cancelled call, so a
-            // failure to spawn here may be the cancellation rather than a missing
-            // toolchain — and telling the model to install rustup over a cancel it
-            // asked for would be a wrong diagnosis. The latch is the
-            // discriminator.
-            ensure_not_cancelled(run)?;
+        // The refusal names itself, so no latch re-read is needed to tell a
+        // cancelled call from a missing toolchain — and telling the model to
+        // install rustup over a cancel it asked for would be a wrong diagnosis.
+        Err(SpawnError::Cancelled) => return Err(cancelled_message("compilation")),
+        Err(SpawnError::Failed(e)) => {
             return Err(format!(
                 "rustc not found: {e}\nInstall from https://rustup.rs"
             ));
@@ -1283,10 +1288,10 @@ fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
         framing: RecordFraming::none(),
     }) {
         Ok(outcome) => outcome,
-        Err(e) => {
-            // Same discrimination as the probe: a refused spawn on a cancelled
-            // call is the cancellation, not a compiler that would not run.
-            ensure_not_cancelled(run)?;
+        // As with the probe: the typed refusal is the cancellation, not a compiler
+        // that would not run.
+        Err(SpawnError::Cancelled) => return Err(cancelled_message("compilation")),
+        Err(SpawnError::Failed(e)) => {
             return Err(format!("failed to run the compiler: {e}"));
         }
     };

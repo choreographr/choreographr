@@ -30,7 +30,7 @@ use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
 // concern.
 pub(crate) use super::child::RecordFraming;
 use super::context::ToolContext;
-use super::run::RunControl;
+use super::run::{RunControl, spawn_error};
 use super::{SHELL_DEFAULT_TIMEOUT_MS, ToolExecError, finish_tool_output_sanitized};
 use choreo_sanitize::TRUNCATION_SUFFIX;
 use crossbeam_channel;
@@ -49,6 +49,15 @@ use std::{
 /// The deadline path stays hard: a command that already overran its budget has
 /// nothing left to be polite about.
 const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
+
+/// The step name every shell tool reports a stopped or refused command under.
+///
+/// One name for the whole group: from the model's side the five tools run the same
+/// kind of step, so a cancel says `command was cancelled` whichever shell it hit
+/// and whichever side of the spawn it landed on. The two spawn wrappers below map
+/// their refusal through it, which is why no tool in the group names a step of its
+/// own.
+const SHELL_STEP: &str = "command";
 
 /// The run control for one shell call: the dispatcher's budget when a context is
 /// present, else the model's own `timeout` argument, defaulted to
@@ -187,8 +196,12 @@ impl RecordFraming {
 ///
 /// A cancel that arrives **before** the spawn is a different shape: [`run_child`]
 /// refuses to start the command for an already-cancelled call, so this returns
-/// `Err` naming the cancellation instead of an `Output` carrying a stop — nothing
-/// ran, so there is no command output to frame.
+/// `Err` instead of an `Output` carrying a stop — nothing ran, so there is no
+/// command output to frame. That refusal is mapped here, through `spawn_error`
+/// and the group's step name, rather than in the five shell tools: the group
+/// reports one step name ("command") for everything it runs, so mapping at the
+/// wrapper is the shallowest place that keeps a single wording — and five copies
+/// of it, one per tool, could drift apart.
 pub(crate) fn spawn_with_watchdog(
     cmd: &mut Command,
     budget: Duration,
@@ -202,6 +215,7 @@ pub(crate) fn spawn_with_watchdog(
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
     })
+    .map_err(|error| spawn_error(error, SHELL_STEP))
 }
 
 /// Spawn the command with piped stdout/stderr and stream their lines through
@@ -232,6 +246,9 @@ pub(crate) fn spawn_with_watchdog(
 ///
 /// Returns Err if the call is already cancelled (nothing is spawned at all), the
 /// child cannot be spawned, its pipes were not piped, or waiting for it fails.
+/// The cancellation reads as the shell group's step name (`command was
+/// cancelled`), mapped here for the same reason the buffered wrapper maps it: one
+/// wording for the group, in the one place the group builds a streamed run.
 // Declared `pub` so the `test-utils` seam re-exported as `tools::test_support`
 // can hand it outside the crate: a `pub(crate)` item cannot be re-exported
 // publicly (E0364), and the integration suite drives this wrapper directly. This
@@ -252,6 +269,7 @@ pub fn spawn_with_streaming(
         output: OutputMode::Streamed(output_tx),
         framing,
     })
+    .map_err(|error| spawn_error(error, SHELL_STEP))
 }
 
 /// Bytes of record framing that [`format_shell_output`] adds around the streamed
@@ -289,8 +307,9 @@ fn shell_output_framing_reservation(display_cmd: &str) -> usize {
 ///
 /// # Errors
 ///
-/// Returns Err under the same conditions as [`spawn_with_streaming`] (spawn
-/// failure, a wait failure).
+/// Returns Err under the same conditions as [`spawn_with_streaming`] — a cancel
+/// that refused the spawn (nothing ran), a spawn failure, or a wait failure — in
+/// the same wording.
 // `pub` for the same reason as `spawn_with_streaming`: this module is
 // crate-private, and the seam re-exports the wrapper the integration suite
 // calls.
@@ -505,6 +524,33 @@ mod tests {
         assert!(result.contains("stdout"));
         assert!(result.contains("stderr"));
         assert!(result.contains("Exit code: 1"));
+    }
+
+    /// The shell group's cancel text, through the real wrapper: a latched call is
+    /// refused before anything is spawned, and the refusal reads in the group's one
+    /// wording rather than as the primitive's step-less message.
+    ///
+    /// No process starts here: the latch gate answers before `run_child` reaches
+    /// the spawn, which is why the unspawnable program below is worth naming — had
+    /// the gate regressed, the assertion would report the OS's ENOENT instead of a
+    /// cancel, and nothing would have been left running.
+    #[test]
+    fn a_refused_shell_spawn_reads_as_a_cancelled_command() {
+        use crate::tools::cancel::cancel_pair;
+        use crate::tools::run::cancelled_message;
+
+        let (signal, handle) = cancel_pair();
+        handle.send();
+        let mut cmd = Command::new("/nonexistent/choreo-test-program-3f9a2");
+
+        let refused = spawn_with_watchdog(&mut cmd, Duration::from_secs(5), Some(&signal));
+        let Err(error) = refused else {
+            panic!("a latched cancel must refuse the shell spawn");
+        };
+        assert_eq!(error.to_string(), "command was cancelled");
+        // The wrapper's mapping is the shared one, not a second wording that
+        // happens to read alike.
+        assert_eq!(error.to_string(), cancelled_message(SHELL_STEP));
     }
 
     #[test]

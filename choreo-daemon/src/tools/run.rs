@@ -6,11 +6,19 @@
 //! [`ToolContext`], and each has to say why a child stopped in the same words.
 //! This module is that one place: a tool takes a [`RunControl`] and never
 //! re-derives a budget, a signal, or a message of its own.
+//!
+//! A step that never started is the other half of the same vocabulary. The spawn
+//! primitive reports it as a typed [`SpawnError`] rather than as a message, and
+//! [`spawn_error`] is the one mapping from that type into what the model reads: a
+//! cancel becomes [`cancelled_message`] under the name of the step that did not
+//! run, and a real failure keeps the message its own layer wrote. No call site
+//! asks the cancel latch which of the two it got — the return value already says.
 
 use std::time::{Duration, Instant};
 
+use super::ToolExecError;
 use super::cancel::CancelSignal;
-use super::child::{Stop, budget_millis, clamp_to_remaining};
+use super::child::{SpawnError, Stop, budget_millis, clamp_to_remaining};
 use super::context::ToolContext;
 
 /// How one tool call's subprocesses run: how long a child may take, the call's
@@ -171,6 +179,24 @@ impl<'a> RunControl<'a> {
 #[must_use]
 pub(crate) fn cancelled_message(step: &str) -> String {
     format!("{step} was cancelled")
+}
+
+/// A spawn refusal in the tool's own error type and the shared stop vocabulary:
+/// a cancel reads as `"{step} was cancelled"` wherever it landed, and a real
+/// failure keeps its own message.
+///
+/// The one mapping every family that spawns a child goes through. `step` is the
+/// human-readable name of the work that did not start — "command" for the shell
+/// group, "git command", "compilation" — so the model learns which step the user
+/// stopped rather than which binary the daemon tried to run.
+#[must_use]
+pub(crate) fn spawn_error(error: SpawnError, step: &str) -> ToolExecError {
+    match error {
+        SpawnError::Cancelled => ToolExecError(cancelled_message(step)),
+        // A failure that is not a cancel already names itself: the platform's
+        // message, or the one the tool wrapped around it.
+        SpawnError::Failed(error) => error,
+    }
 }
 
 #[cfg(test)]
@@ -391,5 +417,29 @@ mod tests {
             cancelled_message("compilation"),
             "compilation was cancelled"
         );
+    }
+
+    /// [`spawn_error`] is the one mapping: a typed refusal becomes the shared stop
+    /// wording under the caller's step name, and a real failure keeps the message
+    /// its own layer produced.
+    #[test]
+    fn a_spawn_refusal_maps_into_the_shared_stop_vocabulary() {
+        assert_eq!(
+            spawn_error(SpawnError::Cancelled, "git command").to_string(),
+            cancelled_message("git command"),
+            "a refusal must read exactly like a cancel that stopped a running child"
+        );
+        assert_eq!(
+            spawn_error(SpawnError::Cancelled, "git command").to_string(),
+            "git command was cancelled"
+        );
+
+        // The other variant is not a cancel and must never borrow its wording.
+        let failed = spawn_error(
+            SpawnError::Failed(ToolExecError("git: command not found".into())),
+            "git command",
+        );
+        assert_eq!(failed.to_string(), "git: command not found");
+        assert!(!failed.to_string().contains("cancelled"), "{failed}");
     }
 }
