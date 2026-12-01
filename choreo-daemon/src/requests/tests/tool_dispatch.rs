@@ -857,6 +857,194 @@ fn deadline_arm_fires_the_calls_cancel_signal() {
 const DEADLINE_REGRESSION_ROUNDS: usize = 500;
 const DEADLINE_REGRESSION_BATCH: usize = 8;
 
+/// The per-call setup [`serial_deadline_arm_records_a_timeout_not_the_tools_return`]
+/// can reuse for every call: the store, the [`RequestContext`] the serial wait
+/// reads, and the registry holding the one [`CancelWatchingTool`] each call names
+/// (plus the wakeup channel its calls report on). The `ToolContext` a tool
+/// receives is deliberately NOT here — [`execute_tool_with_timeout`] builds one
+/// per call because a call's cancel signal is not cloneable and belongs to
+/// exactly one call — so only what outlives a call lives in the fixture.
+///
+/// Hoisting this is what makes a high-iteration regression loop affordable: a
+/// fresh temp dir and `redb` database per call cost milliseconds, while the call
+/// itself costs microseconds.
+struct SerialCallFixture {
+    /// Shared across calls: the serial wait only reads it (loading the registry
+    /// snapshot and cloning the command sender).
+    request_ctx: RequestContext,
+    session_tools: Arc<crate::mcp::ProjectToolSet>,
+    /// A clone of the request-level cancellation channel, handed to each call.
+    /// The sender lives in this fixture so the channel is never disconnected —
+    /// a disconnected receiver is immediately ready, which would select the
+    /// cancel arm instead of the deadline arm under test.
+    cancel_rx: crossbeam_channel::Receiver<()>,
+    /// The tool's wakeup report — exactly one message per call, drained before
+    /// the next call starts.
+    woke_rx: crossbeam_channel::Receiver<()>,
+    /// Held for the fixture's lifetime (see `cancel_rx`).
+    _cancel_tx: crossbeam_channel::Sender<()>,
+    /// Held so the store's database file outlives every call made from it.
+    _dir: tempfile::TempDir,
+}
+
+impl SerialCallFixture {
+    fn new() -> Self {
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded::<SessionCommand>();
+        let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded::<DaemonCommand>();
+        drop(daemon_rx);
+        let (cancel_tx, cancel_rx) = crossbeam_channel::unbounded::<()>();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = Arc::new(Store::from_db(
+            redb::Database::create(dir.path().join("test.redb")).expect("Database"),
+        ));
+        let (woke_tx, woke_rx) = crossbeam_channel::unbounded::<()>();
+        let mut registry = ToolRegistry::new();
+        registry.register(CancelWatchingTool { woke: woke_tx });
+        let request_ctx = RequestContext {
+            cmd_tx,
+            session_id: 1,
+            db,
+            tool_registry: registry.build().into_shared(),
+            daemon_tx,
+            max_turns: 0,
+            lag_limits: crate::broadcast::LagLimits::default(),
+            global_lag: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            substrate_credential: None,
+            warm_policy: crate::cache_warm::WarmPolicy::default(),
+        };
+        Self {
+            request_ctx,
+            session_tools: Arc::new(crate::mcp::ProjectToolSet::empty()),
+            cancel_rx,
+            woke_rx,
+            _cancel_tx: cancel_tx,
+            _dir: dir,
+        }
+    }
+
+    /// Run one `CancelWatchingTool` call through the SERIAL wait under
+    /// `timeout_dur` and return the wait's `(output, cancelled)` pair plus a
+    /// handle on the shared wakeup channel the call's tool reports on (one
+    /// message per call, whichever thread reads it).
+    fn call(&self, timeout_dur: Duration) -> (ToolOutput, bool, crossbeam_channel::Receiver<()>) {
+        let tool_call = ChatToolCall {
+            id: "call_serial".into(),
+            name: "_test_cancel_watch".into(),
+            arguments_json: "{}".into(),
+            caller: None,
+        };
+        // One number for both halves of the wait, matching `run_exec_tool`: the
+        // test tool arms no child from its budget, so budget and deadline are
+        // deliberately equal here.
+        let mut session = SessionState::empty();
+        let (output, cancelled, _image) = execute_tool_with_timeout(ExecuteToolParams {
+            tool_call: &tool_call,
+            x_credentials: None,
+            working_dir: None,
+            budget: Some(timeout_dur),
+            timeout_dur,
+            stream_id: 1,
+            session_id: 1,
+            session: &mut session,
+            session_tools: Arc::clone(&self.session_tools),
+            cancel_rx: &self.cancel_rx,
+            ctx: &self.request_ctx,
+            invocation_description: "test invocation",
+        });
+        (output, cancelled, self.woke_rx.clone())
+    }
+}
+
+#[test]
+fn serial_deadline_arm_records_a_timeout_not_the_tools_return() {
+    // The SERIAL wait's deadline arm must drain the tool's result channel BEFORE
+    // it fires the call's cancel signal. The tool every call here names is
+    // blocked in a wait on that very signal, so an arm that sent first would let
+    // it return into the middle of the drain, where the result is honoured as "a
+    // result that queued in the same instant" — a call that genuinely overran
+    // its budget recorded with the tool's own return value ("cancel observed",
+    // not an error) instead of its timeout. `execute_tool_timeout` cannot catch
+    // that: its blocking tool ignores the signal, so it passes under either
+    // ordering.
+    //
+    // A zero timeout makes the exact timer immediately ready in the biased fast
+    // path (the `at` flavour's `try_recv` compares `Instant::now()` against the
+    // delivery time), so the deadline arm fires without any time-based wait — no
+    // sleeps in unit tests (AGENTS.md).
+    //
+    // ONE call is deterministic with the drain first: the tool cannot produce a
+    // result before a signal that is only sent afterwards, so a single iteration
+    // passes every time. The repetition is therefore not covering nondeterminism
+    // in the correct code — it is insurance against a regression that restores
+    // the wrong order, which only shows up when the woken tool's return value
+    // lands inside the drain's window.
+    //
+    // The size comes from measurement. With the send placed before the drain, a
+    // single serial call produced the tool's return about 1.2e-4 of the time (59
+    // failures across 480 000 calls, over six runs of 80 000, i.e. roughly 1 in
+    // 8 100; the drain is a `try_recv` within a microsecond of the send, while
+    // the woken tool still has to be scheduled, run the registry dispatch and
+    // send its result — so the defect is rarer here than on the concurrent path,
+    // whose wait-loop threads compete with a whole batch). At 4 800 calls that
+    // predicts (1 - 1.2e-4)^4800 ≈ 56% of runs missing such a regression, and it
+    // was checked the only way it can be: with the wrong order restored, 21 of
+    // 38 runs of this test caught it. About half is the honest figure for a test
+    // this cheap — a rate to raise rather than a reason to pretend otherwise.
+    //
+    // Calls run on several threads rather than one at a time for exactly that
+    // reason: a call costs ~27µs marginal with eight in flight against ~71µs run
+    // alone (each call spawns two threads and wakes one), so the same wall time
+    // buys 2.5× the calls and 2.5× the chance of catching the defect. 4 800 calls
+    // measure 0.21–0.26 s in isolation, ~0.05 s of which is the fixture and
+    // process setup — what this suite can spare. Independent threads are sound
+    // here because a call owns its own signal, context, wait and tool object;
+    // nothing is shared between them but the fixture.
+    let fixture = SerialCallFixture::new();
+    std::thread::scope(|scope| {
+        for _ in 0..SERIAL_DEADLINE_REGRESSION_THREADS {
+            let fixture = &fixture;
+            // A panic in any thread propagates out of the scope, so the
+            // assertions stay next to the call that produced the data.
+            scope.spawn(move || {
+                for call in 0..SERIAL_DEADLINE_REGRESSION_CALLS {
+                    let (output, cancelled, woke_rx) = fixture.call(Duration::ZERO);
+                    assert!(
+                        output.is_error,
+                        "call {call}: a timed-out call must not report success: {}",
+                        output.content
+                    );
+                    assert!(
+                        output.content.contains("timed out"),
+                        "call {call}: the wait must report its timeout, not the tool's return: {}",
+                        output.content
+                    );
+                    // A timeout is not a request cancellation: nothing consumed
+                    // the request-level cancel channel, so the caller keeps the
+                    // request going (only the call itself was stopped).
+                    assert!(
+                        !cancelled,
+                        "call {call}: a timeout must not report a cancellation"
+                    );
+                    // The arm must still fire the call's signal — that is what
+                    // stops a subprocess the tool spawned. Waiting for a wakeup
+                    // per call also keeps blocked tools from stacking up, since
+                    // the fixture's tool reports on one channel all the threads
+                    // draw from (one message per call, so the counts balance).
+                    woke_rx
+                        .recv_timeout(CANCEL_WAKE_DEADLINE)
+                        .expect("the serial deadline arm must fire the call's cancel signal");
+                }
+            });
+        }
+    });
+}
+
+/// How many threads [`serial_deadline_arm_records_a_timeout_not_the_tools_return`]
+/// drives and how many serial calls each makes; see that test for the
+/// measurement behind the numbers.
+const SERIAL_DEADLINE_REGRESSION_THREADS: usize = 8;
+const SERIAL_DEADLINE_REGRESSION_CALLS: usize = 600;
+
 #[test]
 fn a_finished_call_fires_no_cancel() {
     // The completion arm must never fire the signal: a tool that produced a
