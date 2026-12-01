@@ -48,57 +48,37 @@ pub(crate) fn encode_outer<R: Serialize, E: Serialize>(
     })
 }
 
-/// Simplified tool-definition macro.
-///
-/// Two forms. The plain form covers the common case (`Return = String`, no
-/// credentials, no context):
+/// The tool-definition macro: the whole `impl Tool` for a tool that returns a
+/// `String` and overrides nothing else.
 ///
 /// ```text
 /// define_tool!(ReadFile, "read_file", "…", ReadFileArgs, execute_read_file_tool,
 ///              "core", describe_read_file_invocation);
 /// ```
 ///
-/// The **`ctx` form** passes the call's
-/// [`ToolContext`](context::ToolContext) to the exec function as a third
-/// argument, for a tool that has to read its own budget or cancel signal — so it
-/// can bound and stop a child it spawns:
+/// The six arguments after the struct are the model-facing name and description,
+/// the argument type, the exec function, the tool group, and the invocation
+/// describer. The impl it generates sets `Return = String` and
+/// `Error = ToolExecError`, forwards the call's arguments and working directory
+/// to the exec function, and applies the trait's error type to whatever that
+/// function returns.
 ///
-/// ```text
-/// define_tool!(ctx RunLongBuild, "run_long_build", "…", RunLongBuildArgs,
-///              execute_run_long_build, "core", describe_run_long_build_invocation);
-/// ```
-///
-/// Both forms generate the same `impl Tool` from one body (the internal `@impl`
-/// arm); they differ only in the bridge that arm hands `execute` —
-/// `tools::tool_call::with_ctx` for the ctx form, `without_ctx` for the plain
-/// one — so a change to the generated impl is written once, and a form wired to
-/// the wrong bridge does not compile, because the bridge's `fn` pointer type
-/// demands the exec function's own arity. No built-in tool opts into the ctx form
-/// yet; every tool these two forms fit is a plain one.
-///
-/// For tools that need a `ToolContext` plus something the forms do not wire —
-/// custom `output_schema`, `allowed_callers`, non-`String` returns,
-/// `use_credentials`, or a budget declared to the dispatcher — write `impl Tool`
-/// manually.
+/// A generated `execute` is handed the call's `x_credentials` and
+/// [`ToolContext`](context::ToolContext) because [`Tool::execute`] requires them,
+/// and drops both: [`without_ctx`] is the one place that discards the context, and
+/// the exec function's two-parameter signature is what keeps a generated tool from
+/// reaching for either. Write `impl Tool` by hand for anything else — a tool that
+/// reads the call's [`ToolContext`](context::ToolContext) to bound and stop a child
+/// it spawns (its budget or its cancel signal), one that needs the call's
+/// credentials, a non-`String` return, or a custom
+/// [`output_schema`](Tool::output_schema),
+/// [`allowed_callers`](Tool::allowed_callers) or [`budget`](Tool::budget). `GitPush`
+/// in `tools/git/push.rs` is the worked example: it declares a budget, so the
+/// dispatcher's outer wait and the child its push spawns count down from one
+/// ceiling.
 macro_rules! define_tool {
-    // The ctx form is listed first: the marker token can only be `ctx`, so the
-    // plain arm's `$struct:ident` can never swallow it (the comma after the
-    // struct name is what tells the two apart).
-    (ctx $struct:ident, $name:literal, $desc:literal, $args_ty:ty,
-     $exec_fn:path, $group:literal, $invoke_fn:path) => {
-        define_tool!(@impl $struct, $name, $desc, $args_ty, $exec_fn, $group, $invoke_fn,
-                     $crate::tools::tool_call::with_ctx);
-    };
     ($struct:ident, $name:literal, $desc:literal, $args_ty:ty,
      $exec_fn:path, $group:literal, $invoke_fn:path) => {
-        define_tool!(@impl $struct, $name, $desc, $args_ty, $exec_fn, $group, $invoke_fn,
-                     $crate::tools::tool_call::without_ctx);
-    };
-    // The one `impl Tool` both forms generate. `$bridge` is the whole of the
-    // difference: it receives the exec fn as a value and decides whether the
-    // call's context reaches it.
-    (@impl $struct:ident, $name:literal, $desc:literal, $args_ty:ty,
-     $exec_fn:path, $group:literal, $invoke_fn:path, $bridge:path) => {
         impl $crate::tools::Tool for $struct {
             type Args = $args_ty;
             type Return = String;
@@ -119,10 +99,10 @@ macro_rules! define_tool {
                 working_dir: Option<&std::path::Path>,
                 ctx: Option<&$crate::tools::context::ToolContext>,
             ) -> Result<Self::Return, Self::Error> {
-                // The bridge forwards `args` and `working_dir` for both forms and
-                // adds the context only for the ctx form; the trait's error type
-                // is applied here, once, to whichever error the exec fn returns.
-                $bridge(&args, working_dir, ctx, $exec_fn).map_err(Into::into)
+                // The exec function is handed the arguments and the working
+                // directory only; the trait's error type is applied here, once,
+                // to whichever error it returns.
+                $crate::tools::without_ctx(&args, working_dir, ctx, $exec_fn).map_err(Into::into)
             }
             fn return_string(ret: &Self::Return) -> String {
                 ret.clone()
@@ -134,6 +114,25 @@ macro_rules! define_tool {
     };
 }
 
+/// Call a [`define_tool!`] exec function, forwarding the call's arguments and
+/// working directory and discarding its context.
+///
+/// The macro hands the exec function over as a value, so the `fn`-pointer
+/// parameter here is what type-checks the shape every generated tool's exec
+/// function must have: one that wants the call's
+/// [`ToolContext`](context::ToolContext) does not fit, and a tool needing it
+/// writes `impl Tool` itself. `ctx` is accepted only because [`Tool::execute`] is
+/// handed one; nothing in this function can pass it on, which is the property a
+/// generated tool depends on.
+pub(crate) fn without_ctx<A, E>(
+    args: &A,
+    working_dir: Option<&Path>,
+    _ctx: Option<&context::ToolContext>,
+    exec: fn(&A, Option<&Path>) -> Result<String, E>,
+) -> Result<String, E> {
+    exec(args, working_dir)
+}
+
 pub(crate) mod admin;
 mod error;
 pub(crate) mod load_tools;
@@ -143,10 +142,6 @@ pub(crate) mod unload_tools;
 pub use error::ToolError;
 pub use error::ToolExecError;
 pub(crate) use error::{tool_err, tool_ok};
-
-// The forwarding bridge `define_tool!`'s two forms expand to (see the module
-// docs for why it is a submodule rather than a block beside the macro).
-pub(crate) mod tool_call;
 
 // The sanitization suite, streaming read helpers, and JSON-Schema sanitizers
 // were split out of this module to keep it manageable. They are re-exported
@@ -2350,33 +2345,22 @@ mod tests {
         assert_eq!(label, "evil\\ntarget.txt");
     }
 
-    // ── the define_tool! arms ────────────────────────────────────────────
+    // ── the define_tool! expansion ───────────────────────────────────────
 
-    /// A tool declared through the macro's `ctx` form.
-    struct CtxArmProbe;
+    /// A tool declared through `define_tool!`, so these tests run against the
+    /// `impl Tool` the macro actually generates rather than a stand-in.
+    struct MacroProbe;
 
-    /// A tool declared through the macro's plain form.
-    struct PlainArmProbe;
-
-    /// The `ctx` form's exec fn: it errors when it was not handed a context, so
-    /// a macro arm that dropped the context could never pass for a working one.
-    fn execute_ctx_probe(
-        _args: &EmptyArgs,
-        _working_dir: Option<&std::path::Path>,
-        ctx: Option<&context::ToolContext>,
-    ) -> Result<String, ToolError> {
-        ctx.map(|ctx| format!("ctx:{}", ctx.session_id))
-            .ok_or_else(|| ToolError::Other("no context".to_string()))
-    }
-
-    /// The plain form's exec fn: its signature has no context parameter at all,
-    /// and it reads the working directory both forms forward.
-    fn execute_plain_probe(
+    /// Its exec fn: the two-parameter shape the macro accepts — the arguments and
+    /// the working directory, with no context and no credentials — returning the
+    /// directory it was handed, so a generated `execute` that dropped it is
+    /// visible in the result.
+    fn execute_probe(
         _args: &EmptyArgs,
         working_dir: Option<&std::path::Path>,
     ) -> Result<String, ToolError> {
         working_dir
-            .map(|dir| format!("plain:{}", dir.display()))
+            .map(|dir| format!("probe:{}", dir.display()))
             .ok_or_else(|| ToolError::Other("no working dir".to_string()))
     }
 
@@ -2385,92 +2369,27 @@ mod tests {
     }
 
     define_tool!(
-        ctx CtxArmProbe,
-        "_test_ctx_arm",
-        "ctx arm probe",
+        MacroProbe,
+        "_test_define_tool",
+        "define_tool probe",
         EmptyArgs,
-        execute_ctx_probe,
+        execute_probe,
         "core",
         describe_probe
     );
 
-    define_tool!(
-        PlainArmProbe,
-        "_test_plain_arm",
-        "plain arm probe",
-        EmptyArgs,
-        execute_plain_probe,
-        "core",
-        describe_probe
-    );
-
-    /// A call context for the probes. They read `session_id` only; the db handle
-    /// and command channel exist because `ToolContext` requires them. The
-    /// returned temp dir owns the db file's directory for as long as the context
-    /// lives, so the caller keeps it in scope.
-    fn probe_context(session_id: u64) -> (tempfile::TempDir, context::ToolContext) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (daemon_tx, _daemon_rx) =
-            crossbeam_channel::unbounded::<crate::daemon::DaemonCommand>();
-        let db = Arc::new(crate::db::Store::from_db(
-            redb::Database::create(dir.path().join("test.redb")).expect("Database"),
-        ));
-        (dir, context::ToolContext::new(session_id, db, daemon_tx))
-    }
-
     #[test]
-    fn define_tool_ctx_arm_forwards_the_call_context() {
-        // A tool declared through the ctx form reads its budget or cancel signal
-        // inside its exec fn, so that arm must hand the call's context through.
-        // The plain arm must keep ignoring one — a tool that never asked for a
-        // context cannot start depending on it by accident.
-        let (_dir, ctx) = probe_context(7);
+    fn define_tool_forwards_the_arguments_and_the_working_directory() {
+        // The generated `execute` must reach the exec fn the macro was handed,
+        // with the call's working directory intact, and return what that fn
+        // returns. The call's context is `None`, the shape of a direct call; the
+        // exec fn's signature has no parameter to receive one, so a generated
+        // tool cannot start depending on it.
         let work = std::path::Path::new("/tmp/probe-workdir");
-
         assert_eq!(
-            Tool::execute(&CtxArmProbe, EmptyArgs {}, None, Some(work), Some(&ctx))
-                .expect("the ctx probe succeeds"),
-            "ctx:7",
-        );
-        assert_eq!(
-            Tool::execute(&PlainArmProbe, EmptyArgs {}, None, Some(work), Some(&ctx))
-                .expect("the plain probe succeeds"),
-            "plain:/tmp/probe-workdir",
-        );
-    }
-
-    #[test]
-    fn define_tool_bridges_forward_the_context_only_from_the_ctx_form() {
-        // The generated `impl Tool` is one body, so the *bridge* is the only
-        // thing deciding whether a call's context reaches the exec fn. Drive the
-        // bridges directly with the same exec fns the two forms wire, so that
-        // decision is what this test pins: the ctx probe fails without a context
-        // (a bridge that dropped it cannot pass for a working one), it is handed
-        // exactly the context the caller passed (never a stand-in), and the
-        // plain bridge still runs its exec fn when a context is present — it
-        // drops the context rather than refusing to run under one.
-        //
-        // That last assertion is the plain form's real guarantee: its exec fn's
-        // signature has nowhere to put a context, so a plain tool wired to the
-        // ctx bridge is a compile error, not a runtime surprise. What a
-        // regression *can* still get wrong is a bridge that invents a context
-        // or rejects a call that has one, which is what is observed here.
-        let (_dir, ctx) = probe_context(7);
-        let work = std::path::Path::new("/tmp/probe-workdir");
-
-        assert_eq!(
-            tool_call::with_ctx(&EmptyArgs {}, Some(work), Some(&ctx), execute_ctx_probe)
-                .expect("the ctx probe succeeds with a context"),
-            "ctx:7",
-        );
-        assert!(
-            tool_call::with_ctx(&EmptyArgs {}, Some(work), None, execute_ctx_probe).is_err(),
-            "the ctx bridge must forward the context it was handed, not supply one",
-        );
-        assert_eq!(
-            tool_call::without_ctx(&EmptyArgs {}, Some(work), Some(&ctx), execute_plain_probe)
-                .expect("the plain probe runs even when the call has a context"),
-            "plain:/tmp/probe-workdir",
+            Tool::execute(&MacroProbe, EmptyArgs {}, None, Some(work), None)
+                .expect("the generated execute runs the probe"),
+            "probe:/tmp/probe-workdir",
         );
     }
 }

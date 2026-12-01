@@ -13,8 +13,8 @@
 //! effect it does have goes through a tool in the registry — and the syscall
 //! handler hands those calls the *caller's* `x_credentials`, `working_dir`, and
 //! `ToolContext`, so a guest's tool calls run with the same authority as the host
-//! agent's own (the reason [`RunRiscV`] is a manual [`Tool`] impl: neither
-//! `define_tool!` form forwards `x_credentials`).
+//! agent's own (the reason [`RunRiscV`] is a manual [`Tool`] impl:
+//! `define_tool!` forwards neither `x_credentials` nor the call's context).
 //!
 //! Dispatch is by registry name and ignores tool-group state: group gating is a
 //! *discovery* mechanism for the model's API `tools` array, not access control,
