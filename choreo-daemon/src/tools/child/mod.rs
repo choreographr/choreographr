@@ -28,6 +28,11 @@
 //! was still running when its trigger fired: one that had already terminated
 //! keeps its real result (see `watch`).
 //!
+//! Windows' graceful stop carries that rule through its grace, because it is the
+//! one stop that sends nothing up front: the grace is a wait, so a child that
+//! finishes while it runs was never killed and keeps its real result (see
+//! [`Stopped`]).
+//!
 //! # One wait, three arms
 //!
 //! [`run_child`] watches one child with a single `select_biased!` over three
@@ -130,8 +135,9 @@ pub enum Kill {
     ///
     /// The grace is bounded by the leader's exit notice, not by a fixed wait: a
     /// tree that is already gone is swept at once (see `platform::stop_tree`).
-    /// Windows has no group signal to send, so the grace is time for the child to
-    /// finish on its own before the Job Object is terminated.
+    /// Windows has no group signal to send, so the grace is a wait: it is time
+    /// for the child to finish on its own before the Job Object is terminated,
+    /// and a child that does keeps its real result (see [`Stopped`]).
     Graceful {
         /// How long the tree has to exit after `SIGTERM` before the hard kill.
         grace: Duration,
@@ -166,6 +172,26 @@ impl KillPolicy {
             on_deadline: Kill::Hard,
         }
     }
+}
+
+/// What one stop attempt actually did, so the caller can tell a signalled tree
+/// from a child that had already finished before anything was sent.
+pub(super) enum Stopped {
+    /// A signal (or a Job Object termination) was sent to the tree.
+    Signalled,
+    /// Nothing reached the tree: the leader was already gone, so there was no
+    /// process group left to address safely.
+    Past,
+    /// The child finished on its own while the grace ran, before anything was
+    /// sent — its real result stands. Only Windows' graceful stop can report
+    /// this, because it is the one stop that sends nothing up front.
+    // Nothing constructs this on Unix, where the `SIGTERM` goes out before the
+    // grace and the answer is therefore always `Signalled` or `Past`. The
+    // variant stays in the shared enum so `watch` decides on one type rather
+    // than on two `#[cfg]`-split copies of the same match; the dead-code warning
+    // there is real and expected, not a stale suppression.
+    #[cfg_attr(not(windows), expect(dead_code))]
+    FinishedFirst,
 }
 
 /// How a run's output is delivered: captured whole, or streamed line by line.
@@ -399,9 +425,9 @@ fn watch(
         Stop::Cancelled => kill.on_cancel,
         Stop::TimedOut => kill.on_deadline,
     };
-    let signalled = stop_tree(isolation, style, reaper);
-    if signalled {
-        match stop {
+    match stop_tree(isolation, style, reaper) {
+        // A signalled tree is the ordinary stop: report it.
+        Stopped::Signalled => match stop {
             Stop::TimedOut => warn!(
                 pid = isolation.pid(),
                 timeout_ms = budget_millis(budget),
@@ -411,7 +437,16 @@ fn watch(
                 pid = isolation.pid(),
                 "tool cancelled; killed child process tree"
             ),
-        }
+        },
+        // The child finished on its own during the grace, before anything was
+        // sent to it. Only a Windows graceful stop can answer this (see
+        // [`Stopped::FinishedFirst`]), and nothing was killed, so its real
+        // result stands — no stop marker, no "killed the tree" line.
+        Stopped::FinishedFirst => return finished(reaper),
+        // Nothing reached the tree, which is a stop that found nothing left to
+        // kill rather than a stop that never happened: see the stop below. No
+        // kill is logged, because no signal landed.
+        Stopped::Past => {}
     }
     Watched {
         // The trigger beat the child's exit — the notice was not there when the

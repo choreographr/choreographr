@@ -32,7 +32,7 @@
 //! still orphans a running tree; the process-group kill covers the ordinary stop
 //! paths. Windows is covered by the Job Object's `KILL_ON_JOB_CLOSE`.
 
-use super::{Kill, Reaper};
+use super::{Kill, Reaper, Stopped};
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(unix)]
@@ -619,9 +619,14 @@ impl Isolation {
     }
 }
 
-/// Stop the child's tree with `kill`, reporting whether a signal actually
-/// landed. `false` means the leader was already gone, so nothing was signalled
-/// (and nothing may be reported as killed).
+/// Stop the child's tree with `kill`, reporting what the attempt actually did
+/// (see [`Stopped`]).
+///
+/// [`Stopped::Past`] does **not** clear the stop: it says only that no signal
+/// reached the tree. The caller decided the stop before calling here, on a child
+/// whose exit notice had not arrived, so the trigger beat the child's exit and
+/// the stop is still reported — only the "killed the tree" log line is withheld,
+/// because nothing was killed.
 ///
 /// The grace between the `SIGTERM` and the `SIGKILL` waits for the child's exit
 /// **notice**, not for its reap: the leader stays a waitable zombie, so its pid —
@@ -631,16 +636,22 @@ impl Isolation {
 /// `killpg` that exists to sweep a `SIGTERM`-ignoring grandchild would never run
 /// at all.
 #[cfg(unix)]
-pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) -> bool {
+pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) -> Stopped {
     use rustix::process::Signal;
     match kill {
-        Kill::Hard => isolation.signal(Signal::KILL),
+        Kill::Hard => {
+            if isolation.signal(Signal::KILL) {
+                Stopped::Signalled
+            } else {
+                Stopped::Past
+            }
+        }
         Kill::Graceful { grace } => {
             // The first signal is gated on the leader too: a leader that has
             // already been reaped means there is no tree left that we may safely
             // address by its group id.
             if !isolation.signal(Signal::TERM) {
-                return false;
+                return Stopped::Past;
             }
             // Give the tree its grace, ending it early once the child has
             // terminated, then sweep the group. The leader is still unreaped and
@@ -649,7 +660,9 @@ pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) 
             // `SIGTERM`.
             let _ = reaper.wait_within(grace);
             let _ = isolation.signal(Signal::KILL);
-            true
+            // Never `FinishedFirst`: the `SIGTERM` above went out before the
+            // grace, so a child that exited during it was stopped by us.
+            Stopped::Signalled
         }
     }
 }
@@ -660,16 +673,38 @@ pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) 
 /// to. (`GenerateConsoleCtrlEvent` addresses a console process group, not the
 /// job that already covers the tree, so it would add a code path that reaches
 /// nothing.)
+///
+/// Because that grace is the one stop phase with nothing sent up front, a child
+/// that finishes inside it is reported as [`Stopped::FinishedFirst`] rather than
+/// as a kill: nothing was terminated while the child ran, so its output is a real
+/// result. The Job Object is still terminated first, so descendants that inherited
+/// the pipes reach EOF and the drains can complete.
 #[cfg(windows)]
-pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) -> bool {
+pub(super) fn stop_tree(isolation: &Isolation, kill: Kill, reaper: &mut Reaper) -> Stopped {
     match kill {
-        Kill::Hard => isolation.terminate(),
+        Kill::Hard => {
+            if isolation.terminate() {
+                Stopped::Signalled
+            } else {
+                Stopped::Past
+            }
+        }
         Kill::Graceful { grace } => {
-            let _ = reaper.wait_within(grace);
+            if reaper.wait_within(grace) {
+                // The child completed before anything was sent to it, so its real
+                // result stands. Terminating the job is still what closes the
+                // write-ends its descendants hold open.
+                isolation.job.terminate();
+                return Stopped::FinishedFirst;
+            }
             // Terminating a job that no longer holds a process still succeeds, so
-            // this needs no aliveness probe: the grace already waited for the
-            // child's exit, and the job covers whatever descendants it left.
-            isolation.job.terminate()
+            // this needs no aliveness probe: the grace already waited out the
+            // child, and the job covers whatever descendants it left.
+            if isolation.job.terminate() {
+                Stopped::Signalled
+            } else {
+                Stopped::Past
+            }
         }
     }
 }
