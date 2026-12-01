@@ -33,12 +33,14 @@ pub const INJECTION_ENV_VARS: &[&str] = &[
 
 /// Remove every [`INJECTION_ENV_VARS`] entry from `cmd`'s environment.
 ///
-/// Both spawn paths funnel through this: the daemon's shell/exec tool
-/// (`choreo-daemon`'s `tools::shell_util::sanitize_env`) and the MCP stdio
-/// transport (`choreo-mcp`'s `sanitize_child_env`). It operates on the
-/// `std::process::Command` — for the MCP child, the one a
-/// `tokio::process::Command` wraps — before any config-specified `env`
-/// additions, so a config value can still set a variable it names.
+/// Both spawn paths funnel through this: `choreo-daemon`'s
+/// `tools::child::setup_child`, the pre-exec hardening every tool child goes
+/// through — the shell group, `git`, the RISC-V compiler/probe/`rustfmt`, and the
+/// startup shell probes — and the MCP stdio transport (`choreo-mcp`'s
+/// `sanitize_child_env`). It operates on the `std::process::Command` — for the
+/// MCP child, the one a `tokio::process::Command` wraps — before any
+/// config-specified `env` additions, so a config value can still set a variable
+/// it names.
 pub fn strip_injection_env(cmd: &mut std::process::Command) {
     for var in INJECTION_ENV_VARS {
         cmd.env_remove(var);

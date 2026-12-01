@@ -24,6 +24,11 @@
 
 use super::cancel::CancelSignal;
 use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
+// Re-exported so `tools::shell_util::RecordFraming` resolves: the newtype belongs
+// to the spawn primitive (it is a field of [`SpawnSpec`]), but the value the shell
+// group reserves is derived from its own record format, which is this module's
+// concern.
+pub use super::child::RecordFraming;
 use super::context::ToolContext;
 use super::{SHELL_DEFAULT_TIMEOUT_MS, ToolExecError, finish_tool_output_sanitized};
 use choreo_sanitize::TRUNCATION_SUFFIX;
@@ -175,51 +180,12 @@ pub(crate) fn resolve_workdir(workdir: Option<&str>, working_dir: Option<&Path>)
     super::resolve_path(workdir.unwrap_or("."), working_dir)
 }
 
-/// Strip environment variables that could be used for code injection.
-///
-/// Delegates to the shared canonical list
-/// ([`choreo_sanitize::child_env::INJECTION_ENV_VARS`]) so the shell/exec tool
-/// and the MCP stdio child strip exactly the same set. This is the environment
-/// half of [`child::setup_child`](super::child), which applies it to every child
-/// a tool spawns.
-pub(crate) fn sanitize_env(cmd: &mut Command) {
-    choreo_sanitize::child_env::strip_injection_env(cmd);
-}
-
-/// Reserved bytes of record framing that `format_shell_output` will add around
-/// a streamed body — the `$ {cmd}\n` header, the worst-case exit-code footer, and
-/// the truncation markers. [`spawn_with_streaming`] subtracts this from the
-/// stream budget so the cap `finish_tool_output_sanitized` applies at format time
-/// is a no-op: the recorded body then contains exactly the bytes that were
-/// streamed, truncation marker included.
-///
-/// A newtype (rather than a raw `usize`) so a caller cannot pass an arbitrary
-/// reservation: [`RecordFraming::shell`] derives the value from the *same* display
-/// command that [`run_shell_streaming`] passes to `format_shell_output`, so the
-/// reserved and the actual framing cannot drift. Direct callers that format the
-/// output themselves use [`RecordFraming::none`].
-#[derive(Debug, Clone, Copy)]
-pub struct RecordFraming(usize);
-
 impl RecordFraming {
-    /// No record framing: the stream caps at the full
-    /// [`MAX_TOOL_OUTPUT_BYTES`](super::MAX_TOOL_OUTPUT_BYTES) budget (the caller
-    /// formats the output without a reserved frame).
-    #[must_use]
-    pub const fn none() -> Self {
-        Self(0)
-    }
-
     /// Framing for `format_shell_output`'s `$ {display_cmd}\n` record, computed
     /// from the same display command that will be formatted.
     #[must_use]
     pub fn shell(display_cmd: &str) -> Self {
         Self(shell_output_framing_reservation(display_cmd))
-    }
-
-    /// The number of framing bytes reserved inside the stream budget.
-    pub(crate) const fn bytes(self) -> usize {
-        self.0
     }
 }
 
