@@ -11,7 +11,9 @@
 //! display/persistence/vision-feedback path is shared and cannot drift.
 
 use super::image::DisplayImageReturn;
-use super::image_common::{finish_provider_image, pick_image_model, resolve_image_provider};
+use super::image_common::{
+    IMAGE_TIMEOUT, finish_provider_image, pick_image_model, resolve_image_provider,
+};
 use super::{PreparedImage, ToolExecError, context::ToolContext};
 use choreo_ai_protocols::images::{
     Background, ImageGenerationRequest, ImageQuality, ImageSize, OutputFormat,
@@ -20,6 +22,7 @@ use choreo_keystore::ServiceCredential;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
+use std::time::Duration;
 use tracing::{info, warn};
 
 /// Arguments for `generate_image`.
@@ -74,6 +77,12 @@ impl super::Tool for GenerateImage {
     }
     fn group(&self) -> &'static str {
         "image"
+    }
+    fn budget(&self, _args_json: &str) -> Option<Duration> {
+        // A provider round-trip that is slow by contract, not by being stuck:
+        // the adapters' own bounded worst case is the floor, and the model has no
+        // argument that can move it.
+        Some(IMAGE_TIMEOUT)
     }
     fn description(&self) -> &'static str {
         "Generate an image from a text prompt (photorealism from lens/lighting/camera-detail phrasing; illustration phrasing otherwise). Do NOT call for deadline, tracking, or status requests — only when the user actually wants an image produced."

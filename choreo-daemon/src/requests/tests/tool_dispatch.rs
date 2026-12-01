@@ -321,202 +321,118 @@ fn forwarding_thread_honors_kill_while_output_is_still_alive() {
     drop(kill_tx);
 }
 
-// -- determine_tool_timeout tests ----------------------------------
+// -- budget resolution tests ------------------------------------------
+//
+// Every tool's own declaration is asserted next to that tool (the shell group,
+// the image pair, `git_push`, `run_riscv`, `spawn_subsession`, and `Tool::budget`'s
+// trait default). What is left here is the dispatcher's half: turning a
+// declaration into an outer deadline, and attributing a call's name to the tool
+// that will actually run it.
 
 #[test]
-fn tool_budget_git_push_is_ten_minutes_and_its_siblings_are_generic() {
-    // `git_push` is the only git tool that spawns a child, so it is the only one
-    // that gets the large ceiling: a push over a slow link is exactly the case
-    // that ceiling exists for. The rest of the group are in-process `gix` calls
-    // with nothing to bound, so the generic guard is right for them.
+fn outer_deadline_is_the_budget_plus_exactly_the_teardown_grace() {
+    // The grace is the only difference between the tool's own ceiling and the
+    // outer wait, for any budget: the wait always outlives the kill it triggers
+    // by enough to drain and serialize the result.
     assert_eq!(
-        crate::requests::tool_budget("git_push", "{}"),
-        Some(Duration::from_secs(600)),
-        "git_push must run under the git budget",
+        outer_deadline(Some(Duration::from_secs(600))),
+        Some(Duration::from_secs(600) + TOOL_TIMEOUT_GRACE),
     );
     assert_eq!(
-        crate::requests::tool_budget("git_status", "{}"),
-        Some(Duration::from_secs(60)),
-        "an in-process git tool keeps the generic budget",
+        outer_deadline(Some(Duration::from_millis(2_500))),
+        Some(Duration::from_millis(2_500) + TOOL_TIMEOUT_GRACE),
+    );
+    assert_eq!(
+        outer_deadline(Some(Duration::ZERO)),
+        Some(TOOL_TIMEOUT_GRACE),
+        "an already-spent budget still leaves the teardown grace",
+    );
+    // A call with no budget (a sub-session's own agent loop) has no outer
+    // deadline either: the wait runs unbounded rather than inventing one.
+    assert_eq!(outer_deadline(None), None);
+}
+
+/// A registry holding just the tools the resolution cases name: the real
+/// registry's shell tools depend on what is installed on the host, and these
+/// assertions must not.
+fn budget_registry() -> Arc<ToolRegistry> {
+    let mut registry = ToolRegistry::new();
+    registry.register(crate::tools::sh::Sh::for_test());
+    registry.register(crate::tools::subsession::SpawnSubsession);
+    registry.build()
+}
+
+#[test]
+fn resolve_tool_budget_reads_the_registered_tools_declaration() {
+    let registry = budget_registry();
+    let session_tools = crate::mcp::ProjectToolSet::empty();
+
+    // The declaration IS the budget: the shell group's `timeout` argument when
+    // the call supplies one, the group's default when it does not.
+    assert_eq!(
+        resolve_tool_budget(&registry, &session_tools, "sh", r#"{"timeout": 2500}"#),
+        Some(Duration::from_millis(2_500)),
+    );
+    assert_eq!(
+        resolve_tool_budget(&registry, &session_tools, "sh", "{}"),
+        Some(Duration::from_millis(
+            crate::tools::SHELL_DEFAULT_TIMEOUT_MS
+        )),
+    );
+    // A registered tool that declares no budget is an ANSWER, not a fallback:
+    // the sub-session's call runs unbounded instead of getting the generic guard.
+    assert_eq!(
+        resolve_tool_budget(&registry, &session_tools, "spawn_subsession", "{}"),
+        None,
     );
 }
 
 #[test]
-fn determine_tool_timeout_git_push_uses_the_git_budget() {
-    // The git group's constant is shared with the tool itself, so the outer wait
-    // is the dispatched budget plus the teardown grace — never a second number.
+fn resolve_tool_budget_defaults_for_a_name_no_tool_registered() {
+    // Nothing can run such a call, but the wait still needs a number before the
+    // refusal comes back: the generic guard, as it would get from any tool that
+    // declared nothing.
+    let registry = budget_registry();
     assert_eq!(
-        determine_tool_timeout("git_push", "{}"),
-        Some(crate::tools::git::GIT_TIMEOUT + TOOL_TIMEOUT_GRACE),
-    );
-    // A stray `timeout` argument must not move it: only the shell group's
-    // schema carries one, and its value IS that group's budget.
-    assert_eq!(
-        determine_tool_timeout("git_push", r#"{"timeout": 1000}"#),
-        Some(crate::tools::git::GIT_TIMEOUT + TOOL_TIMEOUT_GRACE),
-    );
-}
-
-#[test]
-fn tool_budget_run_riscv_is_the_compile_budget() {
-    // `run_riscv` builds the guest with a real `rustc` invocation, so the budget
-    // it dispatches with IS that child's deadline. Naming the tool's own constant
-    // here is what keeps the outer wait and the compiler from disagreeing.
-    assert_eq!(
-        crate::requests::tool_budget("run_riscv", "{}"),
-        Some(crate::tools::vm::VM_COMPILE_BUDGET),
-        "run_riscv must run under the guest-compile budget",
-    );
-    assert_eq!(
-        determine_tool_timeout("run_riscv", "{}"),
-        Some(crate::tools::vm::VM_COMPILE_BUDGET + TOOL_TIMEOUT_GRACE),
-    );
-    // A stray `timeout` argument must not move it: only the shell group's schema
-    // carries one.
-    assert_eq!(
-        determine_tool_timeout("run_riscv", r#"{"timeout": 1000}"#),
-        Some(crate::tools::vm::VM_COMPILE_BUDGET + TOOL_TIMEOUT_GRACE),
+        resolve_tool_budget(
+            &registry,
+            &crate::mcp::ProjectToolSet::empty(),
+            "no_such_tool",
+            "{}",
+        ),
+        Some(crate::tools::DEFAULT_TOOL_BUDGET),
     );
 }
 
 #[test]
-fn determine_tool_timeout_other_git_tools_keep_the_generic_budget() {
-    for name in [
-        "git_add",
-        "git_commit",
-        "git_diff",
-        "git_log",
-        "git_show",
-        "git_status",
-    ] {
-        assert_eq!(
-            determine_tool_timeout(name, "{}"),
-            Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
-            "tool {name} must keep the generic budget",
-        );
-    }
-}
-
-#[test]
-fn determine_tool_timeout_subsession_none() {
-    assert!(determine_tool_timeout("spawn_subsession", "{}").is_none());
-}
-
-#[test]
-fn determine_tool_timeout_shell_uses_the_requested_budget() {
-    // A shell call with no `timeout` argument runs under the shared shell
-    // default, and the outer wait gives it exactly that budget plus the
-    // teardown grace. The kill timing is unchanged from the days when the
-    // outer deadline was a separate 300 s floor: the command still dies at its
-    // own budget, it is the outer wait that now tracks that number instead of
-    // waiting five minutes for a process that is already gone.
-    for name in &["sh", "nushell", "fish", "exec"] {
-        assert_eq!(
-            determine_tool_timeout(name, "{}"),
-            Some(
-                Duration::from_millis(crate::tools::SHELL_DEFAULT_TIMEOUT_MS) + TOOL_TIMEOUT_GRACE
-            ),
-            "tool {name} should run under the shell default budget",
-        );
-    }
-}
-
-#[test]
-fn determine_tool_timeout_default_budget_plus_grace() {
-    for name in &[
-        "read_file",
-        "write_file",
-        "run_riscv",
-        "grep",
-        "http_request",
-    ] {
-        assert_eq!(
-            determine_tool_timeout(name, "{}"),
-            Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
-            "tool {name} should have the 60s default budget",
-        );
-    }
-}
-
-#[test]
-fn determine_tool_timeout_uses_the_requested_value() {
-    // The requested `timeout` IS the budget, for every value: the shell tool's
-    // watchdog always armed from it, so a request below the old name-based
-    // floor never bought the command extra life — it only bought the outer
-    // wait five idle minutes.
-    assert_eq!(
-        determine_tool_timeout("sh", r#"{"timeout": 30000}"#),
-        Some(Duration::from_secs(30) + TOOL_TIMEOUT_GRACE),
+fn a_session_tool_shadows_the_daemon_tools_budget() {
+    // A project (MCP) server wins by NAME at execution time and declares no
+    // budget of its own, so a name it holds is answered with the generic guard —
+    // a server that happened to expose `sh` must not inherit the shell group's
+    // `timeout` argument and the (possibly huge) budget behind it.
+    let registry = budget_registry();
+    let session_tools = crate::mcp::ProjectToolSet::new(
+        vec![Box::new(crate::tools::sh::Sh::for_test()) as Box<dyn crate::tools::ToolDyn>],
+        HashSet::new(),
     );
-}
-
-#[test]
-fn determine_tool_timeout_requested_above_the_default_raises_the_deadline() {
-    // A long legitimate command (a full workspace build) must be allowed to
-    // run to its requested timeout: the outer deadline is the request plus the
-    // teardown grace (5s).
-    assert_eq!(
-        determine_tool_timeout("sh", r#"{"timeout": 1800000}"#),
-        Some(Duration::from_mins(30) + TOOL_TIMEOUT_GRACE),
+    assert!(
+        session_tools.has("sh"),
+        "the session set must hold the shadowing tool",
     );
-}
 
-#[test]
-fn determine_tool_timeout_missing_or_malformed_falls_back_to_the_default() {
-    // Missing field, non-numeric, zero, and non-JSON args all fall back to
-    // the shell default — the guard always exists.
-    for args in ["{}", r#"{"timeout": 0}"#, r#"{"timeout": "big"}"#, "oops"] {
-        assert_eq!(
-            determine_tool_timeout("sh", args),
-            Some(
-                Duration::from_millis(crate::tools::SHELL_DEFAULT_TIMEOUT_MS) + TOOL_TIMEOUT_GRACE
-            ),
-            "args {args} should fall back to the shell default",
-        );
-    }
-}
-
-#[test]
-fn determine_tool_timeout_ignored_for_non_shell_tools() {
-    // Non-shell tools have no `timeout` field in their schema; a stray field
-    // (if a model ever sends one) must not raise their deadline.
+    // Same name, same arguments; only the set differs. A daemon shell tool would
+    // honour this request with 30 minutes.
+    let args = r#"{"timeout": 1800000}"#;
     assert_eq!(
-        determine_tool_timeout("grep", r#"{"timeout": 999999999}"#),
-        Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
+        resolve_tool_budget(&registry, &session_tools, "sh", args),
+        Some(crate::tools::DEFAULT_TOOL_BUDGET),
+        "a session tool must not inherit the daemon tool's budget",
     );
-}
-
-#[test]
-fn determine_tool_timeout_generate_image_covers_adapter_worst_case() {
-    // glm-image `hd` renders ~20 s per the z.ai docs, but the adapters own
-    // bounded worst cases (2 POST attempts × the 180 s agent deadline, plus
-    // the z.ai URL download's 3-fetch budget) that the generic 60 s default
-    // discards as a timeout AFTER a paid generation completes. The floor is
-    // DERIVED from the shared adapter constants plus a headroom margin —
-    // asserted here against the same computation rather than a pinned
-    // literal, so the floor always covers the adapters' configured worst
-    // case by construction — and it must be name-gated ONLY on
-    // generate_image, not reach other tools.
-    let adapter_worst_case = u64::from(
-        choreo_ai_protocols::images::IMAGE_MAX_ATTEMPTS
-            + choreo_ai_protocols::images::IMAGE_DOWNLOAD_ATTEMPTS,
-    ) * choreo_ai_protocols::images::IMAGE_TOTAL_TIMEOUT_SECS;
-    let derived = Duration::from_secs(adapter_worst_case + 60);
+    // Without the set, the daemon tool's own declaration is used — so the test
+    // above is about the shadowing, not about the request being ignored.
     assert_eq!(
-        determine_tool_timeout("generate_image", "{}"),
-        Some(derived + TOOL_TIMEOUT_GRACE),
-    );
-    // Non-shell tools still cannot raise their deadline via a stray
-    // `timeout` argument, generate_image included (no raise path). And
-    // other image-adjacent tool names do NOT inherit the derived floor —
-    // the branches are name-exact, not prefix-matched.
-    assert_eq!(
-        determine_tool_timeout("generate_image", r#"{"timeout": 999999999}"#),
-        Some(derived + TOOL_TIMEOUT_GRACE),
-    );
-    assert_eq!(
-        determine_tool_timeout("display_image", "{}"),
-        Some(Duration::from_secs(60) + TOOL_TIMEOUT_GRACE),
+        resolve_tool_budget(&registry, &crate::mcp::ProjectToolSet::empty(), "sh", args),
+        Some(Duration::from_mins(30)),
     );
 }
 

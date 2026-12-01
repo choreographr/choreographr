@@ -563,6 +563,10 @@ fn run_exec_tool(
         tool_call: &tool_call,
         x_credentials: None,
         working_dir: None,
+        // One number for both halves of the wait: these tests drive the wait
+        // loops, and none of the test tools arms a child from its budget, so the
+        // two are deliberately equal here rather than budget + teardown grace.
+        budget: Some(timeout_dur),
         timeout_dur,
         stream_id: 1,
         session_id: 1,

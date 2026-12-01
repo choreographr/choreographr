@@ -1,5 +1,5 @@
 //! Tool-dispatch and execution machinery for one agent-loop turn: channel
-//! wiring, per-tool timeout resolution, the wait loops (which also fire each
+//! wiring, the per-call budget resolution, the wait loops (which also fire each
 //! call's cancel signal so the tool can stop the child it spawned), the
 //! streaming forwarder, and per-tool result recording — shared by the serial
 //! (`execute_tool_with_timeout`) and concurrent (`spawn_single_tool`) paths.
@@ -27,8 +27,8 @@ use crate::sessions::{RequestContext, SessionCommand, SessionState, turn_for_cli
 use crate::tools::cancel::CancelHandle;
 use crate::tools::context::ToolContext;
 use crate::tools::{
-    PreparedImage, STREAMING_CHANNEL_CAPACITY, ToolError, ToolOutput, ToolOutputFormat,
-    ToolRegistry, sanitize_transcript, truncate_tool_output,
+    DEFAULT_TOOL_BUDGET, PreparedImage, STREAMING_CHANNEL_CAPACITY, ToolBudget, ToolError,
+    ToolOutput, ToolOutputFormat, ToolRegistry, sanitize_transcript, truncate_tool_output,
 };
 use choreo_ai_protocols::ChatToolCall;
 use choreo_keystore::ServiceCredential;
@@ -44,31 +44,6 @@ use choreo_proto::{
 /// several children in sequence kills at most the one that was running when the
 /// deadline expired.
 pub(crate) const TOOL_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
-
-/// The generic budget for a tool with no reason to run longer: the guard that
-/// eventually stops a hanging tool instead of pinning its worker forever.
-const DEFAULT_TOOL_BUDGET: Duration = Duration::from_secs(60);
-
-/// Headroom added on top of the image adapters' computed worst case when
-/// deriving the `generate_image` tool timeout: covers the inter-attempt
-/// retry backoffs (the shared agent's short initial backoff) and the small
-/// per-attempt setup/teardown costs that sit outside the bounded attempt
-/// deadlines themselves.
-const IMAGE_TIMEOUT_HEADROOM_SECS: u64 = 60;
-
-/// Derived floor for the `generate_image` outer deadline: (POST attempts +
-/// URL-download attempts) × the adapters' per-attempt deadline, plus headroom
-/// for the inter-attempt backoffs. Derived from the shared adapter constants
-/// (choreo-ai-protocols) so the daemon's budget can never fall behind the
-/// adapters' retry policy — raising an adapter's attempts or deadline raises
-/// this floor automatically instead of silently discarding a PAID generation
-/// as an outer timeout.
-const IMAGE_TIMEOUT: Duration = Duration::from_secs(
-    (choreo_ai_protocols::images::IMAGE_MAX_ATTEMPTS as u64
-        + choreo_ai_protocols::images::IMAGE_DOWNLOAD_ATTEMPTS as u64)
-        * choreo_ai_protocols::images::IMAGE_TOTAL_TIMEOUT_SECS
-        + IMAGE_TIMEOUT_HEADROOM_SECS,
-);
 
 use std::collections::HashSet;
 use std::io;
@@ -357,87 +332,48 @@ pub(crate) fn concurrent_tool_status_label(tools: &[ChatToolCall]) -> String {
     }
 }
 
-/// The budget a tool **call** is dispatched with: how long the whole call may run
-/// before it is stopped, or `None` when it runs unbounded.
+/// The budget a dispatched call runs under.
 ///
-/// This is the ONE table for tool budgets, and the budget is per call — all of a
-/// call's children together, not one allowance per child. `run_riscv` formats,
-/// probes, then builds; `run_series` runs one sub-tool after another; each of
-/// those children is armed with what the call has left of this number (see
-/// `ToolContext::deadline` and `remaining`). The tool reads it through
-/// `ToolContext::budget`, and the dispatcher's outer wait reads the same number
-/// plus [`TOOL_TIMEOUT_GRACE`] through [`determine_tool_timeout`], so the "turn
-/// gave up" and "process died" decisions cannot drift apart.
-pub(crate) fn tool_budget(name: &str, args_json: &str) -> Option<Duration> {
-    match name {
-        // Sub-sessions run their own agent loop, which may need many turns
-        // across multiple LLM calls — no wall-clock budget.
-        "spawn_subsession" => None,
-        // Shell commands may involve compilation, tests, or long-running
-        // processes, so the model's own `timeout` argument (milliseconds) IS the
-        // budget: a missing, malformed, or zero value falls back to the shared
-        // default, so the guard always exists. ONLY the shell group accepts a
-        // `timeout` argument — a stray field sent to a tool whose schema lacks
-        // it must not extend that tool's life.
-        "sh" | "exec" | "fish" | "nushell" | "powershell" => Some(
-            serde_json::from_str::<serde_json::Value>(args_json)
-                .ok()
-                .and_then(|args| args.get("timeout").and_then(serde_json::Value::as_u64))
-                .filter(|ms| *ms > 0)
-                .map_or(
-                    Duration::from_millis(crate::tools::SHELL_DEFAULT_TIMEOUT_MS),
-                    Duration::from_millis,
-                ),
-        ),
-        // Image generation/editing is slow BY PROVIDER CONTRACT, not slow
-        // because the process is stuck: the tool's adapters own a bounded worst
-        // case the generic 60 s default cannot cover without discarding a
-        // PAID-for request. The floor is derived from the shared adapter
-        // constants — 2 frugal POST attempts × the 180 s per-attempt agent
-        // deadline (gpt-image high renders minutes-long) plus the z.ai URL
-        // download's own 3-fetch retry budget (bounded by the same
-        // per-attempt deadline via the shared agent), with a small headroom
-        // margin for the inter-attempt backoffs. See [`IMAGE_TIMEOUT`]:
-        // because it is computed from the adapters' own budget, an adapter
-        // policy change automatically keeps the budget in sync.
-        "generate_image" | "edit_image" => Some(IMAGE_TIMEOUT),
-        // `git_push` reaches the network, and a large fetch or push legitimately
-        // outlasts the generic default. The budget bounds a WEDGED invocation
-        // (a credential prompt, an index lock, a dead remote), not a slow but
-        // progressing one, so it is deliberately generous. The constant lives
-        // with the git group (`tools::git::GIT_TIMEOUT`) because the tool arms
-        // its own watchdog from it when no dispatcher resolved a budget; naming
-        // it in one place keeps the outer wait and the child's deadline equal.
-        //
-        // Only `git_push` is in this branch: it is the one git tool that spawns
-        // a child to bound. The rest of the group (`git_add`, `git_commit`,
-        // `git_diff`, `git_log`, `git_show`, `git_status`) are in-process `gix`
-        // calls, which the generic guard covers.
-        "git_push" => Some(crate::tools::git::GIT_TIMEOUT),
-        // `run_riscv` builds a guest with a real `rustc` invocation when it is
-        // given inline source, so its budget covers the whole compile sequence
-        // (`rustfmt`, the toolchain probe, then the build). The constant lives
-        // with the tool (`tools::vm::VM_COMPILE_BUDGET`) for the same reason the
-        // git one does: the compiler arms its own deadline from it when no
-        // dispatcher resolved a budget, so naming it here keeps the outer wait
-        // and the child's deadline equal. The build is armed with whatever the
-        // two helpers leave of it, and the helpers carry smaller local ceilings
-        // of their own.
-        "run_riscv" => Some(crate::tools::vm::VM_COMPILE_BUDGET),
-        // Everything else: the generic guard that stops a hanging tool.
-        _ => Some(DEFAULT_TOOL_BUDGET),
+/// The budget is per CALL, not per child: all of a call's children together run
+/// under this one number, not one allowance each. `run_riscv` formats, probes,
+/// then builds; `run_series` runs one sub-tool after another; each of those
+/// children is armed with what the call has left of it (see
+/// `ToolContext::deadline` and `remaining`).
+///
+/// The session's project (MCP) tools win by name at execution time and declare no
+/// budget of their own, so a name they hold is answered with the generic default
+/// rather than a daemon tool's — otherwise a server that happened to expose `sh`
+/// would inherit the shell group's `timeout` argument and the budget behind it.
+/// An unregistered name falls back to the generic default too; a call is refused
+/// before dispatch when nothing can run it.
+pub(crate) fn resolve_tool_budget(
+    registry: &ToolRegistry,
+    session_tools: &crate::mcp::ProjectToolSet,
+    name: &str,
+    args_json: &str,
+) -> Option<Duration> {
+    if session_tools.has(name) {
+        return Some(DEFAULT_TOOL_BUDGET);
+    }
+    match registry.budget(name, args_json) {
+        // Nothing can run a name no tool registered, but the wait still needs a
+        // number before the refusal comes back.
+        ToolBudget::Unregistered => Some(DEFAULT_TOOL_BUDGET),
+        // A tool that declares no budget runs unbounded: an answer, not a
+        // fallback to override.
+        ToolBudget::Unbounded => None,
+        ToolBudget::Budgeted(budget) => Some(budget),
     }
 }
 
-/// The outer wait's deadline for a tool call: its [`tool_budget`] plus
-/// [`TOOL_TIMEOUT_GRACE`].
+/// The outer wait's deadline for a call: its budget plus [`TOOL_TIMEOUT_GRACE`].
+/// `None` for a call with no budget (a sub-session), which then runs unbounded.
 ///
-/// Returns `None` for sub-sessions (run unbounded). The grace is the only
-/// difference between this and the call's own deadline, so the outer wait always
-/// gives the call its full budget plus the time it needs to die, drain, and
-/// serialize its result.
-pub(crate) fn determine_tool_timeout(name: &str, arguments_json: &str) -> Option<Duration> {
-    tool_budget(name, arguments_json).map(|budget| budget + TOOL_TIMEOUT_GRACE)
+/// The grace is the only difference between this and the call's own ceiling, so
+/// the outer wait always gives the call its full budget plus the time it needs to
+/// die, drain, and serialize its result.
+pub(crate) fn outer_deadline(budget: Option<Duration>) -> Option<Duration> {
+    budget.map(|budget| budget + TOOL_TIMEOUT_GRACE)
 }
 
 /// Aggregated result of a single concurrent tool execution, including any
@@ -1253,6 +1189,15 @@ pub(crate) struct ExecuteToolParams<'a> {
     pub(crate) tool_call: &'a ChatToolCall,
     pub(crate) x_credentials: Option<&'a ServiceCredential>,
     pub(crate) working_dir: Option<&'a Path>,
+    /// This call's budget — the tool's own declaration, resolved once by
+    /// [`resolve_tool_budget`] before the call reached the dispatcher. It is what
+    /// the tool's context (and so its children) is armed from; `None` for a tool
+    /// that runs unbounded.
+    pub(crate) budget: Option<Duration>,
+    /// How long the outer wait blocks before it reports the call timed out —
+    /// [`outer_deadline`] of `budget`, so one teardown grace over the tool's own
+    /// ceiling. A call with no budget has no ceiling to derive from, so its
+    /// caller supplies the generic guard instead.
     pub(crate) timeout_dur: Duration,
     pub(crate) stream_id: u64,
     pub(crate) session_id: u64,
@@ -1271,6 +1216,7 @@ pub(crate) fn execute_tool_with_timeout(
         tool_call,
         x_credentials,
         working_dir,
+        budget,
         timeout_dur,
         stream_id,
         session_id,
@@ -1292,10 +1238,9 @@ pub(crate) fn execute_tool_with_timeout(
     // cooperative flag and a fresh cancel pair for THIS call alone — a shared
     // signal would split a single wakeup between concurrent calls.
     //
-    // The budget is the same one `timeout_dur` was derived from
-    // (`determine_tool_timeout` is this budget plus the teardown grace), so the
-    // outer wait and the tool's own watchdog read one number, not two.
-    let budget = tool_budget(&tool_call.name, &tool_call.arguments_json);
+    // The budget arrives already resolved, and `timeout_dur` was derived from
+    // that same number, so the outer wait and the tool's own watchdog read one
+    // budget, not two.
     let seed = crate::tools::context::ToolContextSeed::new(
         ctx.session_id,
         Arc::clone(&ctx.db),

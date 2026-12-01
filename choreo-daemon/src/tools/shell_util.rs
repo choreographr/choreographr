@@ -56,22 +56,41 @@ const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
 ///
 /// The single place the shell group's argument defaulting lives, so the five
 /// shell tools cannot disagree about it. The budget is the CALL's — a dispatched
-/// one comes from the dispatcher's budget table, which derived it from the same
-/// `timeout` argument — and the guard against a shell step outliving its call is
-/// [`RunControl::from_context`]'s ([`super::run`]).
+/// one comes from the dispatcher, which resolved it through the tool's own
+/// [`budget`](super::Tool::budget) — and the guard against a shell step
+/// outliving its call is [`RunControl::from_context`]'s ([`super::run`]).
 pub(crate) fn shell_run(ctx: Option<&ToolContext>, timeout_ms: Option<u64>) -> RunControl<'_> {
-    RunControl::from_context(ctx, shell_budget(timeout_ms))
+    RunControl::from_context(ctx, shell_budget_for(timeout_ms))
 }
 
 /// The run control for a direct shell call — the `execute_*_tool` convenience
 /// entry points, tests — which has no dispatcher behind it: nothing can cancel
 /// it, and its budget is the model's own `timeout` argument.
 pub(crate) fn shell_run_direct(timeout_ms: Option<u64>) -> RunControl<'static> {
-    RunControl::direct(shell_budget(timeout_ms))
+    RunControl::direct(shell_budget_for(timeout_ms))
 }
 
-/// The budget a shell call asks for, defaulting to the shared shell budget.
-fn shell_budget(timeout_ms: Option<u64>) -> Duration {
+/// The budget the shell group declares for one call, from its raw arguments.
+///
+/// The model's own `timeout` argument (milliseconds) IS the budget, so a missing,
+/// malformed, zero, or negative value falls back to the shared shell default and
+/// the guard always exists. This is [`Tool::budget`](super::Tool::budget)'s
+/// answer for every tool in the group, and `shell_run` arms the command's
+/// watchdog from the same number, so the outer wait and the kill cannot
+/// disagree. ONLY the shell group accepts a `timeout` argument — structurally:
+/// a tool that does not override `budget` never looks at its arguments at all.
+pub(crate) fn shell_budget(args_json: &str) -> Duration {
+    shell_budget_for(
+        serde_json::from_str::<serde_json::Value>(args_json)
+            .ok()
+            .and_then(|args| args.get("timeout").and_then(serde_json::Value::as_u64))
+            .filter(|ms| *ms > 0),
+    )
+}
+
+/// The same budget from an already-resolved `timeout`: the model's value when it
+/// supplied a usable one, [`SHELL_DEFAULT_TIMEOUT_MS`] otherwise.
+fn shell_budget_for(timeout_ms: Option<u64>) -> Duration {
     Duration::from_millis(timeout_ms.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS))
 }
 
@@ -483,6 +502,70 @@ mod tests {
             shell_run(None, None).budget(),
             Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
         );
+    }
+
+    #[test]
+    fn shell_budget_reads_the_requested_milliseconds_and_defaults_otherwise() {
+        // The model's `timeout` IS the budget, so any usable value is taken
+        // verbatim — including one far above the default, which is the whole
+        // point of the argument (a full workspace build).
+        assert_eq!(
+            shell_budget(r#"{"timeout": 2500}"#),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            shell_budget(r#"{"timeout": 1800000}"#),
+            Duration::from_mins(30)
+        );
+        // Missing, zero, negative, non-numeric, and non-JSON arguments all fall
+        // back to the shared default — the guard always exists.
+        for args in [
+            "{}",
+            r#"{"timeout": 0}"#,
+            r#"{"timeout": -1}"#,
+            r#"{"timeout": "big"}"#,
+            "oops",
+        ] {
+            assert_eq!(
+                shell_budget(args),
+                Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS),
+                "args {args} should fall back to the shell default",
+            );
+        }
+    }
+
+    #[test]
+    fn every_shell_tool_declares_its_budget_from_the_timeout_argument() {
+        // One group, one answer: every shell tool's `budget` IS `shell_budget`, so
+        // the outer wait can never disagree with the watchdog the same call arms
+        // from the same argument. A stray `timeout` on any of them is no special
+        // case — these are the only tools whose schema carries the field.
+        use crate::tools::{
+            Tool, exec::Exec, fish::FishShell, nu::NuShell, powershell::PowerShell, sh::Sh,
+        };
+
+        let sh = Sh::for_test();
+        for args in [
+            "{}",
+            r#"{"timeout": 2500}"#,
+            r#"{"timeout": 0}"#,
+            r#"{"timeout": "big"}"#,
+            "oops",
+        ] {
+            let expected = Some(shell_budget(args));
+            for (name, declared) in [
+                ("sh", Tool::budget(&sh, args)),
+                ("exec", Tool::budget(&Exec, args)),
+                ("fish", Tool::budget(&FishShell, args)),
+                ("nushell", Tool::budget(&NuShell, args)),
+                ("powershell", Tool::budget(&PowerShell, args)),
+            ] {
+                assert_eq!(
+                    declared, expected,
+                    "{name} must declare the shared shell budget for args {args}",
+                );
+            }
+        }
     }
 
     #[test]

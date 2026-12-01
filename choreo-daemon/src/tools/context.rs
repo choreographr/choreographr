@@ -155,8 +155,9 @@ pub struct ToolContext {
     /// and test calls, which have no request behind them.
     pub cancel: Option<CancelSignal>,
     /// How long this call may run before it is stopped, as resolved by the
-    /// dispatcher's one budget table. `None` for direct and test calls (and for
-    /// tools that run unbounded, such as a sub-session's own agent loop).
+    /// dispatcher from the tool's own [`Tool::budget`](crate::tools::Tool::budget)
+    /// declaration. `None` for direct and test calls (and for tools that run
+    /// unbounded, such as a sub-session's own agent loop).
     ///
     /// This is the call's **ceiling**, not a child's allowance: a tool that runs
     /// several subprocesses measures all of them against this one number and arms

@@ -1,8 +1,9 @@
 use crate::tools::run::RunControl;
-use crate::tools::{ToolError, truncate_tool_output};
+use crate::tools::{Tool, ToolError, ToolExecError, truncate_tool_output};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::fmt::Write as _;
+use std::time::Duration;
 use url::Url;
 
 use super::{
@@ -205,15 +206,53 @@ pub fn describe_git_push_invocation(args: &GitPushArgs) -> String {
 
 pub(crate) struct GitPush;
 
-define_tool!(
-    ctx GitPush,
-    "git_push",
-    "Push to a Git remote branch.",
-    GitPushArgs,
-    execute_git_push_with,
-    "git",
-    describe_git_push_invocation
-);
+/// Hand-written rather than `define_tool!` so the tool can declare its budget to
+/// the dispatcher: `git_push` is the one git tool that spawns a child (it reaches
+/// a remote, which `gix` does not transport), and the ceiling that child is armed
+/// with has to be the number the outer wait counts down from — [`GIT_TIMEOUT`],
+/// declared here and read by [`execute_git_push_with`] alike.
+impl Tool for GitPush {
+    type Args = GitPushArgs;
+    type Return = String;
+    type Error = ToolExecError;
+
+    fn name(&self) -> &'static str {
+        "git_push"
+    }
+
+    fn group(&self) -> &'static str {
+        "git"
+    }
+
+    fn budget(&self, _args_json: &str) -> Option<Duration> {
+        // Generous on purpose: the budget bounds a WEDGED invocation (a
+        // credential prompt, an index lock, a dead remote), not a slow but
+        // progressing one. The model has no argument that can move it.
+        Some(GIT_TIMEOUT)
+    }
+
+    fn description(&self) -> &'static str {
+        "Push to a Git remote branch."
+    }
+
+    fn describe_invocation(&self, args: &Self::Args) -> String {
+        describe_git_push_invocation(args)
+    }
+
+    fn return_string(ret: &Self::Return) -> String {
+        ret.clone()
+    }
+
+    fn execute(
+        &self,
+        args: Self::Args,
+        _x_credentials: Option<&crate::tools::ServiceCredential>,
+        working_dir: Option<&std::path::Path>,
+        ctx: Option<&ToolContext>,
+    ) -> Result<Self::Return, Self::Error> {
+        execute_git_push_with(&args, working_dir, ctx).map_err(Into::into)
+    }
+}
 
 /// What a stripped userinfo is replaced with.
 const REDACTED_USERINFO: &str = "***";

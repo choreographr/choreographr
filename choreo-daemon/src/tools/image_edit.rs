@@ -25,7 +25,9 @@
 //! so the adapter only ever serializes bounded, known-good bytes.
 
 use super::image::DisplayImageReturn;
-use super::image_common::{finish_provider_image, pick_image_model, resolve_image_provider};
+use super::image_common::{
+    IMAGE_TIMEOUT, finish_provider_image, pick_image_model, resolve_image_provider,
+};
 use super::{PreparedImage, ToolExecError, context::ToolContext};
 use crate::daemon::{ResolvedImage, SessionImageError, SessionImageSelector};
 use choreo_ai_protocols::images::{
@@ -35,6 +37,7 @@ use choreo_keystore::ServiceCredential;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
+use std::time::Duration;
 use tracing::{info, warn};
 
 /// Arguments for `edit_image`.
@@ -167,6 +170,11 @@ impl super::Tool for EditImage {
     }
     fn group(&self) -> &'static str {
         "image"
+    }
+    fn budget(&self, _args_json: &str) -> Option<Duration> {
+        // Same contract as `generate_image`: the provider's own bounded worst
+        // case is the floor, and no argument of this call can move it.
+        Some(IMAGE_TIMEOUT)
     }
     fn description(&self) -> &'static str {
         "Edit an existing image (image-to-image): modify the input image(s) according to a text prompt. Each input is either a local file path or a session reference to an image already in this session (`@last`, `@display:<turn>:<index>`, `@result:<turn>:<call_id>`) — use `@last` to edit the image the user just shared or that a previous generate_image/edit_image produced. Do NOT use to create an image from scratch (use generate_image) or to merely display one (use display_image)."

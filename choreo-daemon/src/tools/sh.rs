@@ -4,8 +4,8 @@ use super::{
     run::RunControl,
     shell_resolver::{self, ResolvedShell},
     shell_util::{
-        format_shell_output, resolve_workdir, run_shell_streaming, shell_run, shell_run_direct,
-        spawn_with_watchdog,
+        format_shell_output, resolve_workdir, run_shell_streaming, shell_budget, shell_run,
+        shell_run_direct, spawn_with_watchdog,
     },
 };
 use choreo_keystore::ServiceCredential;
@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// Arguments for the `sh` tool ([`execute_sh_tool`]).
 ///
@@ -49,6 +50,24 @@ impl Sh {
     }
 }
 
+#[cfg(test)]
+impl Sh {
+    /// A synthetic resolved shell, so a unit test can ask the tool what budget it
+    /// declares without depending on a POSIX shell being installed on the host:
+    /// the answer comes from the call's arguments alone.
+    pub(crate) fn for_test() -> Sh {
+        Sh {
+            shell: ResolvedShell {
+                program: std::path::PathBuf::from("/bin/sh"),
+                argv0: None,
+                kind: shell_resolver::ShellKind::Dash,
+                version: None,
+                description: "synthetic POSIX shell".to_string(),
+            },
+        }
+    }
+}
+
 impl Tool for Sh {
     type Args = ShArgs;
     type Return = String;
@@ -70,6 +89,10 @@ impl Tool for Sh {
 
     fn supports_streaming_output() -> bool {
         true
+    }
+
+    fn budget(&self, args_json: &str) -> Option<Duration> {
+        Some(shell_budget(args_json))
     }
 
     fn describe_invocation(&self, args: &Self::Args) -> String {

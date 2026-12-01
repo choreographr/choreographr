@@ -26,7 +26,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tracing::{debug, warn};
 
 use choreo_ai_protocols::ChatToolCall;
@@ -40,9 +40,9 @@ use crate::cache_warm::WarmHandle;
 use crate::providers::InferenceProvider;
 use crate::reasoning::chains_via_response_id;
 use crate::sessions::{AssistantResponse, RequestContext, SessionCommand, SessionState};
-use crate::tools::ToolRegistry;
 use crate::tools::context::ToolContextSeed;
 use crate::tools::tool_call_is_unrunnable;
+use crate::tools::{DEFAULT_TOOL_BUDGET, ToolRegistry};
 
 use super::recovery::{
     RecoveryBudget, RecoveryOutcome, TRUNCATION_MIXED_RECOVERY_INSTRUCTION, TRUNCATION_RECOVERY,
@@ -52,10 +52,10 @@ use super::recovery::{
 use super::{
     CallInfo, ExecuteToolParams, PendingConfigChange, SpawnToolArgs, ToolCompletionParams,
     ToolHandle, accumulate_token_usage, apply_pending_config_change, broadcast_token_usage,
-    broadcast_turn_appended, concurrent_tool_status_label, determine_tool_timeout,
-    execute_tool_with_timeout, is_cancelled_once, is_session_config_tool, missing_calls,
-    panic_tool_handle, pending_config_change, persist_turn_checkpoint, record_tool_completion,
-    spawn_single_tool, tool_budget,
+    broadcast_turn_appended, concurrent_tool_status_label, execute_tool_with_timeout,
+    is_cancelled_once, is_session_config_tool, missing_calls, outer_deadline, panic_tool_handle,
+    pending_config_change, persist_turn_checkpoint, record_tool_completion, resolve_tool_budget,
+    spawn_single_tool,
 };
 
 /// Whether a provider's catalog protocol is the Anthropic Messages wire
@@ -203,7 +203,7 @@ pub(crate) fn handle_tool_use_turn(
     // (`max_turns == 0`) loop would never stop — so such a call is
     // dropped here, before anything downstream can see it. Keeping
     // only the runnable subset also means `is_session_config_tool`,
-    // `determine_tool_timeout`, `describe_invocation` and the
+    // `resolve_tool_budget`, `describe_invocation` and the
     // registry never receive one.
     let (mut runnable_calls, unnamed_calls): (Vec<ChatToolCall>, Vec<ChatToolCall>) = tool_calls
         .into_iter()
@@ -515,8 +515,21 @@ pub(crate) fn handle_tool_use_turn(
             warn!(%stream_id, call_id = %tool_call.id, error = %e, "failed to broadcast ToolCallStarted");
         }
 
-        let tool_timeout = determine_tool_timeout(&tool_call.name, &tool_call.arguments_json)
-            .unwrap_or(Duration::from_secs(60));
+        // One budget resolution per call, two readers: the outer wait gets it
+        // plus the teardown grace, and the tool's own context gets the budget
+        // itself so every child it spawns is armed from the same number. It is
+        // resolved against the live snapshot the serial dispatcher below loads,
+        // so the budget and the tool it dispatches to come from one registry.
+        let budget = resolve_tool_budget(
+            &ctx.tool_registry.load_full(),
+            &session.project_tools,
+            &tool_call.name,
+            &tool_call.arguments_json,
+        );
+        // A session-config tool always has a budget, so the generic fallback is
+        // unreachable today; the wait still needs a number if one ever declares
+        // none, and it is the same guard a budgetless call gets everywhere else.
+        let tool_timeout = outer_deadline(budget).unwrap_or(DEFAULT_TOOL_BUDGET);
 
         if ctx
             .cmd_tx
@@ -553,6 +566,7 @@ pub(crate) fn handle_tool_use_turn(
             tool_call: &tool_call,
             x_credentials: ctx.substrate_credential.as_ref(),
             working_dir: turn_working_dir.as_deref(),
+            budget,
             timeout_dur: tool_timeout,
             stream_id,
             session_id: ctx.session_id,
@@ -691,11 +705,16 @@ pub(crate) fn handle_tool_use_turn(
         // of wait-loop threads that died before delivering.
         let mut call_infos: Vec<CallInfo> = Vec::with_capacity(concurrent.len());
         for tool_call in concurrent {
-            // One table, two readers: the outer wait below gets this call's
-            // budget plus the teardown grace, and the per-call context below
-            // gets the budget itself for the tool's own watchdog.
-            let budget = tool_budget(&tool_call.name, &tool_call.arguments_json);
-            let timeout = determine_tool_timeout(&tool_call.name, &tool_call.arguments_json);
+            // One resolution per call, two readers: the outer wait below gets
+            // this call's budget plus the teardown grace, and the per-call
+            // context below gets the budget itself for the tool's own watchdog.
+            let budget = resolve_tool_budget(
+                &reg,
+                &session_tools,
+                &tool_call.name,
+                &tool_call.arguments_json,
+            );
+            let timeout = outer_deadline(budget);
             let (call_ctx, cancel) = tool_ctx_seed.for_call(budget);
             // Retain this call's flag so the batch cancel arm can set it.
             call_cancel_flags.push(Arc::clone(&call_ctx.cancelled));

@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::tools::ios_bridge::IosToolBridge;
 use std::sync::OnceLock;
@@ -194,16 +195,44 @@ impl From<choreo_content::ContentError> for ToolExecError {
 /// (`SSE_CHANNEL_CAPACITY` in choreo-ai-protocols).
 pub(crate) const STREAMING_CHANNEL_CAPACITY: usize = 64;
 
+/// The generic budget for a tool with no reason to run longer: the guard that
+/// eventually stops a hanging tool instead of pinning its worker forever.
+///
+/// Like every tool budget it is a ceiling for the whole CALL, not one allowance
+/// per child.
+///
+/// It is [`Tool::budget`]'s default, so a tool that declares nothing runs under
+/// it, and it is also what the dispatcher answers for a call it cannot attribute
+/// to a registered tool's declaration — a project MCP server's tool (which is
+/// never the daemon's to budget) or a name nothing can run.
+pub(crate) const DEFAULT_TOOL_BUDGET: Duration = Duration::from_secs(60);
+
+/// What one name resolves to when the dispatcher asks a registry how long its call
+/// may run.
+///
+/// Three cases, and all three are answers the dispatcher acts on: a name nothing
+/// registered (the call will be refused before it is dispatched), a registered tool
+/// that runs unbounded (a sub-session's own agent loop), and a registered tool under
+/// a wall-clock ceiling. An `Option<Duration>` would collapse the first two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolBudget {
+    /// No tool of that name is registered.
+    Unregistered,
+    /// Registered, and runs without a wall-clock ceiling.
+    Unbounded,
+    /// Registered, and may run for this long (the generic guard unless the tool
+    /// declares otherwise).
+    Budgeted(Duration),
+}
+
 /// Default wall-clock budget for a shell-group tool that requests no `timeout`,
 /// in milliseconds.
 ///
-/// The model-facing `timeout` argument (milliseconds) overrides it. The shell
-/// tools reach it through `shell_util::shell_run`, which takes the dispatcher's
-/// resolved budget when a call has one and falls back to this value otherwise;
-/// the dispatcher's own budget table
-/// (`requests::tool_execution::tool_budget`) uses it as the shell default, so the
-/// inner kill and the outer deadline cannot disagree about how long a shell
-/// command may run.
+/// The model-facing `timeout` argument (milliseconds) overrides it. Both halves
+/// of a shell call read it from `shell_util::shell_budget`: the tool's
+/// [`Tool::budget`] declares it to the dispatcher, and `shell_util::shell_run`
+/// arms the command's own watchdog from the same number, so the inner kill and
+/// the outer deadline cannot disagree about how long a command may run.
 pub(crate) const SHELL_DEFAULT_TIMEOUT_MS: u64 = 30_000;
 
 /// Tool arguments for tools that take no parameters.
@@ -472,6 +501,27 @@ pub trait Tool: Send + Sync {
         vec![AllowedCaller::Direct, AllowedCaller::Programmatic]
     }
 
+    /// How long ONE call to this tool may run, or `None` when it runs unbounded.
+    ///
+    /// The dispatcher reads this **before** dispatch (`resolve_tool_budget` is its
+    /// only reader), so this number and the budget the tool itself arms its children
+    /// from are the same number: the outer wait's deadline is this plus the
+    /// dispatcher's `TOOL_TIMEOUT_GRACE` and nothing else.
+    /// `args_json` is the call's raw arguments, for a tool whose budget the model
+    /// can request (the shell group's `timeout`, in milliseconds).
+    ///
+    /// The default is the generic `DEFAULT_TOOL_BUDGET`, the guard that eventually
+    /// stops a hanging tool instead of pinning its worker forever.
+    ///
+    /// A tool declares its own budget only when the generic guard is wrong for it —
+    /// a call whose length is the model's to choose, a provider round-trip that is
+    /// slow by contract, or a child process that reaches the network. A sub-session
+    /// declares `None`: its own agent loop may need many turns across many LLM
+    /// calls, so no wall-clock ceiling is honest.
+    fn budget(&self, _args_json: &str) -> Option<Duration> {
+        Some(DEFAULT_TOOL_BUDGET)
+    }
+
     /// Describe the invocation in human-readable form for logging/presentation.
     fn describe_invocation(&self, args: &Self::Args) -> String;
 
@@ -582,6 +632,13 @@ pub trait ToolDyn: Send + Sync {
     /// Delegates to [`Tool::allowed_callers`] via the blanket impl.
     fn allowed_callers(&self) -> Vec<AllowedCaller>;
 
+    /// Delegates to [`Tool::budget`] via the blanket impl. The default keeps a
+    /// dynamically registered tool (an MCP server's) on the generic guard: a tool
+    /// the session brought declares no budget of its own.
+    fn budget_json(&self, _args_json: &str) -> Option<Duration> {
+        Some(DEFAULT_TOOL_BUDGET)
+    }
+
     /// Human-readable invocation description from JSON args. Delegates to
     /// [`Tool::describe_invocation`] via the blanket impl, falling back to the
     /// static [`Tool::description`] when the args fail to parse.
@@ -656,6 +713,10 @@ impl<T: Tool + 'static> ToolDyn for T {
     }
     fn allowed_callers(&self) -> Vec<AllowedCaller> {
         Tool::allowed_callers(self)
+    }
+
+    fn budget_json(&self, args_json: &str) -> Option<Duration> {
+        self.budget(args_json)
     }
 
     fn describe_invocation_json(&self, args_json: &str) -> String {
@@ -1212,6 +1273,22 @@ impl ToolRegistry {
         self.tools
             .get(name)
             .map(|t| t.describe_invocation_json(args_json))
+    }
+
+    /// The budget the registered tool declares for one call, or [`ToolBudget::Unregistered`]
+    /// when no tool of that name is registered.
+    ///
+    /// A dynamically registered tool (an MCP server's) answers through
+    /// [`ToolDyn::budget_json`]'s default, so it stays on the generic guard: the
+    /// daemon does not budget a tool it did not declare.
+    #[must_use]
+    pub(crate) fn budget(&self, name: &str, args_json: &str) -> ToolBudget {
+        self.tools
+            .get(name)
+            .map_or(ToolBudget::Unregistered, |tool| {
+                tool.budget_json(args_json)
+                    .map_or(ToolBudget::Unbounded, ToolBudget::Budgeted)
+            })
     }
 
     /// Postcard binary dispatch (VM path).
@@ -1826,6 +1903,55 @@ mod tests {
         assert_eq!(callers.len(), 2);
         assert!(callers.contains(&AllowedCaller::Direct));
         assert!(callers.contains(&AllowedCaller::Programmatic));
+    }
+
+    #[test]
+    fn a_tool_that_declares_no_budget_gets_the_generic_guard() {
+        // The trait default, the number the dispatcher turns into the outer wait
+        // (budget + teardown grace). A tool has to opt out of it deliberately.
+        let tool = DefaultTool;
+        assert_eq!(Tool::budget(&tool, "{}"), Some(DEFAULT_TOOL_BUDGET));
+        // Arguments are the tool's to read; a tool that ignores them answers the
+        // same for any call, malformed JSON included.
+        assert_eq!(Tool::budget(&tool, "oops"), Some(DEFAULT_TOOL_BUDGET));
+    }
+
+    #[test]
+    fn a_dynamically_registered_tool_stays_on_the_generic_guard() {
+        // An MCP server's tool arrives as a `dyn ToolDyn`, so it can only answer
+        // through the trait's default method — the daemon never budgets a tool it
+        // did not declare.
+        let mut registry = ToolRegistry::new();
+        let mcp_tool: Box<dyn ToolDyn> = Box::new(DefaultTool);
+        registry.register_dynamic("mcp_probe".to_string(), "mcp/test", mcp_tool);
+        assert_eq!(
+            registry.budget("mcp_probe", r#"{"timeout": 999999999}"#),
+            ToolBudget::Budgeted(DEFAULT_TOOL_BUDGET),
+            "a dynamic tool must not inherit a budget from its arguments",
+        );
+    }
+
+    #[test]
+    fn registry_reports_each_tools_own_answer() {
+        let mut registry = ToolRegistry::new();
+        registry.register(DefaultTool);
+
+        // A plain tool inherits the default; a sub-session declares none, which
+        // the dispatcher reads as an unbounded call; an unknown name is
+        // `Unregistered`, distinguishing "no such tool" from "registered and
+        // unbounded".
+        assert_eq!(
+            registry.budget("default_tool", "{}"),
+            ToolBudget::Budgeted(DEFAULT_TOOL_BUDGET),
+        );
+        assert_eq!(
+            registry.budget("spawn_subsession", "{}"),
+            ToolBudget::Unbounded,
+        );
+        assert_eq!(
+            registry.budget("no_such_tool", "{}"),
+            ToolBudget::Unregistered,
+        );
     }
 
     #[test]

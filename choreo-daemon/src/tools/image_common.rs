@@ -23,6 +23,33 @@ use super::{PreparedImage, ToolExecError, context::ToolContext, truncate_tool_ou
 use crate::providers::ImageProviderHandle;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use choreo_ai_protocols::images::{ImageGenerationResult, OutputFormat};
+use std::time::Duration;
+
+/// Headroom added on top of the image adapters' computed worst case when
+/// deriving the image tools' budget: covers the inter-attempt retry backoffs
+/// (the shared agent's short initial backoff) and the small per-attempt
+/// setup/teardown costs that sit outside the bounded attempt deadlines
+/// themselves.
+const IMAGE_TIMEOUT_HEADROOM_SECS: u64 = 60;
+
+/// How long one `generate_image`/`edit_image` call may run, and what both tools
+/// declare to the dispatcher as their [`budget`](super::Tool::budget): (POST
+/// attempts + URL-download attempts) × the adapters' per-attempt deadline, plus
+/// headroom for the inter-attempt backoffs.
+///
+/// Image generation is slow BY PROVIDER CONTRACT, not slow because the process
+/// is stuck: the adapters own a bounded worst case that the generic 60 s guard
+/// cannot cover without discarding a PAID-for request. The floor is derived from
+/// the shared adapter constants (choreo-ai-protocols) so the daemon's budget can
+/// never fall behind the adapters' retry policy — raising an adapter's attempts
+/// or deadline raises this floor automatically instead of silently turning a
+/// completed generation into an outer timeout.
+pub(crate) const IMAGE_TIMEOUT: Duration = Duration::from_secs(
+    (choreo_ai_protocols::images::IMAGE_MAX_ATTEMPTS as u64
+        + choreo_ai_protocols::images::IMAGE_DOWNLOAD_ATTEMPTS as u64)
+        * choreo_ai_protocols::images::IMAGE_TOTAL_TIMEOUT_SECS
+        + IMAGE_TIMEOUT_HEADROOM_SECS,
+);
 
 /// Map the requested output format to the MIME type the returned bytes are
 /// decoded with. Several adapters ignore `output_format` (Google's and xAI's
@@ -230,6 +257,7 @@ pub(crate) fn sample_png_b64() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{DEFAULT_TOOL_BUDGET, Tool};
 
     fn candidates(list: &[&str]) -> Vec<String> {
         list.iter().map(std::string::ToString::to_string).collect()
@@ -303,6 +331,52 @@ mod tests {
         assert_eq!(output_format_mime(OutputFormat::Png), "image/png");
         assert_eq!(output_format_mime(OutputFormat::Jpeg), "image/jpeg");
         assert_eq!(output_format_mime(OutputFormat::Webp), "image/webp");
+    }
+
+    #[test]
+    fn both_image_tools_declare_the_derived_provider_floor() {
+        // The budget is DERIVED from the shared adapter constants plus the
+        // headroom, not pinned to a literal, so it always covers the adapters'
+        // configured worst case. Asserted against the same computation: an
+        // adapter that raises its attempts or deadline raises this floor with it.
+        let adapter_worst_case = u64::from(
+            choreo_ai_protocols::images::IMAGE_MAX_ATTEMPTS
+                + choreo_ai_protocols::images::IMAGE_DOWNLOAD_ATTEMPTS,
+        ) * choreo_ai_protocols::images::IMAGE_TOTAL_TIMEOUT_SECS;
+        let derived = Duration::from_secs(adapter_worst_case + IMAGE_TIMEOUT_HEADROOM_SECS);
+        assert_eq!(IMAGE_TIMEOUT, derived);
+
+        for (name, declared) in [
+            (
+                "generate_image",
+                Tool::budget(&super::super::image_gen::GenerateImage::new(), "{}"),
+            ),
+            (
+                "edit_image",
+                Tool::budget(&super::super::image_edit::EditImage::new(), "{}"),
+            ),
+        ] {
+            assert_eq!(
+                declared,
+                Some(derived),
+                "{name} must run under the derived provider floor",
+            );
+        }
+        // A stray `timeout` cannot move it: the model has no such argument on
+        // these tools, and their budget ignores the call's JSON entirely.
+        assert_eq!(
+            Tool::budget(
+                &super::super::image_gen::GenerateImage::new(),
+                r#"{"timeout": 999999999}"#,
+            ),
+            Some(derived),
+        );
+        // Only the two provider-backed tools inherit the floor; the in-process
+        // `display_image` keeps the generic guard.
+        assert_eq!(
+            Tool::budget(&super::super::image::DisplayImage::new(), "{}"),
+            Some(DEFAULT_TOOL_BUDGET),
+        );
     }
 
     #[test]

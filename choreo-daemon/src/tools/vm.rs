@@ -711,8 +711,10 @@ fn build_boilerplate() -> String {
 ///
 /// A guest build is a single `rustc` invocation plus the linker it spawns, so a
 /// minute is generous headroom for a real build while still bounding one that is
-/// wedged rather than working. The dispatcher's budget table reads this constant
-/// for `run_riscv`, so the outer wait and this build's deadline cannot disagree.
+/// wedged rather than working. [`RunRiscV`] declares it to the dispatcher as its
+/// [`budget`](crate::tools::Tool::budget) and the call's run control is resolved
+/// from the same number, so the outer wait and this build's deadline cannot
+/// disagree.
 pub(crate) const VM_COMPILE_BUDGET: Duration = Duration::from_secs(60);
 
 /// How long the `rustc +stable --version` probe may run before it is killed:
@@ -1647,6 +1649,13 @@ impl Tool for RunRiscV {
         true
     }
 
+    fn budget(&self, _args_json: &str) -> Option<Duration> {
+        // The call's budget covers the whole compile sequence (`rustfmt`, the
+        // toolchain probe, then the build), and each step is armed with what the
+        // previous ones left of it. The model has no argument that can move it.
+        Some(VM_COMPILE_BUDGET)
+    }
+
     fn describe_invocation(&self, args: &Self::Args) -> String {
         match (&args.source, &args.program, &args.program_path) {
             (Some(source), None, None) => {
@@ -1792,6 +1801,25 @@ pub fn execute_run_riscv_tool(
 mod tests {
     use super::*;
     use choreo_sanitize::TRUNCATION_SUFFIX;
+
+    #[test]
+    fn run_riscv_declares_the_guest_compile_budget() {
+        // The tool builds a guest with a real `rustc` invocation, so the budget it
+        // dispatches with IS that child's deadline. Naming the tool's own constant
+        // here is what keeps the outer wait and the compiler from disagreeing.
+        let tool = RunRiscV::new(std::sync::Weak::new());
+        assert_eq!(
+            Tool::budget(&tool, "{}"),
+            Some(VM_COMPILE_BUDGET),
+            "run_riscv must run under the guest-compile budget",
+        );
+        // A stray `timeout` argument cannot move it: only the shell group's schema
+        // carries one.
+        assert_eq!(
+            Tool::budget(&tool, r#"{"timeout": 1000}"#),
+            Some(VM_COMPILE_BUDGET),
+        );
+    }
 
     #[test]
     fn build_boilerplate_includes_allocator() {

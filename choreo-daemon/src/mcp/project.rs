@@ -58,10 +58,13 @@ impl ProjectToolSet {
     /// Build a set from a session's collected overlay tools, indexing every
     /// tool by name for O(1) lookup. The `Vec` keeps registration order for
     /// `definitions`; the index is derived from it so the two cannot drift.
-    /// Gated with the resolution methods that call it (only the `mcp` feature
-    /// builds a non-empty set).
-    #[cfg(feature = "mcp")]
-    pub(super) fn new(tools: Vec<Box<dyn ToolDyn>>, groups: HashSet<String>) -> Self {
+    ///
+    /// Gated with the resolution methods that call it: only the `mcp` feature
+    /// builds a non-empty set in production, and only a test needs one without a
+    /// server behind it — to give the budget resolver a name a session tool
+    /// shadows.
+    #[cfg(any(feature = "mcp", test))]
+    pub(crate) fn new(tools: Vec<Box<dyn ToolDyn>>, groups: HashSet<String>) -> Self {
         let index: HashMap<String, usize> = tools
             .iter()
             .enumerate()

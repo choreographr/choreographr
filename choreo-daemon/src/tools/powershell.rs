@@ -3,8 +3,8 @@ use super::{
     context::ToolContext,
     run::RunControl,
     shell_util::{
-        format_shell_output, resolve_workdir, run_shell_streaming, shell_run, shell_run_direct,
-        spawn_with_watchdog,
+        format_shell_output, resolve_workdir, run_shell_streaming, shell_budget, shell_run,
+        shell_run_direct, spawn_with_watchdog,
     },
 };
 use base64::Engine as _;
@@ -13,6 +13,7 @@ use crossbeam_channel;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
+use std::time::Duration;
 
 /// Which PowerShell binary to spawn. `powershell` is Windows PowerShell 5.1
 /// (ships with every Windows 10/11 install, so it is the always-present
@@ -95,6 +96,10 @@ impl Tool for PowerShell {
 
     fn supports_streaming_output() -> bool {
         true
+    }
+
+    fn budget(&self, args_json: &str) -> Option<Duration> {
+        Some(shell_budget(args_json))
     }
 
     fn describe_invocation(&self, args: &Self::Args) -> String {

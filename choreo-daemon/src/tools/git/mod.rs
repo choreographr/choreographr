@@ -133,9 +133,11 @@ pub(crate) fn append_command_output(out: &mut String, label: &str, content: &str
 /// Large on purpose: a fetch or push over a slow link is exactly the case the
 /// ceiling exists for, while the budget's real job — bounding a command that is
 /// wedged rather than progressing (a credential prompt, an index lock, a dead
-/// remote) — is served just as well at ten minutes as at one. The dispatcher's
-/// budget table reads this constant for `git_push`, so the outer wait and the
-/// invocation's own deadline cannot disagree about it.
+/// remote) — is served just as well at ten minutes as at one. [`GitPush`]
+/// declares it to the dispatcher as its
+/// [`budget`](super::Tool::budget) and [`execute_git_push_with`] arms the
+/// invocation from the same number, so the outer wait and the child's deadline
+/// cannot disagree about it.
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How long a cancelled `git` invocation's process group gets between `SIGTERM`
@@ -491,6 +493,42 @@ pub(crate) fn worktree_summary_code(
 mod tests {
     use super::*;
     use crate::tools::child::Stop;
+    use crate::tools::{DEFAULT_TOOL_BUDGET, Tool};
+
+    #[test]
+    fn only_git_push_declares_a_budget_and_it_is_the_git_ceiling() {
+        // `git_push` is the only tool in the group that spawns a child (the rest
+        // are in-process `gix` calls with nothing to bound), so it is the only one
+        // that declares a budget: the same constant `execute_git_push_with` arms
+        // the invocation from, which is what keeps the outer wait and the child's
+        // deadline equal.
+        assert_eq!(
+            Tool::budget(&GitPush, "{}"),
+            Some(GIT_TIMEOUT),
+            "git_push must run under the git ceiling",
+        );
+        // A stray `timeout` argument cannot raise it: no git tool's schema
+        // carries one, and `GitPush` ignores the call's JSON entirely.
+        assert_eq!(
+            Tool::budget(&GitPush, r#"{"timeout": 999999999}"#),
+            Some(GIT_TIMEOUT),
+        );
+        // The in-process tools keep the generic guard.
+        for (name, declared) in [
+            ("git_add", Tool::budget(&GitAdd, "{}")),
+            ("git_commit", Tool::budget(&GitCommit, "{}")),
+            ("git_diff", Tool::budget(&GitDiff, "{}")),
+            ("git_log", Tool::budget(&GitLog, "{}")),
+            ("git_show", Tool::budget(&GitShow, "{}")),
+            ("git_status", Tool::budget(&GitStatus, "{}")),
+        ] {
+            assert_eq!(
+                declared,
+                Some(DEFAULT_TOOL_BUDGET),
+                "{name} must keep the generic budget",
+            );
+        }
+    }
 
     /// Create a temporary git repository with a subdirectory at `sub_path`
     /// relative to the repo root, and return the tempdir, subdirectory path,
@@ -678,8 +716,8 @@ mod tests {
     #[test]
     fn a_direct_push_runs_under_the_git_budget_and_cannot_be_cancelled() {
         // No dispatcher behind the call: the tool's own constant is the budget
-        // (the same number the budget table dispatches for `git_push`), and
-        // there is no signal to fire.
+        // (the number `GitPush` declares to the dispatcher), and there is no
+        // signal to fire.
         let run = RunControl::direct(GIT_TIMEOUT);
         assert_eq!(run.budget(), Duration::from_secs(600));
         assert_eq!(run.budget(), GIT_TIMEOUT);

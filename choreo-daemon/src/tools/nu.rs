@@ -3,8 +3,8 @@ use super::{
     context::ToolContext,
     run::RunControl,
     shell_util::{
-        format_shell_output, resolve_workdir, run_shell_streaming, shell_run, shell_run_direct,
-        spawn_with_watchdog,
+        format_shell_output, resolve_workdir, run_shell_streaming, shell_budget, shell_run,
+        shell_run_direct, spawn_with_watchdog,
     },
 };
 use choreo_keystore::ServiceCredential;
@@ -12,6 +12,7 @@ use crossbeam_channel;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
+use std::time::Duration;
 
 /// Arguments for the `nushell` tool ([`execute_nu_tool`]).
 ///
@@ -48,6 +49,10 @@ impl Tool for NuShell {
 
     fn supports_streaming_output() -> bool {
         true
+    }
+
+    fn budget(&self, args_json: &str) -> Option<Duration> {
+        Some(shell_budget(args_json))
     }
 
     fn describe_invocation(&self, args: &Self::Args) -> String {

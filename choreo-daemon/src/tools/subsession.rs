@@ -16,6 +16,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use std::path::Path;
 use std::sync::mpsc;
+use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
 /// Arguments for `spawn_subsession`.
@@ -45,6 +46,13 @@ impl Tool for SpawnSubsession {
 
     fn group(&self) -> &'static str {
         "core"
+    }
+
+    fn budget(&self, _args_json: &str) -> Option<Duration> {
+        // A sub-session runs its own agent loop, which may need many turns across
+        // many LLM calls: no wall-clock budget is honest for it, so the call runs
+        // unbounded (its children are bounded by their own tools' budgets).
+        None
     }
 
     fn description(&self) -> &'static str {
@@ -210,6 +218,17 @@ impl Tool for SpawnSubsession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_tool_declares_no_budget() {
+        // A sub-session is its own agent loop: it may legitimately run for many
+        // turns and many LLM calls, so the dispatcher must wait for it unbounded
+        // rather than stop a child that is making progress. `None` is that answer.
+        assert_eq!(Tool::budget(&SpawnSubsession, "{}"), None);
+        // The declared budget cannot be raised by an argument either — there is
+        // nothing to raise.
+        assert_eq!(Tool::budget(&SpawnSubsession, r#"{"timeout": 1000}"#), None,);
+    }
 
     #[test]
     fn description_states_the_child_starts_without_conversation_history() {
