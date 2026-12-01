@@ -306,7 +306,7 @@ pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), ToolExec
     let started = Instant::now();
     let mut child = cmd.spawn()?;
     #[cfg(unix)]
-    let isolation = Isolation::unix(&mut child);
+    let isolation = Isolation::unix(&child);
     #[cfg(windows)]
     let isolation = Isolation::windows(&mut child)?;
     // The spawn log carries the pid and the budget only: never the program, the
@@ -550,27 +550,44 @@ impl Reaper {
         let (exited_tx, exited) = crossbeam_channel::bounded(1);
         let (release, release_rx) = crossbeam_channel::bounded(1);
         let (status_tx, status) = crossbeam_channel::bounded(1);
-        std::thread::spawn(move || {
-            // Phase 1: block until the child has terminated. Where the platform
-            // can, this leaves the child waitable instead of reaping it, so the
-            // leader's pid — and with it the process-group id the escalation
-            // signals — is still allocated.
-            let exit = await_child_exit(pid, &mut child);
-            if let Err(error) = exit {
-                // The wait itself failed, so the child's state is unknown: report
-                // it as a failed wait (the watcher treats that as "not a stop")
-                // and leave the exit notice unsent.
-                let _ = status_tx.send(Err(error));
-                return;
-            }
-            let _ = exited_tx.send(());
-            // Phase 2: hold the child in its waitable state until this side is
-            // done with the tree. The notice above is already delivered, so the
-            // send below is the last thing this thread does — the status channel
-            // disconnecting is how a missing result becomes visible.
-            let _ = release_rx.recv();
-            let _ = status_tx.send(child.wait());
-        });
+        // A named thread, so a daemon found blocked in a child wait is legible in
+        // a thread dump rather than one anonymous `unnamed` entry among many.
+        //
+        // A spawn the OS refuses must not panic the daemon here: the closure is
+        // dropped instead, which drops both senders, so the exit-notice channel
+        // disconnects and `await_wake` reports `Wake::ReaperDied` — the run then
+        // returns a failed wait rather than hanging on a child nothing is
+        // watching.
+        let spawned = std::thread::Builder::new()
+            .name("tool-child-reaper".to_string())
+            .spawn(move || {
+                // Phase 1: block until the child has terminated. Where the platform
+                // can, this leaves the child waitable instead of reaping it, so the
+                // leader's pid — and with it the process-group id the escalation
+                // signals — is still allocated.
+                let exit = await_child_exit(pid, &mut child);
+                if let Err(error) = exit {
+                    // The wait itself failed, so the child's state is unknown: report
+                    // it as a failed wait (the watcher treats that as "not a stop")
+                    // and leave the exit notice unsent.
+                    let _ = status_tx.send(Err(error));
+                    return;
+                }
+                let _ = exited_tx.send(());
+                // Phase 2: hold the child in its waitable state until this side is
+                // done with the tree. The notice above is already delivered, so the
+                // send below is the last thing this thread does — the status channel
+                // disconnecting is how a missing result becomes visible.
+                let _ = release_rx.recv();
+                let _ = status_tx.send(child.wait());
+            });
+        if let Err(error) = spawned {
+            warn!(
+                pid,
+                error = %error,
+                "could not start the child reaper thread; reporting a failed wait"
+            );
+        }
         Self {
             exited,
             release,
@@ -619,7 +636,7 @@ impl Reaper {
     /// signalable while the notice is all the caller has learned, which is the
     /// whole point of the escalation ([`stop_tree`]). An already-consumed notice
     /// answers `true` without waiting at all.
-    pub(super) fn wait_within(&mut self, limit: Duration) -> bool {
+    pub(crate) fn wait_within(&mut self, limit: Duration) -> bool {
         if self.exited_now() {
             return true;
         }

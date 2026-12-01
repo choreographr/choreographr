@@ -44,11 +44,10 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 #[cfg(unix)]
 use tracing::debug;
-// `warn` fires only from the pidfd branch and `trace` only from `open_pidfd`, so
-// both are Linux-only; gating the imports keeps every other target's build
-// warning-free.
+// `trace` fires only from `open_pidfd`, so it is Linux-only; gating the import
+// keeps every other target's build warning-free.
 #[cfg(target_os = "linux")]
-use tracing::{trace, warn};
+use tracing::trace;
 
 /// A raw pid as rustix's `Pid`, the conversion every process-control call here
 /// needs.
@@ -310,11 +309,17 @@ pub fn signal_child_tree(
                 return false;
             }
             Err(e) => {
-                // Non-ESRCH failure: don't give up on the stop. Fall through to
-                // the leader-checked killpg below; the pidfd still pins the
-                // identity, so the PID-based signal cannot be redirected at a
-                // recycled process.
-                warn!(
+                // Non-ESRCH failure: don't give up on the stop. The cases that
+                // reach here are mundane, not alarming: a kernel refusing a
+                // signal to a task that is already exiting answers EINVAL (a
+                // normal sub-millisecond race with the child's own exit), and
+                // EPERM or ENOSYS (a seccomp policy hiding the syscall) are the
+                // other shapes. Whatever the errno, the fallback below is safe:
+                // it is leader-checked, and the pidfd still pins the identity,
+                // so the PID-based signal cannot be redirected at a recycled
+                // process. Debug rather than warn, following `open_pidfd`'s
+                // treatment of its own expected-unavailable path.
+                debug!(
                     pid = pid.as_raw_pid(),
                     error = %e,
                     "pidfd_send_signal failed; falling back to leader-checked killpg"
@@ -545,7 +550,7 @@ pub(super) struct Isolation {
 impl Isolation {
     /// Unix: pin the child's identity with a pidfd when the kernel has one.
     #[cfg(unix)]
-    pub(super) fn unix(child: &mut Child) -> Self {
+    pub(super) fn unix(child: &Child) -> Self {
         let pid = child.id();
         Self {
             pid,

@@ -38,11 +38,20 @@ use choreo_proto::{
 
 /// Extra time added on top of a tool call's budget to form the outer wait's
 /// deadline: the call's own deadline stops its children at exactly the budget,
-/// and the grace covers killing the (possibly deep) process tree that step had
-/// running, draining buffered output, and serializing the result. It is a
-/// per-CALL allowance of teardown time, not one per child: a call that runs
-/// several children in sequence kills at most the one that was running when the
-/// deadline expired.
+/// and the grace covers the **ordinary** teardown of the step that was running —
+/// the kill, the pipe drains, and serializing the result. It is a per-CALL
+/// allowance of teardown time, not one per child: a call that runs several
+/// children in sequence kills at most the one that was running when the deadline
+/// expired.
+///
+/// It is deliberately **not** the worst case. A surviving grandchild still
+/// holding a pipe write-end, or a stalled subscriber blocking the stream merger,
+/// can send a teardown past this deadline and into the drain detach graces. Those
+/// graces bound the *tool thread*, which still has to finish its own teardown and
+/// release what it holds; they are not budget the transcript waits for, because
+/// the outer wait synthesizes its own stop message when this deadline expires and
+/// discards whatever the tool produces afterwards. Letting the transcript wait out
+/// the graces would only delay the user.
 pub(crate) const TOOL_TIMEOUT_GRACE: Duration = Duration::from_secs(5);
 
 use std::collections::HashSet;
