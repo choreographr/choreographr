@@ -10,12 +10,12 @@
 //! and then format the output; nothing in this module spawns, signals, or drains
 //! a child itself.
 //!
-//! `ShellRun` carries the two numbers a shell call runs under — its budget and
-//! its cancel signal — resolved once per call from the tool's context
-//! ([`context::ToolContext`](super::context::ToolContext)), so all five shell
-//! tools (buffered and streaming) agree on both. The policy is the same
-//! everywhere: `SIGTERM` with a one-second grace on a cancel, `SIGKILL` at once
-//! on an expired deadline.
+//! `shell_run` resolves the one thing the shell group adds to a call's run
+//! control: the model's own `timeout` argument, defaulted here, so all five
+//! shell tools (buffered and streaming) agree on what "no timeout" means. The
+//! budget and the cancel signal themselves come from the crate's one run control
+//! (`tools::run::RunControl`). The policy is the same everywhere: `SIGTERM` with
+//! a one-second grace on a cancel, `SIGKILL` at once on an expired deadline.
 //!
 //! [`RecordFraming`] is the bridge between the two halves: it is derived from the
 //! *shell record's* own framing (`$ {cmd}` header, exit-code footer, truncation
@@ -23,13 +23,14 @@
 //! exactly the bytes the record will add.
 
 use super::cancel::CancelSignal;
-use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, clamp_to_remaining, run_child};
+use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
 // Re-exported so `tools::shell_util::RecordFraming` resolves: the newtype belongs
 // to the spawn primitive (it is a field of [`SpawnSpec`]), but the value the shell
 // group reserves is derived from its own record format, which is this module's
 // concern.
 pub use super::child::RecordFraming;
 use super::context::ToolContext;
+use super::run::RunControl;
 use super::{SHELL_DEFAULT_TIMEOUT_MS, ToolExecError, finish_tool_output_sanitized};
 use choreo_sanitize::TRUNCATION_SUFFIX;
 use crossbeam_channel;
@@ -49,72 +50,29 @@ use std::{
 /// nothing left to be polite about.
 const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
 
-/// How one shell call runs: the budget its watchdog arms from, and the call's
-/// cancel signal.
+/// The run control for one shell call: the dispatcher's budget when a context is
+/// present, else the model's own `timeout` argument, defaulted to
+/// [`SHELL_DEFAULT_TIMEOUT_MS`].
 ///
-/// Both are resolved once per call from the [`ToolContext`], so the five shell
-/// tools cannot drift on either. The dispatcher's budget is authoritative when a
-/// context is present: it was derived from the same model-facing `timeout`
-/// argument (see `requests::tool_execution::tool_budget`), so the dispatcher's
-/// outer wait and the tool's own watchdog read one number. It is the *call's*
-/// budget, though, so the child is armed with the smaller of it and the time the
-/// call has left (see [`clamp_to_remaining`]) — a shell step inside a multi-step
-/// call cannot spend a budget the call has already used. A direct call with no
-/// dispatcher behind it — the `execute_*_tool` convenience entry points, tests —
-/// falls back to that argument, and to the shared shell default when it is
-/// absent.
-///
-/// A plain pair of `Copy` values — a budget and a borrowed signal — so it can be
-/// handed to each helper without threading two parameters through every
-/// signature.
-#[derive(Clone, Copy)]
-pub(crate) struct ShellRun<'a> {
-    /// How long the child may run before its deadline kill.
-    pub(crate) budget: Duration,
-    /// The call's cancel signal, borrowed from its context. `None` for direct
-    /// and test calls, which nothing can cancel.
-    pub(crate) cancel: Option<&'a CancelSignal>,
+/// The single place the shell group's argument defaulting lives, so the five
+/// shell tools cannot disagree about it. The budget is the CALL's — a dispatched
+/// one comes from the dispatcher's budget table, which derived it from the same
+/// `timeout` argument — and the guard against a shell step outliving its call is
+/// [`RunControl::from_context`]'s ([`super::run`]).
+pub(crate) fn shell_run(ctx: Option<&ToolContext>, timeout_ms: Option<u64>) -> RunControl<'_> {
+    RunControl::from_context(ctx, shell_budget(timeout_ms))
 }
 
-impl<'a> ShellRun<'a> {
-    /// Resolve a dispatched call's budget and signal from its context.
-    pub(crate) fn from_context(ctx: Option<&'a ToolContext>, timeout_ms: Option<u64>) -> Self {
-        let ceiling = ctx
-            .and_then(|c| c.budget)
-            .unwrap_or_else(|| Self::requested_budget(timeout_ms));
-        Self {
-            budget: clamp_to_remaining(ceiling, ctx.and_then(ToolContext::remaining)),
-            cancel: ctx.and_then(|c| c.cancel.as_ref()),
-        }
-    }
-
-    /// A call with no dispatcher behind it: nothing can cancel it, and its
-    /// budget is the model's own `timeout` argument.
-    pub(crate) fn direct(timeout_ms: Option<u64>) -> Self {
-        Self {
-            budget: Self::requested_budget(timeout_ms),
-            cancel: None,
-        }
-    }
-
-    /// The budget a caller asked for, defaulting to the shared shell budget.
-    fn requested_budget(timeout_ms: Option<u64>) -> Duration {
-        Duration::from_millis(timeout_ms.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS))
-    }
-
-    /// The budget in whole milliseconds — the unit the shell record's timeout
-    /// line is rendered in.
-    pub(crate) fn budget_millis(&self) -> u64 {
-        budget_millis(self.budget)
-    }
+/// The run control for a direct shell call — the `execute_*_tool` convenience
+/// entry points, tests — which has no dispatcher behind it: nothing can cancel
+/// it, and its budget is the model's own `timeout` argument.
+pub(crate) fn shell_run_direct(timeout_ms: Option<u64>) -> RunControl<'static> {
+    RunControl::direct(shell_budget(timeout_ms))
 }
 
-/// The budget in whole milliseconds, saturating rather than truncating.
-///
-/// [`super::child::budget_millis`] is the one conversion: the spawn log and the
-/// shell record must never round the same budget differently.
-fn budget_millis(budget: Duration) -> u64 {
-    super::child::budget_millis(budget)
+/// The budget a shell call asks for, defaulting to the shared shell budget.
+fn shell_budget(timeout_ms: Option<u64>) -> Duration {
+    Duration::from_millis(timeout_ms.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS))
 }
 
 /// Candidate file names PATH lookup would consider for `name`.
@@ -329,7 +287,9 @@ pub fn run_shell_streaming(
     Ok(format_shell_output(
         display_cmd,
         &output,
-        budget_millis(budget),
+        // `child::budget_millis` is the one conversion: the spawn log and the
+        // shell record must never round the same budget differently.
+        super::child::budget_millis(budget),
         stop,
     ))
 }
@@ -396,25 +356,7 @@ pub(crate) fn format_shell_output(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::cancel::cancel_pair;
     use std::os::unix::process::ExitStatusExt;
-    use std::time::Instant;
-
-    /// A `ToolContext` whose database is a throwaway temp file: the shell tools
-    /// read only `budget` and `cancel` from it, so nothing else matters here.
-    fn test_context(budget: Option<Duration>, cancel: Option<CancelSignal>) -> ToolContext {
-        let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded();
-        // Dropped on purpose: no shell path sends on the daemon channel.
-        drop(daemon_rx);
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = std::sync::Arc::new(crate::db::Store::from_db(
-            redb::Database::create(dir.path().join("test.redb")).expect("Database"),
-        ));
-        let mut ctx = ToolContext::new(1, db, daemon_tx);
-        ctx.budget = budget;
-        ctx.cancel = cancel;
-        ctx
-    }
 
     #[test]
     fn executable_candidate_names_unix_is_exact() {
@@ -519,79 +461,27 @@ mod tests {
     }
 
     #[test]
-    fn shell_run_takes_the_budget_and_signal_from_the_context() {
-        // The dispatcher resolved the budget from the same `timeout` argument
-        // and owns the call's cancel pair, so its numbers are authoritative —
-        // the tool must not re-derive either one.
-        let (signal, handle) = cancel_pair();
-        let ctx = test_context(Some(Duration::from_secs(90)), Some(signal));
-        let run = ShellRun::from_context(Some(&ctx), Some(5_000));
-
-        assert_eq!(run.budget, Duration::from_secs(90));
-        assert_eq!(run.budget_millis(), 90_000);
-        let cancel = run.cancel.expect("a dispatched call carries its signal");
-        // The signal is the one the dispatcher's handle fires — not a copy.
-        handle.send();
-        assert_eq!(cancel.receiver().try_recv(), Ok(()));
-    }
-
-    #[test]
-    fn shell_run_without_a_context_uses_the_requested_timeout() {
-        // Direct calls (the `execute_*_tool` entry points, tests) have no
-        // dispatcher: the model's own `timeout` argument is the budget, and
-        // nothing can cancel them.
-        let requested = ShellRun::from_context(None, Some(2_500));
-        assert_eq!(requested.budget, Duration::from_millis(2_500));
-        assert!(requested.cancel.is_none());
-
-        let defaulted = ShellRun::direct(None);
+    fn shell_run_defaults_the_model_timeout_to_the_shared_shell_budget() {
+        // The shell group's only addition to a run control: the model's own
+        // `timeout` argument, and the shared default when it is absent. A direct
+        // call (no dispatcher) can never be cancelled.
         assert_eq!(
-            defaulted.budget,
+            shell_run_direct(Some(2_500)).budget(),
+            Duration::from_millis(2_500)
+        );
+        assert_eq!(
+            shell_run_direct(None).budget(),
             Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
         );
-    }
-
-    #[test]
-    fn a_shell_child_is_clamped_to_the_time_the_call_has_left() {
-        // The context's budget is the call's ceiling; a call with 10 s left arms
-        // this command with those 10 s, not the 90 s it was dispatched with — the
-        // child cannot outlive the call that asked for it.
-        let mut ctx = test_context(Some(Duration::from_secs(90)), None);
-        ctx.deadline = Some(
-            Instant::now()
-                .checked_add(Duration::from_secs(10))
-                .unwrap_or_else(Instant::now),
-        );
-
-        let run = ShellRun::from_context(Some(&ctx), Some(5_000));
-        assert!(
-            run.budget < Duration::from_secs(90),
-            "the call's ceiling must not be handed to the child whole: {:?}",
-            run.budget
-        );
-        assert!(
-            run.budget <= Duration::from_secs(10),
-            "the child cannot get more time than the call has left: {:?}",
-            run.budget
-        );
-        // The clock has moved by at most a hair, so anything near the full 10 s
-        // proves the deadline (not the ceiling) is what clamped it.
-        assert!(
-            run.budget > Duration::from_secs(9),
-            "the child gets what is left of the call: {:?}",
-            run.budget
-        );
-
-        // A spent deadline arms the child with nothing, so its timer arm fires at
-        // once instead of handing it time the call does not have.
-        ctx.deadline = Some(
-            Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(Instant::now),
+        assert!(shell_run_direct(Some(2_500)).cancel().is_none());
+        assert_eq!(
+            shell_run(None, Some(2_500)).budget(),
+            Duration::from_millis(2_500),
+            "a context-less call still honours the requested timeout"
         );
         assert_eq!(
-            ShellRun::from_context(Some(&ctx), None).budget,
-            Duration::ZERO
+            shell_run(None, None).budget(),
+            Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
         );
     }
 

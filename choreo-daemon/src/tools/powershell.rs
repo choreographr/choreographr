@@ -1,8 +1,10 @@
 use super::{
     Tool, ToolExecError,
     context::ToolContext,
+    run::RunControl,
     shell_util::{
-        ShellRun, format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog,
+        format_shell_output, resolve_workdir, run_shell_streaming, shell_run, shell_run_direct,
+        spawn_with_watchdog,
     },
 };
 use base64::Engine as _;
@@ -111,11 +113,7 @@ impl Tool for PowerShell {
         working_dir: Option<&Path>,
         ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
-        execute_ps_with(
-            &args,
-            working_dir,
-            ShellRun::from_context(ctx, args.timeout),
-        )
+        execute_ps_with(&args, working_dir, shell_run(ctx, args.timeout))
     }
 
     fn execute_streaming(
@@ -127,11 +125,11 @@ impl Tool for PowerShell {
         ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let command = &args.command;
-        let run = ShellRun::from_context(ctx, args.timeout);
+        let run = shell_run(ctx, args.timeout);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = build_ps_command(args.shell, command, &resolved);
-        run_shell_streaming(&mut cmd, command, run.budget, run.cancel, output_tx)
+        run_shell_streaming(&mut cmd, command, run.budget(), run.cancel(), output_tx)
     }
 
     fn return_string(ret: &Self::Return) -> String {
@@ -188,7 +186,7 @@ pub(crate) fn build_ps_command(
 }
 
 pub fn execute_ps_tool(args: &PsArgs, working_dir: Option<&Path>) -> Result<String, ToolExecError> {
-    execute_ps_with(args, working_dir, ShellRun::direct(args.timeout))
+    execute_ps_with(args, working_dir, shell_run_direct(args.timeout))
 }
 
 /// Run a command under `args.shell` with the given budget and cancel signal.
@@ -200,7 +198,7 @@ pub fn execute_ps_tool(args: &PsArgs, working_dir: Option<&Path>) -> Result<Stri
 fn execute_ps_with(
     args: &PsArgs,
     working_dir: Option<&Path>,
-    run: ShellRun<'_>,
+    run: RunControl<'_>,
 ) -> Result<String, ToolExecError> {
     let command = &args.command;
     let budget_ms = run.budget_millis();
@@ -215,7 +213,7 @@ fn execute_ps_with(
 
     let mut cmd = build_ps_command(args.shell, command, &resolved);
 
-    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget, run.cancel)?;
+    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget(), run.cancel())?;
 
     Ok(format_shell_output(command, &output, budget_ms, stop))
 }

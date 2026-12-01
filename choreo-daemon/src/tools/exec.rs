@@ -1,8 +1,10 @@
 use super::{
     Tool, ToolExecError,
     context::ToolContext,
+    run::RunControl,
     shell_util::{
-        ShellRun, format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog,
+        format_shell_output, resolve_workdir, run_shell_streaming, shell_run, shell_run_direct,
+        spawn_with_watchdog,
     },
 };
 use choreo_keystore::ServiceCredential;
@@ -81,11 +83,7 @@ impl Tool for Exec {
         // plumbing): reject shell syntax and unknown programs with actionable
         // errors before anything is spawned.
         validate_exec_invocation(&args, working_dir)?;
-        execute_exec_with(
-            &args,
-            working_dir,
-            ShellRun::from_context(ctx, args.timeout),
-        )
+        execute_exec_with(&args, working_dir, shell_run(ctx, args.timeout))
     }
 
     fn execute_streaming(
@@ -99,7 +97,7 @@ impl Tool for Exec {
         validate_exec_invocation(&args, working_dir)?;
         let program = &args.command;
         let prog_args = &args.args;
-        let run = ShellRun::from_context(ctx, args.timeout);
+        let run = shell_run(ctx, args.timeout);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = std::process::Command::new(program);
@@ -113,7 +111,13 @@ impl Tool for Exec {
             format!("{} {}", program, prog_args.join(" "))
         };
 
-        run_shell_streaming(&mut cmd, &display_cmd, run.budget, run.cancel, output_tx)
+        run_shell_streaming(
+            &mut cmd,
+            &display_cmd,
+            run.budget(),
+            run.cancel(),
+            output_tx,
+        )
     }
 
     fn return_string(ret: &Self::Return) -> String {
@@ -242,7 +246,7 @@ pub fn execute_exec_tool(
     args: &ExecArgs,
     working_dir: Option<&Path>,
 ) -> Result<String, ToolExecError> {
-    execute_exec_with(args, working_dir, ShellRun::direct(args.timeout))
+    execute_exec_with(args, working_dir, shell_run_direct(args.timeout))
 }
 
 /// Run an external program under the given budget and cancel signal.
@@ -254,7 +258,7 @@ pub fn execute_exec_tool(
 fn execute_exec_with(
     args: &ExecArgs,
     working_dir: Option<&Path>,
-    run: ShellRun<'_>,
+    run: RunControl<'_>,
 ) -> Result<String, ToolExecError> {
     let program = &args.command;
     let prog_args = &args.args;
@@ -267,7 +271,7 @@ fn execute_exec_with(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget, run.cancel)?;
+    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget(), run.cancel())?;
 
     // Build a display string like "$ program arg1 arg2"
     let display_cmd = if prog_args.is_empty() {

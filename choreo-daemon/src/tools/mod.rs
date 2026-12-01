@@ -198,7 +198,7 @@ pub(crate) const STREAMING_CHANNEL_CAPACITY: usize = 64;
 /// in milliseconds.
 ///
 /// The model-facing `timeout` argument (milliseconds) overrides it. The shell
-/// tools reach it through `shell_util::ShellRun`, which takes the dispatcher's
+/// tools reach it through `shell_util::shell_run`, which takes the dispatcher's
 /// resolved budget when a call has one and falls back to this value otherwise;
 /// the dispatcher's own budget table
 /// (`requests::tool_execution::tool_budget`) uses it as the shell default, so the
@@ -311,6 +311,9 @@ pub(crate) mod random;
 pub(crate) mod read_file;
 pub(crate) mod read_image;
 pub(crate) mod retrieve_webpage;
+/// One run control for every tool child: the call's budget, its cancel signal,
+/// and the one vocabulary a stopped step is reported in ([`run::RunControl`]).
+pub(crate) mod run;
 pub(crate) mod series;
 pub(crate) mod session_inspect;
 pub(crate) mod sh;

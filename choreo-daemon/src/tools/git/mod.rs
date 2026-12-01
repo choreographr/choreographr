@@ -6,7 +6,8 @@
 //! `git_push` is the one invocation that has to be the real `git` binary (it
 //! talks to a remote, and the transport is not something `gix` gives us), so it
 //! is also the one that runs through [`run_git_command`]: the shared spawn
-//! primitive, a ten-minute [`GIT_TIMEOUT`], and the call's cancel signal.
+//! primitive, a ten-minute [`GIT_TIMEOUT`], and the call's run control — its
+//! budget and its cancel signal ([`RunControl`]).
 
 use gix::{
     ObjectId,
@@ -25,9 +26,8 @@ use std::{
 };
 
 use super::ToolError;
-use super::cancel::CancelSignal;
-use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, clamp_to_remaining, run_child};
-use super::context::ToolContext;
+use super::child::{KillPolicy, OutputMode, SpawnSpec, run_child};
+use super::run::{RunControl, cancelled_message};
 use super::shell_util::RecordFraming;
 use zlob::{ZlobFlags, ZlobPattern};
 
@@ -149,66 +149,29 @@ pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(600);
 /// budget has nothing left to be polite about.
 const GIT_CANCEL_GRACE: Duration = Duration::from_secs(2);
 
-/// The budget and cancel signal one `git` invocation runs under.
-///
-/// Both are resolved once per call from the [`ToolContext`], so a dispatched
-/// push reads the same number the dispatcher's outer wait does: that budget came
-/// from `requests::tool_execution::tool_budget`, which is [`GIT_TIMEOUT`] for
-/// `git_push`. The budget is the *call's* ceiling, though, so the child is armed
-/// with the smaller of it and the time the call has left (see
-/// [`clamp_to_remaining`]) — a push inside a multi-step call cannot outlive the
-/// call. A direct call with no dispatcher behind it — the
-/// [`execute_git_push_tool`](push::execute_git_push_tool) entry point, tests —
-/// falls back to the same constant, and nothing can cancel it.
-#[derive(Clone, Copy)]
-pub(crate) struct GitRun<'a> {
-    /// How long the invocation may run before its deadline kill.
-    budget: Duration,
-    /// The call's cancel signal, borrowed from its context.
-    cancel: Option<&'a CancelSignal>,
-}
-
-impl<'a> GitRun<'a> {
-    /// Resolve a call's budget and signal from its context (`None` for a direct
-    /// call, which has neither).
-    pub(crate) fn from_context(ctx: Option<&'a ToolContext>) -> Self {
-        let ceiling = ctx.and_then(|c| c.budget).unwrap_or(GIT_TIMEOUT);
-        Self {
-            budget: clamp_to_remaining(ceiling, ctx.and_then(ToolContext::remaining)),
-            cancel: ctx.and_then(|c| c.cancel.as_ref()),
-        }
-    }
-
-    /// Has this call been cancelled?
-    ///
-    /// The signal's latch, not its queue: the queue holds one message, so a wakeup
-    /// consumed by another step of the call leaves nothing to receive while the
-    /// call stays cancelled (see [`super::cancel`]). A non-blocking atomic read,
-    /// never a wait — this only ever asks whether the invocation may start.
-    fn is_cancelled(self) -> bool {
-        self.cancel.is_some_and(CancelSignal::is_cancelled)
-    }
-}
+/// The step name a stopped invocation is reported under, so the two places that
+/// report one cannot drift.
+const GIT_STEP: &str = "git command";
 
 /// Run one `git` invocation in the repository's work tree and capture its
 /// output.
 ///
-/// The command goes through [`run_child`], so it is bounded by `run.budget`,
-/// stopped when `run.cancel` fires, and its whole process group is killed — the
-/// same primitive every shell tool uses. A stopped run is an error, never a
+/// The command goes through [`run_child`], so it is bounded by `run`'s budget,
+/// stopped when its cancel signal fires, and its whole process group is killed —
+/// the same primitive every shell tool uses. A stopped run is an error, never a
 /// partial result a caller could render as a completed push. An invocation that
 /// the call's latch refuses to start is that same error rather than a "failed to
 /// run git" one: the binary is fine, the call was cancelled.
 pub(crate) fn run_git_command(
     repo: &gix::Repository,
     args: &[String],
-    run: GitRun<'_>,
+    run: RunControl<'_>,
 ) -> Result<std::process::Output, ToolError> {
     let mut cmd = git_command(repo_work_dir(repo), args);
     let (output, stop) = match run_child(SpawnSpec {
         cmd: &mut cmd,
-        budget: run.budget,
-        cancel: run.cancel,
+        budget: run.budget(),
+        cancel: run.cancel(),
         // A cancel reaches the whole group through `GIT_CANCEL_GRACE` so `git`
         // can drop `.git/index.lock` and tear down the transport helpers it
         // spawned before the `SIGKILL`; the deadline is already too late for
@@ -223,11 +186,19 @@ pub(crate) fn run_git_command(
         // [`run_child`] refuses to spawn for a latched cancel, so this failure can
         // be the cancellation itself. Reporting it as a failure to run git would
         // tell the model the binary is broken when the user simply cancelled.
-        Err(_) if run.is_cancelled() => return Err(cancelled_error()),
+        Err(_) if run.is_cancelled() => {
+            return Err(ToolError::Other(cancelled_message(GIT_STEP)));
+        }
         Err(error) => return Err(ToolError::Other(format!("failed to run git: {error}"))),
     };
-    if let Some(error) = stopped_error(stop, run.budget) {
-        return Err(error);
+    // [`run_child`] reports a stop only for a trigger that actually landed, so a
+    // timed-out or cancelled push must surface as an error: rendered as a
+    // success, a truncated exchange would read to the model as a completed push.
+    // The message names the reason and the budget, and nothing else — no
+    // arguments, no stderr, no remote URL, since a remote can carry a credential
+    // inline and the reason is all the model needs to know.
+    if let Some(message) = run.stopped(stop, GIT_STEP) {
+        return Err(ToolError::Other(message));
     }
     Ok(output)
 }
@@ -248,39 +219,6 @@ fn git_command(work_dir: &Path, args: &[String]) -> std::process::Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd
-}
-
-/// The error a stopped invocation is reported as, or `None` when it exited on
-/// its own.
-///
-/// [`run_child`] reports a stop only for a trigger that actually landed, so a
-/// timed-out or cancelled push must surface as an error: rendered as a success,
-/// a truncated exchange would read to the model as a completed push. The message
-/// names the reason and the budget, and nothing else — no arguments, no stderr,
-/// no remote URL, since a remote can carry a credential inline and the reason is
-/// all the model needs to know.
-fn stopped_error(stop: Option<Stop>, budget: Duration) -> Option<ToolError> {
-    match stop {
-        // `run_child` reports a stop only for a trigger that actually fired on a
-        // running child, so no stop means a real result.
-        None => None,
-        Some(Stop::TimedOut) => Some(ToolError::Other(format!(
-            "git command timed out after {}s and was stopped",
-            budget.as_secs()
-        ))),
-        Some(Stop::Cancelled) => Some(cancelled_error()),
-    }
-}
-
-/// The error a cancelled invocation is reported as.
-///
-/// One message for both shapes a cancel takes: one that landed on a running
-/// command (which the tree kill stops) and one that arrives before the invocation
-/// starts (which is refused rather than run). Two wordings would give the model
-/// two vocabularies for one user action, and only one of them would be true in
-/// each case.
-fn cancelled_error() -> ToolError {
-    ToolError::Other("git command was cancelled and stopped".to_string())
 }
 
 pub(crate) fn normalize_nonempty_argument<'a>(
@@ -552,8 +490,7 @@ pub(crate) fn worktree_summary_code(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::cancel::cancel_pair;
-    use std::time::Instant;
+    use crate::tools::child::Stop;
 
     /// Create a temporary git repository with a subdirectory at `sub_path`
     /// relative to the repo root, and return the tempdir, subdirectory path,
@@ -717,20 +654,6 @@ mod tests {
 
     // ── the spawned push: command shape, budget, and stop mapping ────────
 
-    /// A [`ToolContext`] carrying `budget`, for the pieces that resolve an
-    /// invocation's parameters from the dispatcher's context.
-    fn context_with_budget(budget: Option<Duration>) -> (tempfile::TempDir, ToolContext) {
-        let (daemon_tx, _daemon_rx) =
-            crossbeam_channel::unbounded::<crate::daemon::DaemonCommand>();
-        let dir = tempfile::tempdir().unwrap();
-        let db = std::sync::Arc::new(crate::db::Store::from_db(
-            redb::Database::create(dir.path().join("test.redb")).unwrap(),
-        ));
-        let mut ctx = ToolContext::new(1, db, daemon_tx);
-        ctx.budget = budget;
-        (dir, ctx)
-    }
-
     #[test]
     fn git_command_keeps_the_argument_vector_verbatim() {
         // The push argv (including its `--` separator) is built by
@@ -757,72 +680,40 @@ mod tests {
         // No dispatcher behind the call: the tool's own constant is the budget
         // (the same number the budget table dispatches for `git_push`), and
         // there is no signal to fire.
-        let run = GitRun::from_context(None);
-        assert_eq!(run.budget, Duration::from_secs(600));
-        assert_eq!(run.budget, GIT_TIMEOUT);
-        assert!(run.cancel.is_none());
-    }
-
-    #[test]
-    fn a_dispatched_push_takes_its_budget_and_signal_from_the_context() {
-        // The dispatcher resolved both, so its numbers are authoritative — the
-        // tool must not re-derive either one.
-        let (signal, handle) = cancel_pair();
-        let (_dir, mut ctx) = context_with_budget(Some(Duration::from_secs(90)));
-        ctx.cancel = Some(signal);
-
-        let run = GitRun::from_context(Some(&ctx));
-        assert_eq!(run.budget, Duration::from_secs(90));
-        let cancel = run.cancel.expect("a dispatched call carries its signal");
-        // The signal is the one the dispatcher's handle fires — not a copy.
-        handle.send();
-        assert_eq!(cancel.receiver().try_recv(), Ok(()));
-    }
-
-    #[test]
-    fn a_git_child_is_clamped_to_the_time_the_call_has_left() {
-        // The context's budget is the call's ceiling; a call with 10 s left arms
-        // the invocation with those 10 s, not the 90 s it was dispatched with.
-        let (_dir, mut ctx) = context_with_budget(Some(Duration::from_secs(90)));
-        ctx.deadline = Some(
-            Instant::now()
-                .checked_add(Duration::from_secs(10))
-                .unwrap_or_else(Instant::now),
+        let run = RunControl::direct(GIT_TIMEOUT);
+        assert_eq!(run.budget(), Duration::from_secs(600));
+        assert_eq!(run.budget(), GIT_TIMEOUT);
+        assert!(run.cancel().is_none());
+        assert!(!run.is_cancelled());
+        // A call with no dispatcher resolved from a context-less control is the
+        // same thing, so the two entry points cannot diverge.
+        assert_eq!(
+            RunControl::from_context(None, GIT_TIMEOUT).budget(),
+            GIT_TIMEOUT
         );
-
-        let run = GitRun::from_context(Some(&ctx));
-        assert!(
-            run.budget <= Duration::from_secs(10) && run.budget > Duration::from_secs(9),
-            "the child gets what is left of the call, not the ceiling: {:?}",
-            run.budget
-        );
-
-        // A spent deadline arms the invocation with nothing: its timer arm fires at
-        // once rather than starting a push the call has no time for.
-        ctx.deadline = Some(
-            Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(Instant::now),
-        );
-        assert_eq!(GitRun::from_context(Some(&ctx)).budget, Duration::ZERO);
     }
 
     #[test]
     fn a_finished_run_is_a_real_result_and_a_stopped_one_is_an_error() {
         // Only a stop that actually landed is reported, and it must never be
-        // rendered as a completed push.
-        assert!(stopped_error(None, GIT_TIMEOUT).is_none());
+        // rendered as a completed push. The wording is the shared stop vocabulary
+        // (`RunControl::stopped`): the step, the reason, and — for a timeout — the
+        // budget.
+        let run = RunControl::direct(GIT_TIMEOUT);
+        assert!(run.stopped(None, GIT_STEP).is_none());
 
-        let timed_out = stopped_error(Some(Stop::TimedOut), Duration::from_secs(600))
-            .expect("a timed-out run is an error")
-            .to_string();
-        assert!(timed_out.contains("timed out"), "{timed_out}");
-        assert!(timed_out.contains("600s"), "{timed_out}");
+        let timed_out = run
+            .stopped(Some(Stop::TimedOut), GIT_STEP)
+            .expect("a timed-out run is an error");
+        assert_eq!(timed_out, "git command timed out after 600s");
 
-        let cancelled = stopped_error(Some(Stop::Cancelled), GIT_TIMEOUT)
-            .expect("a cancelled run is an error")
-            .to_string();
-        assert!(cancelled.contains("cancelled"), "{cancelled}");
+        let cancelled = run
+            .stopped(Some(Stop::Cancelled), GIT_STEP)
+            .expect("a cancelled run is an error");
+        assert_eq!(cancelled, "git command was cancelled");
+        // A refused spawn (the cancel arrived before the child started) is the
+        // same user action, so it reads the same way.
+        assert_eq!(cancelled_message(GIT_STEP), cancelled);
 
         // Payload-free: no argument vector (a remote can carry a credential
         // inline) and no command output the child may have written.

@@ -31,23 +31,24 @@
 //! `rustfmt` (best-effort: any failure falls back to the source as given), a
 //! `rustc +stable --version` probe, and the real `rustc` build with the linker it
 //! spawns — and all three run through the shared
-//! [`run_child`](super::child::run_child) primitive under one [`VmRun`]. Each has
-//! its own ceiling ([`VM_COMPILE_BUDGET`] for the build, [`RUSTC_PROBE_BUDGET`]
-//! and [`RUSTFMT_BUDGET`] for the two helpers), honours the call's cancel signal,
+//! [`run_child`](super::child::run_child) primitive under one
+//! [`RunControl`]. Each has its own ceiling
+//! ([`VM_COMPILE_BUDGET`] for the build, [`RUSTC_PROBE_BUDGET`] and
+//! [`RUSTFMT_BUDGET`] for the two helpers), honours the call's cancel signal,
 //! and is stopped as a whole process group — so a cancelled or over-budget
 //! `run_riscv` leaves neither a compiler nor a linker behind.
 //!
 //! The three run **in sequence under one signal**, which is why the cancel has to
 //! be sticky: a wakeup consumed by `rustfmt` is gone for the build. The latch is
 //! re-read before each child starts — [`run_child`]'s pre-spawn gate for the
-//! children themselves, and [`VmRun::ensure_not_cancelled`] at the sequence's
-//! boundaries — so a call cancelled while the source was being formatted never
-//! reaches the compiler at all, and every cancel in the sequence reports the same
-//! `compilation was cancelled` text ([`compilation_cancelled`]) rather than a
-//! compile failure the user did not cause.
+//! children themselves, and [`ensure_not_cancelled`] at the sequence's boundaries
+//! — so a call cancelled while the source was being formatted never reaches the
+//! compiler at all, and every cancel in the sequence reports the same
+//! `compilation was cancelled` text ([`cancelled_message`]) rather than a compile
+//! failure the user did not cause.
 
-use super::cancel::CancelSignal;
-use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, clamp_to_remaining, run_child};
+use super::child::{KillPolicy, OutputMode, SpawnSpec, Stop, run_child};
+use super::run::{RunControl, cancelled_message};
 use super::shell_util::RecordFraming;
 use crate::tools::{
     MAX_TOOL_OUTPUT_BYTES, Tool, ToolExecError, ToolOutput, ToolRegistry, context::ToolContext,
@@ -732,100 +733,24 @@ const RUSTFMT_BUDGET: Duration = Duration::from_secs(30);
 /// overran its budget has nothing left to be polite about.
 const VM_CANCEL_GRACE: Duration = Duration::from_secs(1);
 
-/// The budget and cancel signal this call's three subprocesses run under.
+/// `Err` with this call's cancellation message once its cancel has fired.
 ///
-/// Resolved once per call from the dispatching [`ToolContext`], so the build
-/// reads the same number the dispatcher's outer wait counts down from: that
-/// budget comes from `requests::tool_execution::tool_budget`, which is
-/// [`VM_COMPILE_BUDGET`] for `run_riscv`. It is the *call's* budget, so the build
-/// is armed with the smaller of it and the time the call has left (see
-/// [`clamp_to_remaining`]) — the formatter and the toolchain probe run first, and
-/// the build gets what they did not spend. A direct call with no dispatcher
-/// behind it — [`execute_run_riscv_tool`], the invocation description, tests — has
-/// no signal and keeps the same ceiling.
+/// The gate in front of every child of the compile sequence, and the re-check on
+/// a child that failed to start: the signal is a one-message queue, so the first
+/// child to be waiting consumes the wakeup, and the latch read by
+/// [`RunControl::is_cancelled`] is what tells the *next* step that the call is
+/// over (see [`super::cancel`]). A non-blocking read — never a wait.
 ///
-/// The two helper bounds ([`RUSTC_PROBE_BUDGET`], [`RUSTFMT_BUDGET`]) are local
-/// to this module rather than taken from here: a helper that hangs must not be
-/// able to spend the whole build budget. What bounds the three together is the
-/// call's deadline, which the build is clamped to, and the dispatcher's outer
-/// wait, whose expiry fires this call's cancel signal into whichever child is
-/// running at the time.
-#[derive(Clone, Copy)]
-pub(crate) struct VmRun<'a> {
-    /// How long the guest build may run before its deadline kill.
-    budget: Duration,
-    /// The call's cancel signal, borrowed from its context. `None` for direct
-    /// and test calls, which nothing can cancel.
-    cancel: Option<&'a CancelSignal>,
-}
-
-impl<'a> VmRun<'a> {
-    /// Resolve a dispatched call's budget and signal from its context (`None`
-    /// for a direct call, which has neither).
-    pub(crate) fn from_context(ctx: Option<&'a ToolContext>) -> Self {
-        let ceiling = ctx.and_then(|c| c.budget).unwrap_or(VM_COMPILE_BUDGET);
-        Self {
-            budget: clamp_to_remaining(ceiling, ctx.and_then(ToolContext::remaining)),
-            cancel: ctx.and_then(|c| c.cancel.as_ref()),
-        }
+/// One helper for all three gates so every cancel in the sequence reports the
+/// same text: the three children are a single "compilation" step as far as the
+/// caller is concerned, and naming an internal helper (`rustc +stable --version`)
+/// would describe scaffolding the model never asked for.
+fn ensure_not_cancelled(run: RunControl<'_>) -> Result<(), String> {
+    if run.is_cancelled() {
+        Err(cancelled_message("compilation"))
+    } else {
+        Ok(())
     }
-
-    /// A call with no dispatcher behind it: nothing can cancel it, and it keeps
-    /// the compile ceiling.
-    pub(crate) fn direct() -> Self {
-        Self {
-            budget: VM_COMPILE_BUDGET,
-            cancel: None,
-        }
-    }
-
-    /// `Err` with this call's cancellation message once its cancel has fired.
-    ///
-    /// The gate in front of every child of the compile sequence, and the
-    /// re-check on a child that failed to start: the signal is a one-message
-    /// queue, so the first child to be waiting consumes the wakeup, and a latch
-    /// read from the signal is what tells the *next* step that the call is over
-    /// (see [`super::cancel`]). A non-blocking atomic read — never a wait.
-    fn ensure_not_cancelled(&self) -> Result<(), String> {
-        if self.cancel.is_some_and(CancelSignal::is_cancelled) {
-            Err(compilation_cancelled(*self))
-        } else {
-            Ok(())
-        }
-    }
-}
-
-/// The model-facing message for a child that did not exit on its own, or `None`
-/// when it did.
-///
-/// The message names the step, the reason, and — for a timeout — the budget that
-/// expired, and nothing else: no argv, no source text, no captured output, since
-/// the model needs to know why the build stopped, not what it was building.
-fn stopped_message(stop: Option<Stop>, step: &str, budget: Duration) -> Option<String> {
-    match stop {
-        // `run_child` reports a stop only for a trigger that actually fired on a
-        // running child, so no stop means a real result.
-        None => None,
-        Some(Stop::TimedOut) => Some(format!("{step} timed out after {}s", budget.as_secs())),
-        Some(Stop::Cancelled) => Some(format!("{step} was cancelled")),
-    }
-}
-
-/// The model-facing message for a compile sequence whose call was cancelled.
-///
-/// One message covers all of it: a cancel that landed while `rustfmt` ran, while
-/// the `--version` probe ran, while the build ran, and one that arrived before any
-/// of them. The three children are a single "compilation" step as far as the
-/// caller is concerned — naming an internal helper (`rustc +stable --version`)
-/// would describe scaffolding the model never asked for, and reporting the build
-/// as failed would be plain wrong: nothing failed, the user stopped the call.
-///
-/// The wording comes from [`stopped_message`] so this is the same text a stop that
-/// landed mid-build already produces; there is one vocabulary for "the call was
-/// cancelled", not two.
-fn compilation_cancelled(run: VmRun<'_>) -> String {
-    // `Some(Stop::Cancelled)` always maps to a message; the default is unreachable.
-    stopped_message(Some(Stop::Cancelled), "compilation", run.budget).unwrap_or_default()
 }
 
 /// Format `source` with `rustfmt`, falling back to the source as given.
@@ -840,7 +765,7 @@ fn compilation_cancelled(run: VmRun<'_>) -> String {
 #[doc(hidden)]
 #[must_use]
 pub fn format_rust_source_for_test(source: &str) -> String {
-    format_rust_source(source, VmRun::direct())
+    format_rust_source(source, RunControl::direct(VM_COMPILE_BUDGET))
 }
 
 /// Pipe Rust source through `rustfmt` and return the formatted output.
@@ -864,7 +789,7 @@ pub fn format_rust_source_for_test(source: &str) -> String {
 /// filled before the spawn would block as soon as the source outgrew the pipe
 /// buffer. A file handle is EOF-bounded, so `rustfmt` reads its input exactly as
 /// it would from a terminal pipe.
-fn format_rust_source(source: &str, run: VmRun<'_>) -> String {
+fn format_rust_source(source: &str, run: RunControl<'_>) -> String {
     let Ok(mut source_file) = tempfile::tempfile() else {
         return source.to_string();
     };
@@ -888,7 +813,7 @@ fn format_rust_source(source: &str, run: VmRun<'_>) -> String {
     let Ok((output, _stop)) = run_child(SpawnSpec {
         cmd: &mut cmd,
         budget: RUSTFMT_BUDGET,
-        cancel: run.cancel,
+        cancel: run.cancel(),
         // A cancel gives the formatter its grace to exit cleanly; the deadline
         // is already too late for that.
         kill: KillPolicy::cancellable(VM_CANCEL_GRACE),
@@ -1212,14 +1137,14 @@ impl Syscalls<DefaultCoreMachine<u64, FlatMemory<u64>>> for ChoreographrSyscall 
 // riscv64imac baseline. If this ever moves to `cargo build --target
 // riscv64imac-unknown-none-elf`, the per-profile rustflags WOULD apply to the
 // guest and this needs revisiting — see the Cargo.toml dev-profile note.
-fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
+fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, String> {
     let target = "riscv64imac-unknown-none-elf";
 
     // A cancelled call compiles nothing. `rustfmt` is the child a cancel most
     // often lands on (it runs first), and its own stop is deliberately discarded
     // below — so without this gate the probe and the build would carry on and
     // spend the call's whole budget on work nothing is waiting for.
-    run.ensure_not_cancelled()?;
+    ensure_not_cancelled(run)?;
 
     // The toolchain probe comes first: a missing or broken `rustc` is the common
     // failure, and this is the check whose message names the fix instead of
@@ -1243,7 +1168,7 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
         // keeps the sequence gated at every boundary: an earlier step may have
         // consumed the call's one wakeup, and only the latch can tell the next
         // step that the call is over.
-        cancel: run.cancel,
+        cancel: run.cancel(),
         kill: KillPolicy::hard(),
         output: OutputMode::Buffered,
         framing: RecordFraming::none(),
@@ -1255,23 +1180,28 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
             // toolchain — and telling the model to install rustup over a cancel it
             // asked for would be a wrong diagnosis. The latch is the
             // discriminator.
-            run.ensure_not_cancelled()?;
+            ensure_not_cancelled(run)?;
             return Err(format!(
                 "rustc not found: {e}\nInstall from https://rustup.rs"
             ));
         }
     };
-    if let Some(message) =
-        stopped_message(probe_stop, "rustc +stable --version", RUSTC_PROBE_BUDGET)
-    {
-        // A cancel that landed on the probe is the CALL being cancelled, not a
-        // helper failing, so it is reported with the wording every other step of
-        // the sequence uses. A timeout keeps naming the helper: a toolchain check
-        // that hangs is a different problem from one the user stopped.
-        return Err(match probe_stop {
-            Some(Stop::Cancelled) => compilation_cancelled(run),
-            _ => message,
-        });
+    // A cancel that landed on the probe is the CALL being cancelled, not a helper
+    // failing, so it is reported with the wording every other step of the sequence
+    // uses. A timeout keeps naming the helper: a toolchain check that hangs is a
+    // different problem from one the user stopped, and it is bounded by the
+    // probe's own ceiling rather than the call's budget.
+    match probe_stop {
+        Some(Stop::Cancelled) => return Err(cancelled_message("compilation")),
+        Some(Stop::TimedOut) => {
+            let probe = RunControl::direct(RUSTC_PROBE_BUDGET);
+            // `Some(Stop::TimedOut)` always maps to a message; the default is
+            // unreachable.
+            return Err(probe
+                .stopped(probe_stop, "rustc +stable --version")
+                .unwrap_or_default());
+        }
+        None => {}
     }
     if !version.status.success() {
         let stderr = String::from_utf8_lossy_owned(version.stderr);
@@ -1282,7 +1212,7 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
     // leaves an empty queue and a set latch — so the build is refused here rather
     // than started on a cancelled call. The build is also the child that would
     // spend the rest of the call's budget, so this is the gate that matters most.
-    run.ensure_not_cancelled()?;
+    ensure_not_cancelled(run)?;
 
     let dir = tempdir().map_err(|e| format!("failed to create temp dir: {e}"))?;
     let input_path = dir.path().join("main.rs");
@@ -1322,8 +1252,8 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
         .stderr(Stdio::piped());
     let (output, stop) = match run_child(SpawnSpec {
         cmd: &mut build,
-        budget: run.budget,
-        cancel: run.cancel,
+        budget: run.budget(),
+        cancel: run.cancel(),
         // A cancel gives rustc its grace so the diagnostics it has already
         // produced still reach the pipe; an expired deadline kills at once,
         // because the build already ignored its budget.
@@ -1335,14 +1265,14 @@ fn compile(source: &str, run: VmRun<'_>) -> Result<Vec<u8>, String> {
         Err(e) => {
             // Same discrimination as the probe: a refused spawn on a cancelled
             // call is the cancellation, not a compiler that would not run.
-            run.ensure_not_cancelled()?;
+            ensure_not_cancelled(run)?;
             return Err(format!("failed to run the compiler: {e}"));
         }
     };
 
-    if let Some(message) = stopped_message(stop, "compilation", run.budget) {
+    if let Some(message) = run.stopped(stop, "compilation") {
         warn!(
-            budget_secs = run.budget.as_secs(),
+            budget_secs = run.budget().as_secs(),
             cancelled = matches!(stop, Some(Stop::Cancelled)),
             "guest compilation did not finish; killed its process tree"
         );
@@ -1455,7 +1385,7 @@ fn run_riscv_impl(
     // different thing: it belongs to the guest's own tool calls, which run inline
     // inside this one, and it must not be confused with the dispatch of this
     // call's children.
-    let run = VmRun::from_context(ctx);
+    let run = RunControl::from_context(ctx, VM_COMPILE_BUDGET);
 
     // Format the user's Rust source with rustfmt before compiling.
     // When rustfmt is unavailable or the file is already well-formatted the
@@ -1724,7 +1654,7 @@ impl Tool for RunRiscV {
                 // dispatched, so it has no budget or cancel signal behind it;
                 // formatting for display is bounded by the formatter's own
                 // ceiling.
-                let display = format_rust_source(source, VmRun::direct());
+                let display = format_rust_source(source, RunControl::direct(VM_COMPILE_BUDGET));
                 let mut parts = vec![format!(
                     "Compiling and running Rust code:\n```rust\n{display}\n```"
                 )];
@@ -1862,131 +1792,6 @@ pub fn execute_run_riscv_tool(
 mod tests {
     use super::*;
     use choreo_sanitize::TRUNCATION_SUFFIX;
-    use std::time::Instant;
-
-    /// The resolver reads both per-call values off the dispatching context: the
-    /// budget the dispatcher resolved for THIS call and this call's own cancel
-    /// signal. A resolver reading a constant instead — or a signal shared with a
-    /// sibling call — would let the outer wait and the compiler's deadline
-    /// disagree.
-    #[test]
-    fn vm_run_reads_the_budget_and_signal_from_the_dispatching_context() {
-        let (daemon_tx, _daemon_rx) =
-            crossbeam_channel::unbounded::<crate::daemon::DaemonCommand>();
-        let dir = tempdir().expect("tempdir");
-        let db = Arc::new(crate::db::Store::from_db(
-            redb::Database::create(dir.path().join("vm-run.redb")).expect("Database"),
-        ));
-        let seed = crate::tools::context::ToolContextSeed::new(
-            11,
-            db,
-            daemon_tx,
-            &crate::sessions::SessionConfig::default(),
-            None,
-            None,
-        );
-        // A budget that is deliberately NOT the compile constant, so the
-        // assertion proves the context's number is the one that travels.
-        let call_budget = Duration::from_secs(7);
-        let (ctx, handle) = seed.for_call(Some(call_budget));
-
-        let run = VmRun::from_context(Some(&ctx));
-        // The build is armed with what the call has LEFT, which for a call that
-        // has just been dispatched is its budget minus the microseconds since —
-        // never the compile constant, and never more than the call's own number.
-        assert!(
-            run.budget <= call_budget
-                && run.budget > call_budget.saturating_sub(Duration::from_secs(1)),
-            "the dispatched budget (not the compile constant) must be what the build gets: {:?}",
-            run.budget
-        );
-        let signal = run.cancel.expect("a dispatched call carries a signal");
-        assert!(signal.receiver().try_recv().is_err());
-        handle.send();
-        assert_eq!(
-            signal.receiver().try_recv(),
-            Ok(()),
-            "the resolver must carry THIS call's signal"
-        );
-    }
-
-    /// The formatter and the toolchain probe run first, so the build is armed with
-    /// what is left of the call's deadline — not a second copy of its whole budget.
-    #[test]
-    fn vm_run_clamps_the_build_to_the_time_the_call_has_left() {
-        let (daemon_tx, _daemon_rx) =
-            crossbeam_channel::unbounded::<crate::daemon::DaemonCommand>();
-        let dir = tempdir().expect("tempdir");
-        let db = Arc::new(crate::db::Store::from_db(
-            redb::Database::create(dir.path().join("vm-clamp.redb")).expect("Database"),
-        ));
-        let seed = crate::tools::context::ToolContextSeed::new(
-            12,
-            db,
-            daemon_tx,
-            &crate::sessions::SessionConfig::default(),
-            None,
-            None,
-        );
-        let (mut ctx, _handle) = seed.for_call(Some(Duration::from_secs(60)));
-
-        // Ten seconds left of a sixty-second call: the build gets those ten.
-        ctx.deadline = Some(
-            Instant::now()
-                .checked_add(Duration::from_secs(10))
-                .unwrap_or_else(Instant::now),
-        );
-        let run = VmRun::from_context(Some(&ctx));
-        assert!(
-            run.budget <= Duration::from_secs(10) && run.budget > Duration::from_secs(9),
-            "the build gets what the helpers did not spend: {:?}",
-            run.budget
-        );
-
-        // A spent deadline arms the build with nothing: its timer arm fires at
-        // once rather than compiling for a call that is already out of time.
-        ctx.deadline = Some(
-            Instant::now()
-                .checked_sub(Duration::from_secs(1))
-                .unwrap_or_else(Instant::now),
-        );
-        assert_eq!(VmRun::from_context(Some(&ctx)).budget, Duration::ZERO);
-    }
-
-    /// A call with no dispatcher behind it keeps the compile ceiling, and nothing
-    /// can cancel it.
-    #[test]
-    fn vm_run_direct_has_the_compile_ceiling_and_no_signal() {
-        for run in [VmRun::direct(), VmRun::from_context(None)] {
-            assert_eq!(run.budget, VM_COMPILE_BUDGET);
-            assert!(run.cancel.is_none());
-        }
-    }
-
-    /// A stop is reported as the step that stopped, why, and — for a timeout —
-    /// the budget that actually expired: never the argv, the source, or the
-    /// compiler's output.
-    #[test]
-    fn a_stopped_child_maps_to_a_payload_free_message() {
-        assert_eq!(
-            stopped_message(None, "compilation", VM_COMPILE_BUDGET),
-            None
-        );
-        assert_eq!(
-            stopped_message(Some(Stop::TimedOut), "compilation", VM_COMPILE_BUDGET).as_deref(),
-            Some("compilation timed out after 60s"),
-            "the timeout message quotes the budget the dispatcher resolved"
-        );
-        assert_eq!(
-            stopped_message(Some(Stop::Cancelled), "compilation", VM_COMPILE_BUDGET).as_deref(),
-            Some("compilation was cancelled")
-        );
-        // The number is the one that expired, not a hard-coded 60.
-        assert_eq!(
-            stopped_message(Some(Stop::TimedOut), "compilation", Duration::from_secs(5)).as_deref(),
-            Some("compilation timed out after 5s")
-        );
-    }
 
     #[test]
     fn build_boilerplate_includes_allocator() {

@@ -1,8 +1,10 @@
 use super::{
     Tool, ToolExecError,
     context::ToolContext,
+    run::RunControl,
     shell_util::{
-        ShellRun, format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog,
+        format_shell_output, resolve_workdir, run_shell_streaming, shell_run, shell_run_direct,
+        spawn_with_watchdog,
     },
 };
 use choreo_keystore::ServiceCredential;
@@ -66,11 +68,7 @@ impl Tool for FishShell {
         working_dir: Option<&Path>,
         ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
-        execute_fish_with(
-            &args,
-            working_dir,
-            ShellRun::from_context(ctx, args.timeout),
-        )
+        execute_fish_with(&args, working_dir, shell_run(ctx, args.timeout))
     }
 
     fn execute_streaming(
@@ -82,7 +80,7 @@ impl Tool for FishShell {
         ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let command = &args.command;
-        let run = ShellRun::from_context(ctx, args.timeout);
+        let run = shell_run(ctx, args.timeout);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = std::process::Command::new("fish");
@@ -91,7 +89,7 @@ impl Tool for FishShell {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
 
-        run_shell_streaming(&mut cmd, command, run.budget, run.cancel, output_tx)
+        run_shell_streaming(&mut cmd, command, run.budget(), run.cancel(), output_tx)
     }
 
     fn return_string(ret: &Self::Return) -> String {
@@ -113,7 +111,7 @@ pub fn execute_fish_tool(
     args: &FishArgs,
     working_dir: Option<&Path>,
 ) -> Result<String, ToolExecError> {
-    execute_fish_with(args, working_dir, ShellRun::direct(args.timeout))
+    execute_fish_with(args, working_dir, shell_run_direct(args.timeout))
 }
 
 /// Run a command in `fish` under the given budget and cancel signal.
@@ -125,7 +123,7 @@ pub fn execute_fish_tool(
 fn execute_fish_with(
     args: &FishArgs,
     working_dir: Option<&Path>,
-    run: ShellRun<'_>,
+    run: RunControl<'_>,
 ) -> Result<String, ToolExecError> {
     let command = &args.command;
 
@@ -137,7 +135,7 @@ fn execute_fish_with(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
 
-    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget, run.cancel)?;
+    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget(), run.cancel())?;
 
     Ok(format_shell_output(
         command,

@@ -46,8 +46,9 @@ Shipped on `master`, in this order:
   already running is still bounded only by its budget, because a latch answers
   questions and cannot wake a wait.
 - **`run_riscv`'s invocation description spawns `rustfmt` before dispatch.**
-  `describe_invocation` formats the guest source through `VmRun::direct()`, so
-  that one child has neither a budget nor a cancel signal; a cancel during the
+  `describe_invocation` formats the guest source through
+  `RunControl::direct(VM_COMPILE_BUDGET)`, so that one child has neither a
+  budget nor a cancel signal; a cancel during the
   formatting step is observed only once the call reaches dispatch.
 - **`run_series` steps share the parent call's one cancel signal.** Once it
   latches, a later step that would spawn a process is refused before it starts,

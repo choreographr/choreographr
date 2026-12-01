@@ -1,9 +1,11 @@
 use super::{
     Tool, ToolExecError,
     context::ToolContext,
+    run::RunControl,
     shell_resolver::{self, ResolvedShell},
     shell_util::{
-        ShellRun, format_shell_output, resolve_workdir, run_shell_streaming, spawn_with_watchdog,
+        format_shell_output, resolve_workdir, run_shell_streaming, shell_run, shell_run_direct,
+        spawn_with_watchdog,
     },
 };
 use choreo_keystore::ServiceCredential;
@@ -89,7 +91,7 @@ impl Tool for Sh {
             &self.shell,
             &args,
             working_dir,
-            ShellRun::from_context(ctx, args.timeout),
+            shell_run(ctx, args.timeout),
         )
     }
 
@@ -102,7 +104,7 @@ impl Tool for Sh {
         ctx: Option<&ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let command = &args.command;
-        let run = ShellRun::from_context(ctx, args.timeout);
+        let run = shell_run(ctx, args.timeout);
         let resolved = resolve_workdir(args.workdir.as_deref(), working_dir);
 
         let mut cmd = build_command(&self.shell, command);
@@ -110,7 +112,7 @@ impl Tool for Sh {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        run_shell_streaming(&mut cmd, command, run.budget, run.cancel, output_tx)
+        run_shell_streaming(&mut cmd, command, run.budget(), run.cancel(), output_tx)
     }
 
     fn return_string(ret: &Self::Return) -> String {
@@ -148,7 +150,7 @@ pub(crate) fn execute_sh_with(
     shell: &ResolvedShell,
     args: &ShArgs,
     working_dir: Option<&Path>,
-    run: ShellRun<'_>,
+    run: RunControl<'_>,
 ) -> Result<String, ToolExecError> {
     let command = &args.command;
 
@@ -159,7 +161,7 @@ pub(crate) fn execute_sh_with(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget, run.cancel)?;
+    let (output, stop) = spawn_with_watchdog(&mut cmd, run.budget(), run.cancel())?;
 
     Ok(format_shell_output(
         command,
@@ -183,7 +185,7 @@ pub(crate) fn execute_sh_with(
 pub fn execute_sh_tool(args: &ShArgs, working_dir: Option<&Path>) -> Result<String, ToolExecError> {
     let shell = shell_resolver::detect_default()
         .ok_or_else(|| ToolExecError("no suitable POSIX shell found on this system".into()))?;
-    execute_sh_with(&shell, args, working_dir, ShellRun::direct(args.timeout))
+    execute_sh_with(&shell, args, working_dir, shell_run_direct(args.timeout))
 }
 
 #[cfg(test)]
