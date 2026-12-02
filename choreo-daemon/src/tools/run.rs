@@ -50,15 +50,28 @@ pub(crate) struct RunControl<'a> {
 }
 
 impl<'a> RunControl<'a> {
-    /// Resolve the control for one dispatched call.
+    /// Resolve the control for one call.
     ///
-    /// The context's own `budget` wins over `ceiling`: the dispatcher derived it
-    /// from the same model-facing argument the tool would have used, and it is
-    /// the number its outer wait counts down from, so re-deriving it here could
-    /// make the two disagree about how long the call may run. `ceiling` is the
-    /// fallback for a call the dispatcher did not budget.
+    /// The budget is the SMALLER of the context's own and `ceiling`, because the
+    /// two are authoritative in different cases:
     ///
-    /// The result is clamped to the time the call has left (see
+    /// - For a **dispatched** call they are equal by construction: the dispatcher
+    ///   resolved `ctx.budget` from the same model-facing argument the tool would
+    ///   have used, so it is the number its outer wait counts down from, and
+    ///   re-deriving it here could make the two disagree about how long the call
+    ///   may run. `ceiling` is the fallback for a call the dispatcher did not
+    ///   budget.
+    /// - For a **nested** call the context belongs to the PARENT: `run_series`
+    ///   hands its own context straight to every step, and a guest tool call
+    ///   inside the RISC-V VM carries one derived by
+    ///   [`ToolContext::for_nested_call`]. That budget was resolved for the parent
+    ///   and says nothing about what this step may take, so the step's own
+    ///   `ceiling` — parsed from this call's arguments — must still bound it.
+    ///   Otherwise a series step asking for `"timeout": 2000` would be armed with
+    ///   the whole series' budget and the requested bound would be silently
+    ///   ignored.
+    ///
+    /// The result is then clamped to the time the call has left (see
     /// [`clamp_to_remaining`] and [`ToolContext::remaining`]) because the
     /// context's budget is the CALL's ceiling: a step of a multi-child call gets
     /// what earlier steps did not spend, and no child can outlive the call that
@@ -68,7 +81,9 @@ impl<'a> RunControl<'a> {
     #[must_use]
     pub(crate) fn from_context(ctx: Option<&'a ToolContext>, ceiling: Duration) -> Self {
         let mut run = Self {
-            budget: ctx.and_then(|ctx| ctx.budget).unwrap_or(ceiling),
+            budget: ctx
+                .and_then(|ctx| ctx.budget)
+                .map_or(ceiling, |budget| budget.min(ceiling)),
             cancel: ctx.and_then(|ctx| ctx.cancel.as_ref()),
             deadline: ctx.and_then(|ctx| ctx.deadline),
         };
@@ -243,6 +258,37 @@ mod tests {
         // The signal is the one the dispatcher's handle fires — not a copy.
         handle.send();
         assert_eq!(cancel.receiver().try_recv(), Ok(()));
+    }
+
+    /// A nested call's context was resolved for its PARENT — `run_series` hands
+    /// its context straight to every step, and a VM guest call inherits one
+    /// through `for_nested_call` — so the step's own ceiling must still bound it.
+    #[test]
+    fn a_nested_steps_own_ceiling_bounds_the_parents_budget() {
+        // The parent has a minute; the step asked for two seconds by its own
+        // arguments. Taking the smaller number is what makes the request mean
+        // something instead of being swallowed by the series' budget.
+        let ctx = context(Some(Duration::from_secs(60)), None);
+        assert_eq!(
+            RunControl::from_context(Some(&ctx), Duration::from_secs(2)).budget(),
+            Duration::from_secs(2),
+            "the step's own ceiling is the smaller number and must win"
+        );
+
+        // A spent deadline still arms the child with nothing: the comparison
+        // above picks the step's two seconds, and the clamp then takes it to
+        // zero for the same reason it does for a dispatched call.
+        let mut spent = context(Some(Duration::from_secs(60)), None);
+        spent.deadline = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        assert_eq!(
+            RunControl::from_context(Some(&spent), Duration::from_secs(2)).budget(),
+            Duration::ZERO,
+            "a nested step cannot outlive the parent's spent deadline"
+        );
     }
 
     /// A call with no dispatcher behind it has no signal, no deadline, and the

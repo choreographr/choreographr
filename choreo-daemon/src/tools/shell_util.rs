@@ -83,24 +83,38 @@ pub(crate) fn shell_run_direct(timeout_ms: Option<u64>) -> RunControl<'static> {
 ///
 /// The model's own `timeout` argument (milliseconds) IS the budget, so a missing,
 /// malformed, zero, or negative value falls back to the shared shell default and
-/// the guard always exists. This is [`Tool::budget`](super::Tool::budget)'s
-/// answer for every tool in the group, and `shell_run` arms the command's
-/// watchdog from the same number, so the outer wait and the kill cannot
-/// disagree. ONLY the shell group accepts a `timeout` argument — structurally:
-/// a tool that does not override `budget` never looks at its arguments at all.
+/// the guard always exists: a zero bound would arm the child with a budget that
+/// expires before it starts, so it is no more usable than a missing one. That
+/// filter is `shell_budget_for`'s, because it is the construct both entry points
+/// share — the raw-argument path here and the already-resolved field `shell_run`
+/// receives — and the two must not read `timeout: 0` differently. This is
+/// [`Tool::budget`](super::Tool::budget)'s answer for every tool in the group, and
+/// `shell_run` arms the command's watchdog from the same number, so the outer wait
+/// and the kill cannot disagree. ONLY the shell group accepts a `timeout` argument
+/// — structurally: a tool that does not override `budget` never looks at its
+/// arguments at all.
 pub(crate) fn shell_budget(args_json: &str) -> Duration {
     shell_budget_for(
         serde_json::from_str::<serde_json::Value>(args_json)
             .ok()
-            .and_then(|args| args.get("timeout").and_then(serde_json::Value::as_u64))
-            .filter(|ms| *ms > 0),
+            .and_then(|args| args.get("timeout").and_then(serde_json::Value::as_u64)),
     )
 }
 
 /// The same budget from an already-resolved `timeout`: the model's value when it
 /// supplied a usable one, [`SHELL_DEFAULT_TIMEOUT_MS`] otherwise.
+///
+/// "Usable" excludes zero: a zero budget would expire before the child started,
+/// so it takes the default exactly as a missing value does. The filter lives here
+/// rather than in `shell_budget` because both ways into the shell group's budget
+/// come through this function — the raw JSON arguments and the typed field — and a
+/// `timeout: 0` must mean the default on either one.
 fn shell_budget_for(timeout_ms: Option<u64>) -> Duration {
-    Duration::from_millis(timeout_ms.unwrap_or(SHELL_DEFAULT_TIMEOUT_MS))
+    Duration::from_millis(
+        timeout_ms
+            .filter(|ms| *ms > 0)
+            .unwrap_or(SHELL_DEFAULT_TIMEOUT_MS),
+    )
 }
 
 /// Candidate file names PATH lookup would consider for `name`.
@@ -575,6 +589,33 @@ mod tests {
         assert_eq!(
             shell_run(None, None).budget(),
             Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
+        );
+    }
+
+    /// A zero timeout is not a usable bound: it would arm the child with a budget
+    /// that expires before it starts. Both ways into the group's budget must read
+    /// it as "no timeout" and take the shared default — the raw-argument path
+    /// (`shell_budget`, which every shell tool's `Tool::budget` answers from) and
+    /// the already-resolved field (`shell_run_direct`, which arms the watchdog).
+    #[test]
+    fn a_zero_timeout_means_the_shell_default_on_both_paths() {
+        assert_eq!(
+            shell_run_direct(Some(0)).budget(),
+            Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
+        );
+        assert_eq!(
+            shell_budget(r#"{"timeout":0}"#),
+            Duration::from_millis(SHELL_DEFAULT_TIMEOUT_MS)
+        );
+
+        // A real value is still taken verbatim on both paths.
+        assert_eq!(
+            shell_run_direct(Some(250)).budget(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            shell_budget(r#"{"timeout":250}"#),
+            Duration::from_millis(250)
         );
     }
 
