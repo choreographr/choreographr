@@ -45,9 +45,9 @@
 //! **eventually gone** within a bounded deadline instead of demanding immediate
 //! absence: a killed orphan's zombie is reaped by init a moment later.
 
-use choreo_daemon::tools::cancel::{CancelSignal, cancel_pair};
 use choreo_daemon::tools::test_support::{
-    KillPolicy, OutputMode, RecordFraming, SpawnSpec, Stop, run_child, spawn_with_streaming,
+    CancelSignal, KillPolicy, OutputMode, RecordFraming, SpawnSpec, Stop, cancel_pair, run_child,
+    spawn_with_streaming,
 };
 #[cfg(unix)]
 use choreo_daemon::tools::test_support::{open_pidfd, setup_child, signal_child_tree};
@@ -663,7 +663,7 @@ fn dispatch_tool_in_background(
         let registry = ToolRegistry::new().build();
         let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded();
         let mut ctx = ToolContext::new(1, std::sync::Arc::new(crate::common::test_db()), daemon_tx);
-        ctx.cancel = Some(signal);
+        choreo_daemon::tools::test_support::install_cancel_signal(&mut ctx, signal);
         ctx.budget = Some(budget);
 
         let call = choreo_ai_protocols::ChatToolCall {
@@ -968,7 +968,7 @@ fn push_in_background_with(
 
         let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded();
         let mut ctx = ToolContext::new(1, std::sync::Arc::new(crate::common::test_db()), daemon_tx);
-        ctx.cancel = Some(signal);
+        choreo_daemon::tools::test_support::install_cancel_signal(&mut ctx, signal);
         ctx.budget = Some(budget);
 
         let outcome = choreo_daemon::tools::test_support::git_push_with_policy_for_test(

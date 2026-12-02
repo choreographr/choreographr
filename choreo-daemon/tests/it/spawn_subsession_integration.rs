@@ -2,9 +2,7 @@ use choreo_daemon::tools::Tool;
 use choreo_daemon::tools::context::ToolContext;
 use choreo_daemon::tools::subsession::{SpawnSubsession, SpawnSubsessionArgs};
 use choreo_daemon::{ChildResult, DaemonCommand, SessionCommand};
-use std::collections::HashSet;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::thread;
 
 use crate::common;
@@ -75,21 +73,7 @@ fn spawn_subsession_happy_path() {
     });
 
     // ── Build ToolContext with a daemon channel ──────────────────────
-    let tool_ctx = ToolContext {
-        session_id: 1,
-        db,
-        daemon_tx,
-        active_tool_groups: HashSet::new(),
-        reasoning_effort: None,
-        selected_model: None,
-        working_dir: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        account_name: None,
-        discovered_skills: None,
-        cancel: None,
-        budget: None,
-        deadline: None,
-    };
+    let tool_ctx = ToolContext::new(1, db, daemon_tx);
 
     // ── Execute the tool ─────────────────────────────────────────────
     let result = SpawnSubsession.execute(
@@ -137,21 +121,7 @@ fn spawn_subsession_daemon_rejects_creation() {
         _ => panic!("expected CreateSession"),
     });
 
-    let tool_ctx = ToolContext {
-        session_id: 1,
-        db,
-        daemon_tx,
-        active_tool_groups: HashSet::new(),
-        reasoning_effort: None,
-        selected_model: None,
-        working_dir: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        account_name: None,
-        discovered_skills: None,
-        cancel: None,
-        budget: None,
-        deadline: None,
-    };
+    let tool_ctx = ToolContext::new(1, db, daemon_tx);
 
     let result = SpawnSubsession.execute(
         SpawnSubsessionArgs {
@@ -187,21 +157,7 @@ fn spawn_subsession_daemon_disconnected() {
     let (daemon_tx, daemon_rx) = crossbeam_channel::unbounded::<DaemonCommand>();
     drop(daemon_rx);
 
-    let tool_ctx = ToolContext {
-        session_id: 1,
-        db,
-        daemon_tx,
-        active_tool_groups: HashSet::new(),
-        reasoning_effort: None,
-        selected_model: None,
-        working_dir: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        account_name: None,
-        discovered_skills: None,
-        cancel: None,
-        budget: None,
-        deadline: None,
-    };
+    let tool_ctx = ToolContext::new(1, db, daemon_tx);
 
     let result = SpawnSubsession.execute(
         SpawnSubsessionArgs {
@@ -297,21 +253,8 @@ fn spawn_subsession_inherits_categories() {
         }
     });
 
-    let tool_ctx = ToolContext {
-        session_id: 1,
-        db,
-        daemon_tx,
-        active_tool_groups: ["core", "shell"].into_iter().map(String::from).collect(),
-        reasoning_effort: None,
-        selected_model: None,
-        working_dir: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        account_name: None,
-        discovered_skills: None,
-        cancel: None,
-        budget: None,
-        deadline: None,
-    };
+    let mut tool_ctx = ToolContext::new(1, db, daemon_tx);
+    tool_ctx.active_tool_groups = ["core", "shell"].into_iter().map(String::from).collect();
 
     let result = SpawnSubsession.execute(
         SpawnSubsessionArgs {
@@ -369,21 +312,8 @@ fn spawn_subsession_overrides_categories() {
         }
     });
 
-    let tool_ctx = ToolContext {
-        session_id: 1,
-        db,
-        daemon_tx,
-        active_tool_groups: ["core", "shell"].into_iter().map(String::from).collect(),
-        reasoning_effort: None,
-        selected_model: None,
-        working_dir: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        account_name: None,
-        discovered_skills: None,
-        cancel: None,
-        budget: None,
-        deadline: None,
-    };
+    let mut tool_ctx = ToolContext::new(1, db, daemon_tx);
+    tool_ctx.active_tool_groups = ["core", "shell"].into_iter().map(String::from).collect();
 
     let result = SpawnSubsession.execute(
         SpawnSubsessionArgs {
@@ -441,21 +371,8 @@ fn spawn_subsession_inherits_selected_model() {
         }
     });
 
-    let tool_ctx = ToolContext {
-        session_id: 1,
-        db,
-        daemon_tx,
-        active_tool_groups: HashSet::new(),
-        reasoning_effort: None,
-        selected_model: Some("gpt-4o".into()),
-        working_dir: None,
-        cancelled: Arc::new(AtomicBool::new(false)),
-        account_name: None,
-        discovered_skills: None,
-        cancel: None,
-        budget: None,
-        deadline: None,
-    };
+    let mut tool_ctx = ToolContext::new(1, db, daemon_tx);
+    tool_ctx.selected_model = Some("gpt-4o".into());
 
     let result = SpawnSubsession.execute(
         SpawnSubsessionArgs {

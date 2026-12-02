@@ -276,7 +276,14 @@ impl<'de> Deserialize<'de> for EmptyArgs {
 
 /// The per-call cancel signal: the wakeup a running tool's wait selects on,
 /// alongside the cooperative `ToolContext.cancelled` flag.
-pub mod cancel;
+///
+/// Crate-private: a call's cancel signal is an implementation detail of the
+/// tools in this module, not something an embedder drives — a tool's own spawn
+/// helper is what waits on it, and `ToolContext::is_cancelled()` is the public
+/// question a caller asks instead. The integration suite — the one consumer
+/// outside the crate — reaches the pair through the feature-gated `test_support`
+/// seam re-exported below.
+pub(crate) mod cancel;
 /// The one way a tool spawns a subprocess: child hardening, the platform
 /// process-tree kill switches, bounded pipe drains, and the wait over
 /// done/cancel/deadline (`run_child`).
@@ -288,23 +295,43 @@ pub mod cancel;
 mod child;
 /// The integration suite's seam into the parts of the tool stack that are
 /// crate-private: the spawn primitive (`run_child`, the spec it takes, the kill
-/// policy it arms, the platform helpers a test observes them with) and the git
-/// group's push, whose kill policy is a value so a case can arm a grace of its
-/// own.
+/// policy it arms, the platform helpers a test observes them with), the per-call
+/// cancel pair (`cancel_pair`, the `CancelSignal` it returns, and the setter that
+/// puts one on a context), and the git group's push, whose kill policy is a value
+/// so a case can arm a grace of its own.
 ///
-/// The modules it draws on are crate-private (`child`, `git::push`), and the
-/// `pub` items such a module holds are reachable from outside only through an
-/// explicit re-export. This one exists only under the crate's `test-utils`
-/// feature (its own dev-dependency enables it for test builds) and is hidden from
-/// the published docs, the same shape as `vm`'s `format_rust_source_for_test`.
+/// The modules it draws on are crate-private (`child`, `cancel`, `git::push`),
+/// and the `pub` items such a module holds are reachable from outside only
+/// through an explicit re-export. This one exists only under the crate's
+/// `test-utils` feature (its own dev-dependency enables it for test builds) and
+/// is hidden from the published docs, the same shape as `vm`'s
+/// `format_rust_source_for_test`.
 #[cfg(feature = "test-utils")]
 #[doc(hidden)]
 pub mod test_support {
+    use super::context::ToolContext;
+
+    // The pair is what a case needs to drive a stop through a real call: the
+    // signal it installs on the context, and the factory that builds a connected
+    // one. `CancelHandle` is deliberately absent — the suite binds it from
+    // `cancel_pair`'s tuple rather than naming the type.
+    pub use super::cancel::{CancelSignal, cancel_pair};
     pub use super::child::test_support::*;
     // The push spawns the real `git` binary, so its escalation case belongs in
     // the subprocess suite; that case supplies its own grace rather than the git
     // group's production one, which is why this entry point exists at all.
     pub use super::git::push::git_push_with_policy_for_test;
+
+    /// Install one call's cancel signal on a context built for a test.
+    ///
+    /// [`ToolContext`]'s `cancel` field is crate-private because the signal type
+    /// is an implementation detail of the tools in this module, so a case that
+    /// wants a real call's stop to reach the tool it drives installs the receiving
+    /// half here — the same value the dispatcher's `for_call` puts on the context,
+    /// with the case keeping the `CancelHandle` that fires it.
+    pub fn install_cancel_signal(ctx: &mut ToolContext, signal: CancelSignal) {
+        ctx.cancel = Some(signal);
+    }
 }
 
 /// The session-level [`ToolContext`](context::ToolContext) and configuration

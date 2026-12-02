@@ -64,6 +64,14 @@
 //!   recognise and drop rather than read as a stop.
 //! - **The send is buffered.** A cancel that lands before the tool reaches its
 //!   wait is still observed when it gets there, so no wakeup is lost to timing.
+//!
+//! # Visibility
+//!
+//! This module is crate-private: a call's cancel signal is an implementation
+//! detail of the tools here, so the pair is not part of the published surface —
+//! `ToolContext::is_cancelled()` is the question a caller asks instead. The
+//! integration suite reaches the pair through the crate's `test_support` seam,
+//! the same way it reaches the spawn primitive in `tools::child`.
 
 use crossbeam_channel::{Receiver, Sender};
 use std::sync::Arc;
@@ -116,8 +124,7 @@ pub fn cancel_pair() -> (CancelSignal, CancelHandle) {
 }
 
 impl CancelSignal {
-    /// A signal that never fires, for direct and test calls with no request
-    /// behind them.
+    /// A signal that never fires, for a test call with no request behind it.
     ///
     /// Backed by [`crossbeam_channel::never`], which is not a channel whose sender
     /// was dropped but a channel that has no sender at all: it never receives a
@@ -128,8 +135,13 @@ impl CancelSignal {
     /// receiver is ready forever with an error.) Its latch has no handle pointing
     /// at it either, so [`is_cancelled`](CancelSignal::is_cancelled) stays `false`
     /// for its whole life — which is what a call nothing can cancel means.
+    #[cfg(test)]
     #[must_use]
     pub fn never() -> Self {
+        // Test-only constructor: a production call carries `None` in
+        // `ToolContext::cancel` for "nothing can cancel this", and only the unit
+        // tests need the connected-but-never-ready shape told apart from it. Kept
+        // `#[cfg(test)]` so a build without the test harness never holds it.
         Self {
             receiver: crossbeam_channel::never(),
             latched: Arc::new(AtomicBool::new(false)),

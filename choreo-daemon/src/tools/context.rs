@@ -153,7 +153,12 @@ pub struct ToolContext {
     /// means stop now. The channel is buffered, so a cancel that lands before
     /// the tool blocks is still observed when it gets there. `None` for direct
     /// and test calls, which have no request behind them.
-    pub cancel: Option<CancelSignal>,
+    ///
+    /// Crate-private because the signal type is an implementation detail of the
+    /// tools in this module: [`is_cancelled`](ToolContext::is_cancelled) is the
+    /// public question a caller asks, and it answers for this signal and the
+    /// cooperative flag both.
+    pub(crate) cancel: Option<CancelSignal>,
     /// How long this call may run before it is stopped, as resolved by the
     /// dispatcher from the tool's own [`Tool::budget`](crate::tools::Tool::budget)
     /// declaration. `None` for direct and test calls (and for tools that run
@@ -213,8 +218,8 @@ impl ToolContext {
     /// budget **and deadline** — a nested call runs on the parent's clock, so the
     /// two must agree about how long the parent has left.
     ///
-    /// Its cancel signal is a [latched-only
-    /// copy](CancelSignal::latched_only) of the parent's: the same latch, so
+    /// Its cancel signal is a latched-only copy (`CancelSignal::latched_only`) of
+    /// the parent's: the same latch, so
     /// [`is_cancelled`](ToolContext::is_cancelled) answers correctly and a nested
     /// child refuses to start once the parent is cancelled — but no receiver, so
     /// the parent's single wakeup is not split. A nested child that is already
