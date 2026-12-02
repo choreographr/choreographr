@@ -30,11 +30,12 @@ use crate::tools::MAX_TOOL_OUTPUT_BYTES;
 use choreo_sanitize::ByteBudget;
 #[cfg(unix)]
 use rustix::event::{PollFd, PollFlags};
+#[cfg(windows)]
 use std::io::Read;
 #[cfg(unix)]
 use std::io::{PipeReader, PipeWriter};
 #[cfg(unix)]
-use std::os::fd::{AsFd, AsRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::mpsc;
 use tracing::debug;
 
@@ -43,7 +44,7 @@ use tracing::debug;
 /// A Unix drain waits in `poll(2)` on its child's pipe, a wait with no other exit
 /// while a surviving grandchild keeps that pipe's write end open — so the stop has
 /// to arrive as another fd becoming readable. [`DrainStop::stop`] writes one byte
-/// into a self-pipe and [`poll_readable`] waits on its read end beside the child's
+/// into a self-pipe and [`PollSet`] waits on its read end beside the child's
 /// pipe; the byte is never read, only waited on.
 #[cfg(unix)]
 pub(super) struct DrainStop {
@@ -140,63 +141,94 @@ fn open_stop_pipe() -> std::io::Result<(DrainStop, DrainStopGuard)> {
     ))
 }
 
-/// Wait until the child's pipe has something to read or the drain is stopped,
-/// using `poll(2)`. Returns `true` when a read should be attempted (data or EOF
-/// pending); returns `false` when the stop fired or `poll` failed, in which case
-/// the caller stops draining.
-///
-/// The wait is event-driven on both sides and has no timeout: `poll(2)` blocks
-/// until one of the two fds is ready, and the stop wakes it through a byte written
-/// into the self-pipe (see [`DrainStop`]). The drain still has to be bounded by
-/// *something*, because after the direct child is reaped a surviving grandchild
-/// (e.g. a backgrounded `sleep 10 &` that inherited the stdout pipe) would
-/// otherwise keep a blocking `read(2)` in the drain thread open until the
-/// grandchild exits on its own — turning a 500ms tool budget into a multi-second
-/// hang.
-///
-/// The child's pipe wins a tie: when it has data or is at EOF the drain reads it
-/// even though a stop is pending, so whatever the child wrote before the stop
-/// landed is still returned and the stop ends the wait only once there is nothing
-/// left to read.
+/// The descriptors one drain waits on, built once and reused for every round:
+/// the child's pipe, plus the stop guard when the platform created one. The set's
+/// membership never changes for the life of a drain, and `poll` overwrites
+/// `revents` on each call, so one set serves every round — a large output's
+/// thousands of waits cost no per-round heap allocation.
 #[cfg(unix)]
-fn poll_readable(fd: rustix::fd::BorrowedFd<'_>, stop: &DrainStopGuard) -> bool {
-    // The poll set: the child's pipe, then the stop guard. `from_borrowed_fd`
-    // takes the fds' own lifetimes instead of borrowing a temporary, so the set is
-    // built once and reused across EINTR retries. A guard that could not be
-    // created is simply absent: the child's pipe is then polled alone, waiting for
-    // data or EOF as it always has, only without a bound.
-    let mut pfds = vec![PollFd::from_borrowed_fd(fd, PollFlags::IN)];
-    if let Some(guard) = stop.pollable() {
-        pfds.push(PollFd::from_borrowed_fd(guard, PollFlags::IN));
+struct PollSet<'a> {
+    fds: [PollFd<'a>; 2],
+    count: usize,
+}
+
+#[cfg(unix)]
+impl<'a> PollSet<'a> {
+    /// Build the set for one drain: slot 0 is the child's pipe and slot 1 the
+    /// stop guard. A guard that could not be created is simply absent — the
+    /// child's descriptor fills slot 1 as well and `count` keeps that slot out of
+    /// the polled slice, so the drain waits for data or EOF alone, with no stop
+    /// signal and so no bound on a surviving grandchild.
+    fn new(fd: BorrowedFd<'a>, stop: &'a DrainStopGuard) -> Self {
+        let child = PollFd::from_borrowed_fd(fd, PollFlags::IN);
+        match stop.pollable() {
+            Some(guard) => Self {
+                fds: [child, PollFd::from_borrowed_fd(guard, PollFlags::IN)],
+                count: 2,
+            },
+            None => Self {
+                fds: [child, PollFd::from_borrowed_fd(fd, PollFlags::IN)],
+                count: 1,
+            },
+        }
     }
-    loop {
-        // No timeout: the only ways out of this call are a ready fd and a failed
-        // poll.
-        match rustix::event::poll(&mut pfds, None) {
-            // poll(2) reports 0 only when the timeout expires, and this call has
-            // none, so it cannot happen here; treating it as a stop keeps a wake
-            // nobody asked for from spinning the loop.
-            Ok(0) => return false,
-            Ok(_) => {
-                // HUP and ERR count as ready: the read that follows returns the
-                // EOF or the error that ends the drain.
-                let child_ready = pfds.first().is_some_and(|child| {
-                    child
-                        .revents()
-                        .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
-                });
-                // Every other fd in the set is the stop guard, so a wake the
-                // child's pipe did not cause is the stop.
-                return child_ready;
-            }
-            // rustix does not auto-retry EINTR, so the INTR branch loops back to
-            // match libc's behaviour.
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => {
-                debug!(error = %e, "poll on child pipe failed; stopping drain");
-                return false;
+
+    /// Wait until the child's pipe has something to read or the drain is
+    /// stopped, using `poll(2)`. Returns `true` when a read should be attempted
+    /// (data or EOF pending); returns `false` when the stop fired or `poll`
+    /// failed, in which case the caller stops draining.
+    ///
+    /// The wait is event-driven on both sides and has no timeout: `poll(2)`
+    /// blocks until one of the two fds is ready, and the stop wakes it through a
+    /// byte written into the self-pipe (see [`DrainStop`]). The drain still has
+    /// to be bounded by *something*, because after the direct child is reaped a
+    /// surviving grandchild (e.g. a backgrounded `sleep 10 &` that inherited the
+    /// stdout pipe) would otherwise keep a blocking `read(2)` in the drain thread
+    /// open until the grandchild exits on its own — turning a 500ms tool budget
+    /// into a multi-second hang.
+    ///
+    /// The child's pipe wins a tie: when it has data or is at EOF the drain
+    /// reads it even though a stop is pending, so whatever the child wrote
+    /// before the stop landed is still returned and the stop ends the wait only
+    /// once there is nothing left to read.
+    fn wait(&mut self) -> bool {
+        loop {
+            // No timeout: the only ways out of this call are a ready fd and a
+            // failed poll.
+            match rustix::event::poll(self.polled(), None) {
+                // poll(2) reports 0 only when the timeout expires, and this call
+                // has none, so it cannot happen here; treating it as a stop keeps
+                // a wake nobody asked for from spinning the loop.
+                Ok(0) => return false,
+                Ok(_) => {
+                    // HUP and ERR count as ready: the read that follows returns
+                    // the EOF or the error that ends the drain.
+                    let child_ready = self.fds.first().is_some_and(|child| {
+                        child
+                            .revents()
+                            .intersects(PollFlags::IN | PollFlags::HUP | PollFlags::ERR)
+                    });
+                    // Every other fd in the set is the stop guard, so a wake the
+                    // child's pipe did not cause is the stop.
+                    return child_ready;
+                }
+                // rustix does not auto-retry EINTR, so the INTR branch loops back
+                // to match libc's behaviour.
+                Err(rustix::io::Errno::INTR) => {}
+                Err(e) => {
+                    debug!(error = %e, "poll on child pipe failed; stopping drain");
+                    return false;
+                }
             }
         }
+    }
+
+    /// The polled slice: the slots the set actually holds. `count` never exceeds
+    /// the array's length, so the fallback is unreachable — and a degenerate
+    /// empty set would report no ready fd rather than panic.
+    fn polled(&mut self) -> &mut [PollFd<'a>] {
+        let count = self.count;
+        self.fds.get_mut(..count).unwrap_or_default()
     }
 }
 
@@ -228,13 +260,13 @@ fn accumulate_chunk(budget: &mut Option<ByteBudget>, full: &mut Vec<u8>, chunk: 
     }
 }
 
-/// Read `reader` (whose raw fd must be `fd`) to EOF, or until the drain is
-/// stopped, returning everything read. `on_data` is invoked with each chunk
-/// (used for line-streaming). [`DrainAccumulate::Capped`] bounds the returned
-/// buffer at `n` bytes — the *first* `n` bytes are kept, matching the byte-cap
-/// truncation the final tool result applies — while `on_data` still sees every
-/// chunk and the drain keeps consuming, so a child that out-produces the cap can
-/// never deadlock on a full pipe.
+/// Read `reader`'s descriptor to EOF, or until the drain is stopped, returning
+/// everything read. `on_data` is invoked with each chunk (used for
+/// line-streaming). [`DrainAccumulate::Capped`] bounds the returned buffer at `n`
+/// bytes — the *first* `n` bytes are kept, matching the byte-cap truncation the
+/// final tool result applies — while `on_data` still sees every chunk and the
+/// drain keeps consuming, so a child that out-produces the cap can never deadlock
+/// on a full pipe.
 ///
 /// The fd is put in non-blocking mode first so the drain loop can consume every
 /// byte available per `poll` verdict (full throughput for large outputs) without
@@ -243,19 +275,22 @@ fn accumulate_chunk(budget: &mut Option<ByteBudget>, full: &mut Vec<u8>, chunk: 
 /// — the code falls back to reading a single chunk per poll verdict, which is
 /// safe but slower.
 #[cfg(unix)]
-pub(super) fn drain_fd<R: Read + AsFd>(
-    mut reader: R,
+pub(super) fn drain_fd<R: AsFd>(
+    reader: R,
     stop: &DrainStopGuard,
     on_data: &mut dyn FnMut(&[u8]),
     accumulate: DrainAccumulate,
 ) -> Vec<u8> {
-    // Keep the raw fd around purely for the trace log below; all syscalls use
-    // the BorrowedFd from `reader.as_fd()`, so there is no raw-fd unsafe.
-    let fd = reader.as_fd().as_raw_fd();
-    let nonblocking = set_nonblocking(reader.as_fd()).is_ok();
+    // The one descriptor this drain polls and reads. Both go through the borrow
+    // rather than through `Read` on `reader`, because the poll set holds that
+    // borrow for the drain's whole life while the set is reused across rounds;
+    // `reader` is kept only to own the pipe's read end until the last round. No
+    // raw-fd unsafe is involved.
+    let fd = reader.as_fd();
+    let nonblocking = set_nonblocking(fd).is_ok();
     if !nonblocking {
         debug!(
-            fd,
+            fd = fd.as_raw_fd(),
             "could not set child pipe non-blocking; draining one chunk per poll"
         );
     }
@@ -269,15 +304,16 @@ pub(super) fn drain_fd<R: Read + AsFd>(
         DrainAccumulate::Capped(cap) => Some(ByteBudget::new(cap)),
     };
     let mut buf = [0u8; 8192];
+    let mut set = PollSet::new(fd, stop);
     loop {
-        if !poll_readable(reader.as_fd(), stop) {
+        if !set.wait() {
             break;
         }
         // Drain everything currently buffered (non-blocking reads loop until
         // EAGAIN). In the blocking-fd fallback, read at most once per poll
         // verdict so the read is always bounded by the poll result.
         loop {
-            match reader.read(&mut buf) {
+            match rustix::io::read(fd, &mut buf) {
                 Ok(0) => return full, // EOF: all pipe write ends are closed
                 Ok(n) => {
                     // `n <= buf.len()` by the read() contract; fallback is unreachable.
@@ -295,8 +331,8 @@ pub(super) fn drain_fd<R: Read + AsFd>(
                         break; // blocking fallback: one read per poll
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break, // drained
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                Err(rustix::io::Errno::WOULDBLOCK) => break, // drained
+                Err(rustix::io::Errno::INTR) => {
                     if !nonblocking {
                         break; // avoid a blocking re-read on the fallback path
                     }
@@ -409,10 +445,11 @@ pub(super) fn drain_reader<R: Read + Send>(
 /// reaped once the buffer has been delivered; on the give-up path it is dropped
 /// instead, detaching the (wedged) thread.
 ///
-/// Unix: non-blocking reads, bounded by the stop signal (see [`DrainStop`]).
-/// Windows: blocking reads, bounded by the Job Object (see [`drain_reader`]).
+/// Unix: non-blocking reads off the descriptor, bounded by the stop signal (see
+/// [`DrainStop`]). Windows: blocking reads, bounded by the Job Object (see
+/// [`drain_reader`]).
 #[cfg(unix)]
-pub(super) fn spawn_capped_drain<R: Read + AsFd + Send + 'static>(
+pub(super) fn spawn_capped_drain<R: AsFd + Send + 'static>(
     reader: R,
     stop: DrainStopGuard,
 ) -> Drain<Vec<u8>> {

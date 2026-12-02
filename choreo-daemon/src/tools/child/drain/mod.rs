@@ -37,7 +37,7 @@ use std::process::{ChildStderr, ChildStdout, Output};
 #[cfg(windows)]
 use std::sync::Arc;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
 
 /// How long a drain is given to deliver its completion message after the direct
@@ -53,6 +53,10 @@ use tracing::warn;
 /// terminated to force EOF (killing the survivor — the only way to close the
 /// write-end a blocking read waits on), then [`DRAIN_DETACH_GRACE`] is given for
 /// delivery.
+///
+/// A streamed run's two line drains share one grace rather than taking a copy
+/// each, because they have been draining concurrently since the run started (see
+/// [`collect_line_drains`]).
 const DRAIN_COMPLETION_GRACE: Duration = Duration::from_secs(1);
 
 /// Bound for joining a thread after it has been given every chance to finish: a
@@ -90,12 +94,17 @@ enum Unwedge {
 
 impl Unwedge {
     /// The unwedge this platform can offer the run.
-    fn for_run(isolation: &Isolation) -> Self {
+    fn for_run(
+        // A Unix run holds no handle to a survivor: nothing can close the pipe
+        // write-end it keeps open, so `isolation` goes unused there.
+        #[cfg_attr(
+            unix,
+            expect(unused_variables, reason = "a Unix run holds no handle to a survivor")
+        )]
+        isolation: &Isolation,
+    ) -> Self {
         #[cfg(unix)]
         {
-            // A Unix run holds no handle to a survivor, so nothing can close the
-            // pipe write-end it keeps open: the thread is detached instead.
-            let _ = isolation;
             Self::Detach
         }
         #[cfg(windows)]
@@ -330,9 +339,10 @@ impl StreamedDrains {
 /// substitutes an empty buffer. A drain whose thread panicked before delivering
 /// disconnects its channel and yields `T::default()`.
 ///
-/// `grace` is the caller's bound (always [`DRAIN_COMPLETION_GRACE`] in production,
-/// and zero in the detach tests, which must not wait on a clock); `name` appears
-/// in the warnings so a wedged stream is identifiable.
+/// `grace` is the caller's bound — [`DRAIN_COMPLETION_GRACE`] in production, as
+/// one deadline shared by a streamed run's two drains (see
+/// [`collect_line_drains`]), and zero in the detach tests, which must not wait on
+/// a clock; `name` appears in the warnings so a wedged stream is identifiable.
 fn collect_drain<T: Default>(
     drain: Option<Drain<T>>,
     unwedge: &Unwedge,
@@ -389,9 +399,19 @@ fn collect_drain<T: Default>(
 /// are waited on in turn and the merge channel disconnects once both have
 /// finished. Neither carries a value — a line drain's body belongs to the merger
 /// — so the collected `()` is dropped.
+///
+/// `grace` bounds the **pair**, not each drain: both have been draining
+/// concurrently since the run started, so the deadline is fixed once and each
+/// drain is armed with what is left of it. A drain given its own full copy would
+/// double the bound a wedged stream costs before the merger's own grace even
+/// starts.
 fn collect_line_drains(stdout: Drain<()>, stderr: Drain<()>, unwedge: &Unwedge, grace: Duration) {
+    let deadline = Instant::now() + grace;
     for (drain, name) in [(stdout, "stdout"), (stderr, "stderr")] {
-        let _ = collect_drain(Some(drain), unwedge, grace, name);
+        // What is left of the pair's budget. A deadline the first drain already
+        // spent yields zero, so the second can never push the pair past its bound.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let _ = collect_drain(Some(drain), unwedge, remaining, name);
     }
 }
 
