@@ -29,7 +29,7 @@ use std::{
 
 use super::ToolError;
 use super::child::{KillPolicy, OutputMode, SpawnError, SpawnSpec, run_child};
-use super::run::{RunControl, cancelled_message};
+use super::run::{RunControl, cancelled_message, stop_message};
 use super::shell_util::RecordFraming;
 use zlob::{ZlobFlags, ZlobPattern};
 
@@ -223,7 +223,7 @@ pub(crate) fn run_git_command(
     // The message names the reason and the budget, and nothing else — no
     // arguments, no stderr, no remote URL, since a remote can carry a credential
     // inline and the reason is all the model needs to know.
-    if let Some(message) = run.stopped(stop, GIT_STEP) {
+    if let Some(message) = stop_message(stop, GIT_STEP, run.budget()) {
         return Err(ToolError::Other(message));
     }
     Ok(output)
@@ -759,18 +759,16 @@ mod tests {
     fn a_finished_run_is_a_real_result_and_a_stopped_one_is_an_error() {
         // Only a stop that actually landed is reported, and it must never be
         // rendered as a completed push. The wording is the shared stop vocabulary
-        // (`RunControl::stopped`): the step, the reason, and — for a timeout — the
-        // budget.
+        // (`stop_message`): the step, the reason, and — for a timeout — the budget
+        // the invocation was armed with.
         let run = RunControl::direct(GIT_TIMEOUT);
-        assert!(run.stopped(None, GIT_STEP).is_none());
+        assert!(stop_message(None, GIT_STEP, run.budget()).is_none());
 
-        let timed_out = run
-            .stopped(Some(Stop::TimedOut), GIT_STEP)
+        let timed_out = stop_message(Some(Stop::TimedOut), GIT_STEP, run.budget())
             .expect("a timed-out run is an error");
         assert_eq!(timed_out, "git command timed out after 600s");
 
-        let cancelled = run
-            .stopped(Some(Stop::Cancelled), GIT_STEP)
+        let cancelled = stop_message(Some(Stop::Cancelled), GIT_STEP, run.budget())
             .expect("a cancelled run is an error");
         assert_eq!(cancelled, "git command was cancelled");
         // A refused spawn (the cancel arrived before the child started) is the

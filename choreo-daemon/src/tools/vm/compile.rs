@@ -10,7 +10,7 @@
 
 use super::boilerplate::build_boilerplate;
 use crate::tools::child::{KillPolicy, OutputMode, SpawnError, SpawnSpec, Stop, run_child};
-use crate::tools::run::{RunControl, cancelled_message};
+use crate::tools::run::{RunControl, cancelled_message, stop_message};
 use crate::tools::shell_util::RecordFraming;
 use std::io::{Seek as _, SeekFrom, Write};
 use std::process::{Command, Stdio};
@@ -245,12 +245,10 @@ pub(super) fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, Stri
             // `Some(Stop::TimedOut)` always maps to a message; the default is
             // unreachable. The budget is the probe's own clamped one — the number
             // that expired — which is not the control's.
-            return Err(RunControl::stopped_at(
-                probe_stop,
-                "rustc +stable --version",
-                probe_budget,
-            )
-            .unwrap_or_default());
+            return Err(
+                stop_message(probe_stop, "rustc +stable --version", probe_budget)
+                    .unwrap_or_default(),
+            );
         }
         None => {}
     }
@@ -331,7 +329,7 @@ pub(super) fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, Stri
     // The report names the budget the build was armed with, not the call's
     // resolution-time number: clamped to the call's remainder, the smaller one is
     // what actually expired.
-    if let Some(message) = RunControl::stopped_at(stop, "compilation", build_budget) {
+    if let Some(message) = stop_message(stop, "compilation", build_budget) {
         warn!(
             budget_secs = build_budget.as_secs(),
             cancelled = matches!(stop, Some(Stop::Cancelled)),

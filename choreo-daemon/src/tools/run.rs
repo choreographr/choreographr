@@ -8,8 +8,8 @@
 //! re-derives a budget, a signal, or a message of its own. The one number it
 //! does hand in is a step's own budget — the clamped
 //! [`RunControl::step_budget`] a multi-child call arms each child with — and
-//! [`RunControl::stopped_at`] takes it as an argument so the report names the
-//! number that expired rather than the control's.
+//! [`stop_message`] takes it as an argument so the report names the number that
+//! expired rather than whatever another control carries.
 //!
 //! A step that never started is the other half of the same vocabulary. The spawn
 //! primitive reports it as a typed [`SpawnError`] rather than as a message, and
@@ -138,50 +138,6 @@ impl<'a> RunControl<'a> {
         self.cancel.is_some_and(CancelSignal::is_cancelled)
     }
 
-    /// The message for a child that did not exit on its own, or `None` when it
-    /// did — for a tool whose single child was armed with exactly
-    /// [`budget`](RunControl::budget).
-    ///
-    /// The one stop vocabulary every tool family reports in, so a timeout and a
-    /// cancel read the same way whichever tool hit them. The message names the
-    /// step and the reason, and — for a timeout — the budget the control carries:
-    /// never the argv, the source text, or the captured output, because the model
-    /// needs to know why the step stopped, not what it was doing with which
-    /// arguments. `step` is the human-readable name of the work ("git command",
-    /// "compilation"), so a tool that runs several children names the one that
-    /// stopped.
-    ///
-    /// A step armed with a budget of its own must use
-    /// [`stopped_at`](RunControl::stopped_at) instead: this form always reports
-    /// the control's budget, which a step's clamped one is not.
-    #[must_use]
-    pub(crate) fn stopped(&self, stop: Option<Stop>, step: &str) -> Option<String> {
-        Self::stopped_at(stop, step, self.budget)
-    }
-
-    /// [`stopped`](RunControl::stopped) for a step armed with a budget of its own:
-    /// a multi-child call hands each child `step_budget`, which is the call's
-    /// remainder clamped by the step's ceiling and therefore not the number this
-    /// control carries. The report must name the budget that actually expired.
-    ///
-    /// The wording lives here alone so the two forms cannot drift; they differ
-    /// only in which number fills the timeout clause. `None` is still a child that
-    /// exited on its own, and a cancel names no budget at all.
-    ///
-    /// An associated function, not a method, because the report is a function of
-    /// the stop, the step name and that budget alone: a receiver would add no
-    /// information, and its own `budget` is the wrong number here.
-    #[must_use]
-    pub(crate) fn stopped_at(stop: Option<Stop>, step: &str, budget: Duration) -> Option<String> {
-        match stop {
-            // `run_child` reports a stop only for a trigger that actually fired
-            // on a running child, so no stop means a real result.
-            None => None,
-            Some(Stop::TimedOut) => Some(format!("{step} timed out after {}s", budget.as_secs())),
-            Some(Stop::Cancelled) => Some(cancelled_message(step)),
-        }
-    }
-
     /// What is left of the call's deadline, or `None` when it has none.
     /// Saturating: an expired deadline is `Duration::ZERO`, never an underflow.
     fn remaining(&self) -> Option<Duration> {
@@ -190,14 +146,44 @@ impl<'a> RunControl<'a> {
     }
 }
 
+/// The message for a child that did not exit on its own, or `None` when it did —
+/// the one stop vocabulary every tool family reports in.
+///
+/// A timeout and a cancel read the same way whichever tool hit them. The message
+/// names the step and the reason, and never the argv, the source text, or the
+/// captured output: the model needs to know why the step stopped, not what it was
+/// doing with which arguments. `step` is the human-readable name of the work
+/// ("git command", "compilation"), so a tool that runs several children names the
+/// one that stopped, and a cancel delegates to [`cancelled_message`] so a stop
+/// that landed on a running child and a spawn refused before it started read in
+/// one wording.
+///
+/// `budget` is the number the caller ARMED the child with, and a timeout names it
+/// because that is the number which actually expired. It is an argument rather
+/// than a number read off a control because the two are not always equal: a
+/// multi-child call hands each child [`RunControl::step_budget`] — the call's
+/// remainder clamped by the step's ceiling — so a single-child tool passes
+/// [`RunControl::budget`] and a step of a longer sequence passes its own clamped
+/// number, which may be the smaller one.
+#[must_use]
+pub(crate) fn stop_message(stop: Option<Stop>, step: &str, budget: Duration) -> Option<String> {
+    match stop {
+        // `run_child` reports a stop only for a trigger that actually fired on a
+        // running child, so no stop means a real result.
+        None => None,
+        Some(Stop::TimedOut) => Some(format!("{step} timed out after {}s", budget.as_secs())),
+        Some(Stop::Cancelled) => Some(cancelled_message(step)),
+    }
+}
+
 /// The message for a step that never started because the call was already
 /// cancelled.
 ///
 /// The refused-spawn shape has no [`Stop`] to map — nothing ran, so no trigger
 /// landed — but it is the same user action as a cancel that stopped a running
-/// child, and it must read the same way ([`RunControl::stopped`] uses this
-/// function for its own `Stop::Cancelled` arm). One wording for a cancel,
-/// whichever side of the spawn it arrived on.
+/// child, and it must read the same way ([`stop_message`] uses this function for
+/// its own `Stop::Cancelled` arm). One wording for a cancel, whichever side of
+/// the spawn it arrived on.
 #[must_use]
 pub(crate) fn cancelled_message(step: &str) -> String {
     format!("{step} was cancelled")
@@ -403,71 +389,53 @@ mod tests {
     /// the budget that actually expired: one vocabulary for every tool family.
     #[test]
     fn a_stopped_child_maps_to_the_shared_vocabulary() {
-        let run = RunControl::direct(Duration::from_secs(60));
-        assert_eq!(run.stopped(None, "compilation"), None);
+        let minute = Duration::from_secs(60);
+        assert_eq!(stop_message(None, "compilation", minute), None);
         assert_eq!(
-            run.stopped(Some(Stop::TimedOut), "compilation").as_deref(),
+            stop_message(Some(Stop::TimedOut), "compilation", minute).as_deref(),
             Some("compilation timed out after 60s"),
             "a timeout names the step and the budget that expired"
         );
         assert_eq!(
-            run.stopped(Some(Stop::Cancelled), "compilation").as_deref(),
+            stop_message(Some(Stop::Cancelled), "compilation", minute).as_deref(),
             Some("compilation was cancelled")
         );
 
-        // The number is the budget the control carries, not a hard-coded 60.
-        let short = RunControl::direct(Duration::from_secs(5));
+        // The number is the budget the caller passes, not a hard-coded 60.
         assert_eq!(
-            short
-                .stopped(Some(Stop::TimedOut), "git command")
-                .as_deref(),
+            stop_message(Some(Stop::TimedOut), "git command", Duration::from_secs(5)).as_deref(),
             Some("git command timed out after 5s")
         );
-    }
 
-    /// A step's report names the budget the STEP was armed with, not the one the
-    /// control carries: a multi-child call clamps each child's ceiling to the
-    /// call's remainder, and the number that expired is the child's.
-    #[test]
-    fn a_step_reports_the_budget_it_was_armed_with() {
+        // A single-child tool passes the control's own budget — the number it
+        // armed its child with — so `git_push` and the shell group report in
+        // exactly the same shape as the step below.
         let run = RunControl::direct(Duration::from_secs(600));
+        assert_eq!(
+            stop_message(Some(Stop::TimedOut), "compilation", run.budget()).as_deref(),
+            Some("compilation timed out after 600s")
+        );
+
+        // A multi-child call arms each child with `step_budget`, so the report
+        // names the budget the STEP was given. The number came from that caller,
+        // not from the control: a 600 s control asked about a 17 s step must not
+        // fall back to its own budget.
         let step_budget = Duration::from_secs(17);
         assert_eq!(
-            RunControl::stopped_at(Some(Stop::TimedOut), "compilation", step_budget).as_deref(),
+            stop_message(Some(Stop::TimedOut), "compilation", step_budget).as_deref(),
             Some("compilation timed out after 17s"),
             "the step's own clamped budget is the number that expired"
         );
-        // That number came from the caller, not from the control: a 600 s control
-        // asked about a 17 s step must not fall back to its own budget.
-        assert_eq!(run.budget(), Duration::from_secs(600));
-        // The step's budget only fills the timeout clause: the other two outcomes
-        // read exactly as the control-budget form does.
+        // The budget only fills the timeout clause: the other two outcomes name
+        // no number at all.
         assert_eq!(
-            RunControl::stopped_at(Some(Stop::Cancelled), "compilation", step_budget).as_deref(),
+            stop_message(Some(Stop::Cancelled), "compilation", step_budget).as_deref(),
             Some("compilation was cancelled")
         );
         assert_eq!(
-            RunControl::stopped_at(None, "compilation", step_budget),
+            stop_message(None, "compilation", step_budget),
             None,
             "a child that exited on its own has no stop report"
-        );
-    }
-
-    /// [`RunControl::stopped`] passes the control's own budget, so a single-child
-    /// tool armed from [`RunControl::budget`] keeps naming the number it armed
-    /// the child with.
-    #[test]
-    fn stopped_delegates_to_the_controls_own_budget() {
-        let run = RunControl::direct(Duration::from_secs(60));
-        assert_eq!(
-            run.stopped(Some(Stop::TimedOut), "compilation").as_deref(),
-            Some("compilation timed out after 60s"),
-            "the control-budget form reports the budget the control carries"
-        );
-        assert_eq!(
-            run.stopped(Some(Stop::TimedOut), "compilation"),
-            RunControl::stopped_at(Some(Stop::TimedOut), "compilation", Duration::from_secs(60)),
-            "both forms render the same wording"
         );
     }
 
@@ -475,8 +443,11 @@ mod tests {
     /// cancel, whichever side of the spawn it arrived on.
     #[test]
     fn cancelled_message_matches_a_cancel_that_landed_on_a_child() {
-        let stop = RunControl::direct(Duration::from_secs(30))
-            .stopped(Some(Stop::Cancelled), "git command");
+        let stop = stop_message(
+            Some(Stop::Cancelled),
+            "git command",
+            Duration::from_secs(30),
+        );
         assert_eq!(
             stop.as_deref(),
             Some(cancelled_message("git command").as_str())
