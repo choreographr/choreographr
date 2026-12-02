@@ -29,7 +29,7 @@ use std::{
 
 use super::ToolError;
 use super::child::{KillPolicy, OutputMode, SpawnError, SpawnSpec, run_child};
-use super::run::{RunControl, cancelled_message, stop_message};
+use super::run::{RunControl, cancelled_message, out_of_time_message, stop_message};
 use super::shell_util::RecordFraming;
 use zlob::{ZlobFlags, ZlobPattern};
 
@@ -174,9 +174,11 @@ const GIT_STEP: &str = "git command";
 /// stopped when its cancel signal fires, and its whole process group is killed —
 /// the same primitive every shell tool uses. A stopped run is an error, never a
 /// partial result a caller could render as a completed push. An invocation that
-/// the call's latch refuses to start comes back as [`SpawnError::Cancelled`] and
-/// is reported as the cancellation — never as a "failed to run git" one: the
-/// binary is fine, the call was cancelled.
+/// nothing could start comes back as a refusal and is reported as one — the
+/// cancellation when the call's latch stopped it ([`SpawnError::Cancelled`]), the
+/// timeout when its budget was already spent ([`SpawnError::OutOfTime`]) — never as
+/// a "failed to run git" one: the binary is fine, the call was cancelled or out of
+/// time.
 ///
 /// `kill` is the caller's, because how long a stopping tree has to clean up is a
 /// policy of the group that owns the invocation, not of the primitive that sends
@@ -210,6 +212,11 @@ pub(crate) fn run_git_command(
         // broken when the user simply cancelled.
         Err(SpawnError::Cancelled) => {
             return Err(ToolError::Other(cancelled_message(GIT_STEP)));
+        }
+        // The call's own budget was spent before this step reached the spawn, so
+        // the binary is fine and nothing ran.
+        Err(SpawnError::OutOfTime) => {
+            return Err(ToolError::Other(out_of_time_message(GIT_STEP)));
         }
         // A genuine failure keeps its own message under the group's framing,
         // whether or not the call happened to be cancelled at the same time.

@@ -14,9 +14,10 @@
 //! A step that never started is the other half of the same vocabulary. The spawn
 //! primitive reports it as a typed [`SpawnError`] rather than as a message, and
 //! [`spawn_error`] is the one mapping from that type into what the model reads: a
-//! cancel becomes [`cancelled_message`] under the name of the step that did not
-//! run, and a real failure keeps the message its own layer wrote. No call site
-//! asks the cancel latch which of the two it got — the return value already says.
+//! cancel becomes [`cancelled_message`] and a spent budget [`out_of_time_message`],
+//! each under the name of the step that did not run, and a real failure keeps the
+//! message its own layer wrote. No call site asks the cancel latch which of them it
+//! got — the return value already says.
 
 use std::time::{Duration, Instant};
 
@@ -75,9 +76,8 @@ impl<'a> RunControl<'a> {
     /// [`clamp_to_remaining`] and [`ToolContext::remaining`]) because the
     /// context's budget is the CALL's ceiling: a step of a multi-child call gets
     /// what earlier steps did not spend, and no child can outlive the call that
-    /// asked for it. A spent deadline arms the child with `Duration::ZERO`, whose
-    /// timer arm fires at once rather than starting work the call has no time
-    /// for.
+    /// asked for it. A spent deadline arms the child with `Duration::ZERO`, which
+    /// the spawn refuses rather than starting work the call has no time for.
     #[must_use]
     pub(crate) fn from_context(ctx: Option<&'a ToolContext>, ceiling: Duration) -> Self {
         let mut run = Self {
@@ -204,9 +204,24 @@ pub(crate) fn cancelled_message(step: &str) -> String {
     format!("{step} was cancelled")
 }
 
-/// A spawn refusal in the tool's own error type and the shared stop vocabulary:
-/// a cancel reads as `"{step} was cancelled"` wherever it landed, and a real
-/// failure keeps its own message.
+/// The message for a step that never started because the call's budget was already
+/// spent by the time it got there.
+///
+/// The timeout's refused-spawn shape, following the same rule [`cancelled_message`]
+/// does: one wording per reason, on both sides of the spawn — so the reason word is
+/// the one [`stop_message`]'s timeout arm uses for a child that did run. A refusal
+/// says `timed out before it started` where a running child says `timed out after
+/// Ns`, and no number is named because nothing expired during this step: the whole
+/// budget was already gone.
+#[must_use]
+pub(crate) fn out_of_time_message(step: &str) -> String {
+    format!("{step} timed out before it started")
+}
+
+/// A spawn refusal in the tool's own error type and the shared stop vocabulary: a
+/// cancel reads as `"{step} was cancelled"` wherever it landed, a spent budget as
+/// `"{step} timed out before it started"`, and a real failure keeps its own
+/// message.
 ///
 /// The one mapping every family that spawns a child goes through. `step` is the
 /// human-readable name of the work that did not start — "command" for the shell
@@ -216,7 +231,8 @@ pub(crate) fn cancelled_message(step: &str) -> String {
 pub(crate) fn spawn_error(error: SpawnError, step: &str) -> ToolExecError {
     match error {
         SpawnError::Cancelled => ToolExecError(cancelled_message(step)),
-        // A failure that is not a cancel already names itself: the platform's
+        SpawnError::OutOfTime => ToolExecError(out_of_time_message(step)),
+        // A failure that is not a refusal already names itself: the platform's
         // message, or the one the tool wrapped around it.
         SpawnError::Failed(error) => error,
     }
@@ -526,5 +542,33 @@ mod tests {
         );
         assert_eq!(failed.to_string(), "git: command not found");
         assert!(!failed.to_string().contains("cancelled"), "{failed}");
+    }
+
+    /// The refused-spawn timeout wording follows the cancel's rule: it names the
+    /// step and uses the same reason word [`stop_message`]'s timeout arm does, so a
+    /// step that got no time at all is not mistaken for some other failure. The
+    /// number is left out — nothing expired during this step.
+    #[test]
+    fn a_spent_budget_refusal_maps_into_the_shared_stop_vocabulary() {
+        assert_eq!(
+            out_of_time_message("compilation"),
+            "compilation timed out before it started"
+        );
+        assert_eq!(
+            spawn_error(SpawnError::OutOfTime, "git command").to_string(),
+            "git command timed out before it started"
+        );
+
+        // The phrase belongs to this shape alone: neither the cancel's wording nor
+        // a real failure borrows it.
+        assert!(
+            !cancelled_message("git command").contains("timed out before it started"),
+            "a cancel is not a timeout"
+        );
+        let failed = spawn_error(
+            SpawnError::Failed(ToolExecError("git: command not found".into())),
+            "git command",
+        );
+        assert!(!failed.to_string().contains("timed out before it started"));
     }
 }

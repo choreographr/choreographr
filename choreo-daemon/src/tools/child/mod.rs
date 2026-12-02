@@ -55,7 +55,7 @@
 //! the remainder is measured from lives on the call's context
 //! (`ToolContext::deadline`).
 //!
-//! # A cancelled call starts nothing
+//! # A call that cannot run starts nothing
 //!
 //! The wait arms stop a child that is already running; they cannot stop a child
 //! that does not exist yet. That gap matters because one call runs several
@@ -64,21 +64,32 @@
 //! the message, so the next child would start with an empty queue and run to its
 //! full budget on a call the dispatcher had already reported as cancelled.
 //!
-//! [`run_child`] therefore reads the signal's latch before it spawns anything and
-//! refuses outright when the call is already cancelled (see
-//! [`CancelSignal::is_cancelled`]). The two halves are complementary and leave no
+//! [`run_child`] therefore reads both stop triggers before it spawns anything and
+//! refuses outright once either has already fired: the signal's latch for a cancel
+//! (see [`CancelSignal::is_cancelled`]), and a budget already clamped to
+//! [`Duration::ZERO`] for a deadline the call no longer has (see
+//! [`clamp_to_remaining`]). The cancel's two halves are complementary and leave no
 //! window between them: [`CancelHandle::send`](super::cancel::CancelHandle::send)
 //! latches *before* it sends, so a cancel that has happened is always visible to
 //! the pre-spawn latch read, and a cancel that has not happened yet is delivered
 //! to the wait through the channel.
 //!
-//! The refusal is a variant of its own ([`SpawnError::Cancelled`]), not a message:
-//! a caller that received one string for both shapes would have to ask the latch
-//! afterwards whether a failed spawn was really a cancel, and that guess is wrong
-//! exactly when the two coincide — a step that genuinely could not start on a call
-//! that was also cancelled. With the shapes kept apart, every tool renders the
-//! cancel in the one shared stop vocabulary (`super::run::spawn_error`) under the
-//! name of the step that never ran, and reports a real failure as itself.
+//! The spent budget is the trigger the timer arm cannot cover on its own. A zero
+//! budget arms that arm to fire at once, but only *after* the spawn — the child has
+//! already run its `exec`, so a command with side effects happened for a call with
+//! no time left to let it finish. Refusing at the spawn is what makes the timer
+//! arm's immediacy mean something rather than a kill one instruction later. The
+//! cancel gate is read first, so a call that is both cancelled and out of time
+//! reports the user's action rather than the clock.
+//!
+//! Each refusal is a variant of its own ([`SpawnError::Cancelled`],
+//! [`SpawnError::OutOfTime`]), not a message: a caller that received one string for
+//! both shapes would have to ask the latch afterwards whether a failed spawn was
+//! really a cancel, and that guess is wrong exactly when the two coincide — a step
+//! that genuinely could not start on a call that was also cancelled. With the
+//! shapes kept apart, every tool renders the refusal in the one shared stop
+//! vocabulary (`super::run::spawn_error`) under the name of the step that never
+//! ran, and reports a real failure as itself.
 //!
 //! # The safety precondition: this module owns the spawn
 //!
@@ -288,18 +299,19 @@ pub(super) fn budget_millis(budget: Duration) -> u64 {
 ///
 /// `remaining` is `None` for a call with no dispatcher behind it (a direct or
 /// test call), which is unbounded: the ceiling stands alone. A spent deadline is
-/// `Duration::ZERO`, which arms the timer arm immediately rather than starting a
-/// child the call has no time for.
+/// `Duration::ZERO`, which [`run_child`] refuses at the spawn rather than starting
+/// a child the call has no time for.
 pub(crate) fn clamp_to_remaining(budget: Duration, remaining: Option<Duration>) -> Duration {
     remaining.map_or(budget, |remaining| budget.min(remaining))
 }
 
 /// Why [`run_child`] produced no output.
 ///
-/// Two user actions, kept apart by the type rather than described by a message: a
-/// cancel that arrived before the spawn ran nothing at all, while a failure tried
-/// to start a child (or did start one) and something went wrong. A single string
-/// for both would force every caller to ask the call's latch afterwards which one
+/// The pre-spawn refusals are kept apart by the type rather than described by a
+/// message: a cancel that arrived before the spawn, and a budget already spent by
+/// the time the step got there, each ran nothing at all — while a failure tried to
+/// start a child (or did start one) and something went wrong. A single string for
+/// all three would force every caller to ask the call's latch afterwards which one
 /// it got — a guess that reports a cancel for a spawn that genuinely broke on a
 /// call that happened to be cancelled too.
 #[derive(Debug)]
@@ -308,6 +320,14 @@ pub enum SpawnError {
     /// ran. Typed rather than a message so a caller cannot mistake a cancel for a
     /// broken binary, and so every tool reports it in the shared stop vocabulary.
     Cancelled,
+    /// The call's budget was already spent when the step reached the spawn, so
+    /// nothing ran.
+    ///
+    /// The timeout's pre-spawn shape, symmetric with [`SpawnError::Cancelled`]
+    /// (which is the cancel's): typed rather than a message so no caller has to
+    /// guess from a string, and so every tool reports it in the shared stop
+    /// vocabulary.
+    OutOfTime,
     /// The child could not be spawned, its platform isolation could not be
     /// installed, a streamed run's pipes were not piped, or the wait failed.
     Failed(ToolExecError),
@@ -321,18 +341,22 @@ impl std::fmt::Display for SpawnError {
             // line). It still says a cancel rather than naming a program that was
             // never run.
             Self::Cancelled => f.write_str("the call was cancelled before this step started"),
+            // The same fallback for the other refusal, so a flattened error says
+            // the call had no time left rather than naming a program that was
+            // never run.
+            Self::OutOfTime => f.write_str("the call was out of time before this step started"),
             Self::Failed(error) => write!(f, "{error}"),
         }
     }
 }
 
 // The wrapped failure is this type's source, so a caller that prints a
-// `SpawnError` with its cause chain still reaches the OS error underneath. The
-// cancel has none: nothing ran, so there is nothing deeper to report.
+// `SpawnError` with its cause chain still reaches the OS error underneath. The two
+// refusals have none: nothing ran, so there is nothing deeper to report.
 impl std::error::Error for SpawnError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Cancelled => None,
+            Self::Cancelled | Self::OutOfTime => None,
             Self::Failed(error) => Some(error),
         }
     }
@@ -361,24 +385,25 @@ impl From<std::io::Error> for SpawnError {
 ///
 /// # Errors
 ///
-/// Returns [`SpawnError::Cancelled`] when the call is **already cancelled** — the
-/// latch is read before anything is spawned, so a child that must not run never
-/// exists — and [`SpawnError::Failed`] when the child cannot be spawned, the
-/// platform kill switch cannot be installed, a streamed run's pipes were not piped,
-/// or waiting for the child fails.
+/// Returns [`SpawnError::Cancelled`] when the call is **already cancelled** and
+/// [`SpawnError::OutOfTime`] when its budget is **already spent** — both are read
+/// before anything is spawned, so a child that must not run never exists — and
+/// [`SpawnError::Failed`] when the child cannot be spawned, the platform kill
+/// switch cannot be installed, a streamed run's pipes were not piped, or waiting
+/// for the child fails.
 ///
-/// The cancellation refusal deliberately returns no [`Output`]. A caller that
-/// renders a [`Stop`] never reads the status, and a call cancelled this early is
-/// reported as cancelled by the dispatcher itself (`tool '<name>' cancelled`), so
-/// a synthesized exit status would be a value nothing consumes — and a fabricated
-/// success code would be the one shape a caller could mistake for a real result.
-/// A cancel that arrives *after* the spawn keeps the other shape: the wait arms,
-/// the tree is killed, and `Stop::Cancelled` comes back with the captured output.
+/// A refusal deliberately returns no [`Output`]. A caller that renders a [`Stop`]
+/// never reads the status, and a call stopped this early is reported by the
+/// dispatcher itself (`tool '<name>' cancelled`), so a synthesized exit status
+/// would be a value nothing consumes — and a fabricated success code would be the
+/// one shape a caller could mistake for a real result. A stop that arrives *after*
+/// the spawn keeps the other shape: the wait arms, the tree is killed, and the
+/// matching `Stop` comes back with the captured output.
 ///
-/// The two failure shapes are separate variants, never one message, so a caller
-/// names the step that did not run and takes the cancel from the return value
-/// rather than from a second look at the latch (see `super::run::spawn_error` for
-/// the one mapping into the model-facing vocabulary).
+/// The failure shapes are separate variants, never one message, so a caller names
+/// the step that did not run and takes the refusal from the return value rather
+/// than from a second look at the latch (see `super::run::spawn_error` for the one
+/// mapping into the model-facing vocabulary).
 pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), SpawnError> {
     let SpawnSpec {
         cmd,
@@ -389,13 +414,23 @@ pub fn run_child(spec: SpawnSpec<'_>) -> Result<(Output, Option<Stop>), SpawnErr
         framing,
     } = spec;
     // First, before anything is spawned: a call that has already been cancelled
-    // must not start a child at all (see "A cancelled call starts nothing"). The
-    // latch — not the queue — is what answers this, because an earlier child of
+    // must not start a child at all (see "A call that cannot run starts nothing").
+    // The latch — not the queue — is what answers this, because an earlier child of
     // the same call has consumed the single wakeup while the call stayed
     // cancelled.
     if cancel.is_some_and(CancelSignal::is_cancelled) {
         debug!("refusing to spawn a child for an already-cancelled tool call");
         return Err(SpawnError::Cancelled);
+    }
+    // The other pre-spawn refusal, and deliberately after the cancel one so a call
+    // that is both cancelled and out of time reports the user's action rather than
+    // the clock. A spent deadline clamps the budget to zero (see
+    // `clamp_to_remaining`), and a zero budget cannot be armed before the spawn:
+    // the timer would fire at once, but only after `exec`, so a command with side
+    // effects would have run and been killed immediately.
+    if budget.is_zero() {
+        debug!("refusing to spawn a child for a tool call whose budget is spent");
+        return Err(SpawnError::OutOfTime);
     }
     // This module owns the spawn so the group kill is always safe: the child
     // becomes its own group's leader here, and only a leader's `killpg` targets
@@ -875,23 +910,28 @@ mod tests {
         assert!(matches!(wake, Wake::ReaperDied));
     }
 
-    // ── the pre-spawn cancel gate ────────────────────────────────────────
+    // ── the pre-spawn refusals ───────────────────────────────────────────
     //
-    // `run_child` refuses to start a child for a call that is already cancelled.
-    // The program below cannot exist, so an *attempted* spawn fails with the OS's
-    // "not found" (`SpawnError::Failed`) and a *refused* spawn answers
-    // `SpawnError::Cancelled` — which is what lets these tests tell the two apart
-    // without starting a process.
+    // `run_child` refuses to start a child for a call that is already cancelled or
+    // whose budget is already spent. The program below cannot exist, so an
+    // *attempted* spawn fails with the OS's "not found" (`SpawnError::Failed`) and
+    // a *refused* spawn answers the refusal's own variant — which is what lets
+    // these tests tell the paths apart without starting a process.
+
+    /// The budget an ordinary case arms its child with: long enough that no
+    /// outcome can turn on the clock.
+    const LIVE_BUDGET: Duration = Duration::from_secs(5);
 
     /// Run [`run_child`] against a program that cannot exist, so the returned
-    /// error names which path was taken: the cancel gate or the OS.
+    /// error names which path was taken: a pre-spawn refusal or the OS.
     fn run_unspawnable(
         cancel: Option<&CancelSignal>,
+        budget: Duration,
     ) -> Result<(Output, Option<Stop>), SpawnError> {
         let mut cmd = std::process::Command::new("/nonexistent/choreo-test-program-3f9a2");
         run_child(SpawnSpec {
             cmd: &mut cmd,
-            budget: Duration::from_secs(5),
+            budget,
             cancel,
             kill: KillPolicy::hard(),
             output: OutputMode::Buffered,
@@ -911,12 +951,51 @@ mod tests {
         let (signal, handle) = cancel_pair();
         handle.send();
 
-        match run_unspawnable(Some(&signal)) {
+        match run_unspawnable(Some(&signal), LIVE_BUDGET) {
             Err(SpawnError::Cancelled) => {}
+            Err(SpawnError::OutOfTime) => panic!("this call has time left"),
             Err(SpawnError::Failed(error)) => {
                 panic!("the spawn must not have been attempted: {error}")
             }
             Ok(_) => panic!("a latched cancel must refuse the spawn"),
+        }
+    }
+
+    /// A spent budget must not spawn anything either. A zero budget would arm the
+    /// timer with nothing, but only after the child exists — so a command with
+    /// side effects would have run and been killed at once.
+    ///
+    /// The unspawnable program is the proof here too: had the gate been missed, the
+    /// answer would be `Failed` carrying the OS's ENOENT for that path, because the
+    /// spawn would have been attempted.
+    #[test]
+    fn a_spent_deadline_refuses_to_spawn() {
+        match run_unspawnable(None, Duration::ZERO) {
+            Err(SpawnError::OutOfTime) => {}
+            Err(SpawnError::Cancelled) => panic!("nothing cancelled this call"),
+            Err(SpawnError::Failed(error)) => {
+                panic!("the spawn must not have been attempted: {error}")
+            }
+            Ok(_) => panic!("a spent budget must refuse the spawn"),
+        }
+    }
+
+    /// The cancel gate is read first, so a call the user stopped reports what they
+    /// did rather than the clock — even when its budget is spent as well.
+    #[test]
+    fn a_spent_deadline_does_not_mask_a_cancel() {
+        let (signal, handle) = cancel_pair();
+        handle.send();
+
+        match run_unspawnable(Some(&signal), Duration::ZERO) {
+            Err(SpawnError::Cancelled) => {}
+            Err(SpawnError::OutOfTime) => {
+                panic!("the cancel is the user's action and must be reported first")
+            }
+            Err(SpawnError::Failed(error)) => {
+                panic!("the spawn must not have been attempted: {error}")
+            }
+            Ok(_) => panic!("a cancelled, spent call must refuse the spawn"),
         }
     }
 
@@ -930,8 +1009,9 @@ mod tests {
         // The earlier child's wait takes the one wakeup.
         assert_eq!(signal.receiver().try_recv(), Ok(()));
 
-        match run_unspawnable(Some(&signal)) {
+        match run_unspawnable(Some(&signal), LIVE_BUDGET) {
             Err(SpawnError::Cancelled) => {}
+            Err(SpawnError::OutOfTime) => panic!("this call has time left"),
             Err(SpawnError::Failed(error)) => {
                 panic!("the latch, not the empty queue, must answer for the call: {error}")
             }
@@ -946,7 +1026,7 @@ mod tests {
     fn a_live_call_attempts_the_spawn() {
         let (signal, _handle) = cancel_pair();
 
-        match run_unspawnable(Some(&signal)) {
+        match run_unspawnable(Some(&signal), LIVE_BUDGET) {
             Err(SpawnError::Failed(error)) => {
                 // The OS's own failure, not the gate's: `std` renders a spawn
                 // failure as the platform error text plus its code.
@@ -955,7 +1035,9 @@ mod tests {
                     "a live call's failure must be the spawn's: {error}"
                 );
             }
-            Err(SpawnError::Cancelled) => panic!("a live call must not refuse the spawn"),
+            Err(SpawnError::Cancelled | SpawnError::OutOfTime) => {
+                panic!("a live call must not refuse the spawn")
+            }
             Ok(_) => panic!("a program that cannot exist must fail to spawn"),
         }
         assert!(!signal.is_cancelled(), "a live call stays live");
@@ -965,31 +1047,42 @@ mod tests {
     /// consult, so the spawn always proceeds — `None` is not "cancelled".
     #[test]
     fn a_call_with_no_signal_attempts_the_spawn() {
-        match run_unspawnable(None) {
+        match run_unspawnable(None, LIVE_BUDGET) {
             Err(SpawnError::Failed(_)) => {}
             Err(SpawnError::Cancelled) => {
                 panic!("a missing signal must not read as a cancel")
             }
+            Err(SpawnError::OutOfTime) => panic!("this call has time left"),
             Ok(_) => panic!("a program that cannot exist must fail to spawn"),
         }
     }
 
-    /// The reason the two shapes are variants: the message a caller would fall
-    /// back to still names a cancel for the refusal, and still carries the OS
-    /// error for a real failure — no caller has to ask the latch which it got.
+    /// The reason the shapes are variants: the message a caller would fall back to
+    /// names the refusal for each of them, and still carries the OS error for a
+    /// real failure — no caller has to ask the latch which it got.
     #[test]
     fn a_refusal_and_a_failure_each_carry_their_own_text() {
-        let refused = SpawnError::Cancelled.to_string();
+        let cancelled = SpawnError::Cancelled.to_string();
         assert!(
-            refused.contains("cancelled"),
-            "the refusal must name the cancel: {refused}"
+            cancelled.contains("cancelled"),
+            "the cancel refusal must name the cancel: {cancelled}"
+        );
+        let out_of_time = SpawnError::OutOfTime.to_string();
+        assert!(
+            out_of_time.contains("out of time"),
+            "the timeout refusal must name the time: {out_of_time}"
+        );
+        assert_ne!(
+            cancelled, out_of_time,
+            "the two refusals must not share one text"
         );
 
         let (signal, _handle) = cancel_pair();
-        let Err(SpawnError::Failed(error)) = run_unspawnable(Some(&signal)) else {
+        let Err(SpawnError::Failed(error)) = run_unspawnable(Some(&signal), LIVE_BUDGET) else {
             panic!("a program that cannot exist must fail to spawn");
         };
         assert!(!error.to_string().contains("cancelled"), "{error}");
+        assert!(!error.to_string().contains("out of time"), "{error}");
     }
 
     // ── the kill policy ──────────────────────────────────────────────────
@@ -1029,8 +1122,8 @@ mod tests {
             clamp_to_remaining(Duration::from_secs(30), Some(ceiling)),
             Duration::from_secs(30)
         );
-        // A spent deadline is zero, not the ceiling: the timer arm fires at once
-        // instead of handing a child time the call does not have.
+        // A spent deadline is zero, not the ceiling: the spawn is refused rather
+        // than handed a child time the call does not have.
         assert_eq!(
             clamp_to_remaining(ceiling, Some(Duration::ZERO)),
             Duration::ZERO

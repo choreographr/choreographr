@@ -10,7 +10,7 @@
 
 use super::boilerplate::build_boilerplate;
 use crate::tools::child::{KillPolicy, OutputMode, SpawnError, SpawnSpec, Stop, run_child};
-use crate::tools::run::{RunControl, cancelled_message, stop_message};
+use crate::tools::run::{RunControl, cancelled_message, out_of_time_message, stop_message};
 use crate::tools::shell_util::RecordFraming;
 use std::io::{Seek as _, SeekFrom, Write};
 use std::process::{Command, Stdio};
@@ -105,6 +105,10 @@ pub fn format_rust_source_for_test(source: &str) -> String {
 /// anything else, so a cancelled call still says it was cancelled instead of
 /// quietly proceeding.
 ///
+/// A spent budget falls back the same way and for the same reason
+/// ([`SpawnError::OutOfTime`]): there is no time left to format in, and the
+/// unformatted source is still the input the build needs.
+///
 /// The source reaches `rustfmt` as its stdin, from a temp file opened as the
 /// child's stdin rather than a pipe this caller writes: [`run_child`] owns the
 /// spawn, so nothing here may touch the child's pipes once it starts, and a pipe
@@ -128,10 +132,10 @@ pub(super) fn format_rust_source(source: &str, run: RunControl<'_>) -> String {
         // source either way, so nothing reads them.
         .stderr(Stdio::null());
     // Any failure falls back to the source, and both refusal shapes are named here
-    // rather than swallowed: a cancel that stopped this step before it ran is no
-    // more worth reporting than a `rustfmt` that would not start, because the
-    // unformatted source compiles just as well and the next step refuses to run on
-    // a cancelled call.
+    // rather than swallowed: a cancel or a spent budget that stopped this step
+    // before it ran is no more worth reporting than a `rustfmt` that would not
+    // start, because the unformatted source compiles just as well and the next step
+    // refuses to run on a call that is already over.
     let (output, _stop) = match run_child(SpawnSpec {
         cmd: &mut cmd,
         // The formatter is the first step of the call, so this is the ceiling
@@ -145,7 +149,7 @@ pub(super) fn format_rust_source(source: &str, run: RunControl<'_>) -> String {
         framing: RecordFraming::none(),
     }) {
         Ok(outcome) => outcome,
-        Err(SpawnError::Cancelled) => return source.to_string(),
+        Err(SpawnError::Cancelled | SpawnError::OutOfTime) => return source.to_string(),
         Err(SpawnError::Failed(_)) => return source.to_string(),
     };
 
@@ -228,6 +232,9 @@ pub(super) fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, Stri
         // cancelled call from a missing toolchain — and telling the model to
         // install rustup over a cancel it asked for would be a wrong diagnosis.
         Err(SpawnError::Cancelled) => return Err(cancelled_message("compilation")),
+        // Likewise no toolchain diagnosis: the call's budget was spent before the
+        // probe could run, so nothing about `rustc` was learned.
+        Err(SpawnError::OutOfTime) => return Err(out_of_time_message("compilation")),
         Err(SpawnError::Failed(e)) => {
             return Err(format!(
                 "rustc not found: {e}\nInstall from https://rustup.rs"
@@ -321,6 +328,9 @@ pub(super) fn compile(source: &str, run: RunControl<'_>) -> Result<Vec<u8>, Stri
         // As with the probe: the typed refusal is the cancellation, not a compiler
         // that would not run.
         Err(SpawnError::Cancelled) => return Err(cancelled_message("compilation")),
+        // And a budget spent before the build began is a timeout, not a compiler
+        // that failed: nothing was compiled.
+        Err(SpawnError::OutOfTime) => return Err(out_of_time_message("compilation")),
         Err(SpawnError::Failed(e)) => {
             return Err(format!("failed to run the compiler: {e}"));
         }

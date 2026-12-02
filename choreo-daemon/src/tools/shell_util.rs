@@ -208,14 +208,14 @@ impl RecordFraming {
 /// then `SIGKILL`), so a command may flush and clean up before it dies; an
 /// expired deadline kills at once.
 ///
-/// A cancel that arrives **before** the spawn is a different shape: [`run_child`]
-/// refuses to start the command for an already-cancelled call, so this returns
-/// `Err` instead of an `Output` carrying a stop — nothing ran, so there is no
-/// command output to frame. That refusal is mapped here, through `spawn_error`
-/// and the group's step name, rather than in the five shell tools: the group
-/// reports one step name ("command") for everything it runs, so mapping at the
-/// wrapper is the shallowest place that keeps a single wording — and five copies
-/// of it, one per tool, could drift apart.
+/// A stop that arrives **before** the spawn is a different shape: [`run_child`]
+/// refuses to start the command for an already-cancelled call or a call whose
+/// budget is already spent, so this returns `Err` instead of an `Output` carrying a
+/// stop — nothing ran, so there is no command output to frame. Each refusal is
+/// mapped here, through `spawn_error` and the group's step name, rather than in the
+/// five shell tools: the group reports one step name ("command") for everything it
+/// runs, so mapping at the wrapper is the shallowest place that keeps a single
+/// wording — and five copies of it, one per tool, could drift apart.
 pub(crate) fn spawn_with_watchdog(
     cmd: &mut Command,
     budget: Duration,

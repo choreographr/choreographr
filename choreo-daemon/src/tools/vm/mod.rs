@@ -50,9 +50,10 @@
 //! cancelled` text ([`cancelled_message`](super::run::cancelled_message)) rather
 //! than a compile failure the user did not cause. The gate is a boundary check,
 //! not a discriminator: a spawn that refused to start says so itself
-//! ([`SpawnError::Cancelled`](super::child::SpawnError::Cancelled)), so no step
-//! here re-reads the latch after a failure to work out whether the failure was
-//! really a cancel.
+//! ([`SpawnError::Cancelled`](super::child::SpawnError::Cancelled), or
+//! [`SpawnError::OutOfTime`](super::child::SpawnError::OutOfTime) for a budget the
+//! call had already spent), so no step here re-reads the latch after a failure to
+//! work out whether the failure was really a cancel.
 //!
 //! **Layout.** [`boilerplate`] assembles the guest source, [`compile`] drives the
 //! host subprocesses that build it, and [`syscall`] is the ecall handler that
