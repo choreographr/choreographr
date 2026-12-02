@@ -183,6 +183,30 @@ fn secret_file_is_base64_and_round_trips() {
     set_test_config_root(None);
 }
 
+/// A zero-length secret left behind by an interrupted start must not wedge the
+/// instance: it holds no identity, so generation replaces it and the result
+/// loads back. This is the state a start that died between creating the file and
+/// publishing the key leaves on disk — including every attempt of a start that
+/// could not mint a key at all, so a wedged file would be permanent.
+#[test]
+#[serial]
+fn empty_secret_left_by_an_interrupted_start_is_regenerated() {
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let dir = install_temp_root(&temp);
+    let sec_path = dir.join("transport.sec");
+
+    std::fs::write(&sec_path, b"").expect("plant an empty secret");
+
+    let (sk, pk) = ensure_transport_keypair().expect("generate over an empty secret");
+    assert_eq!(pk, derived_public(sk.as_bytes()));
+
+    let (sk2, pk2) = load_transport_keypair().expect("the regenerated secret must load");
+    assert_eq!(sk2.as_bytes(), sk.as_bytes());
+    assert_eq!(pk2, pk);
+
+    set_test_config_root(None);
+}
+
 /// The returned public half is the one derived from the returned secret, so
 /// a stale or corrupt public file can never be loaded.
 #[test]

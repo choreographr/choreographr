@@ -5,6 +5,25 @@
 //! generates one, serializing concurrent starts behind an advisory file lock so
 //! two instances converge on ONE identity rather than each enrolling a key the
 //! other will never present.
+//!
+//! # Why the lock is a sidecar file, not the secret itself
+//!
+//! The serialization lock lives on `transport.sec.lock`, never on
+//! `transport.sec`, and no step of generation reads the secret through a second
+//! handle. Windows byte-range locks (`LockFileEx`) are **mandatory**: while one
+//! is held, *any* second handle — another process's, or another handle in the
+//! same process — fails to read or write that range with
+//! `ERROR_LOCK_VIOLATION` (os error 33). Locking the secret would therefore
+//! break both things generation does to it: the re-check that reads the secret
+//! while the lock is held, and the atomic publish, whose rename replaces the
+//! very file the lock is on (see `choreo-daemon`'s `db::backup` module for the
+//! same hazard on redb's whole-file lock). POSIX locks are advisory, so the
+//! identical code works on Linux and macOS — which is how a first-run failure
+//! can be invisible everywhere except Windows.
+//!
+//! The lock file is deliberately left in place after a run: its lifetime is the
+//! kernel's (released when the handle closes, including on process death), and
+//! unlinking it would let one starter delete a file another is about to lock.
 
 use tracing::{debug, info};
 
@@ -33,8 +52,13 @@ fn generate_keypair() -> (TransportSecretKey, [u8; 32]) {
 /// If the secret file exists and decodes (base64, or a legacy raw 32-byte key),
 /// loads it and returns it paired with the public key **derived** from it.
 /// Otherwise generates a new X25519 keypair and writes the secret as base64
-/// text — the only file it writes: there is no public-key file to write, since
-/// the public half is derived from the secret on every load.
+/// text.
+///
+/// The secret is the only *identity* file it writes: there is no public-key
+/// file, since the public half is derived from the secret on every load. Alongside
+/// it, generation creates and leaves a `transport.sec.lock` sidecar that carries
+/// the generation lock and no data (see the module docs on why the lock is not
+/// taken on the secret).
 ///
 /// Generating is the daemon's startup behaviour and nothing else's; a query that
 /// must not mint an identity uses [`super::load_transport_keypair`] instead.
@@ -69,17 +93,20 @@ pub fn ensure_transport_keypair() -> Result<(TransportSecretKey, [u8; 32]), Tran
     }
 
     // Advisory exclusive lock (std::fs::File::lock, stable since 1.89) so
-    // concurrently-starting processes serialize keypair generation; on Unix
-    // new secret files are created owner-only (0o600). The lock is held on the
-    // target path for the whole generate-and-publish step.
-    let sec_file = open_locked_for_write(&sec_path)?;
+    // concurrently-starting processes serialize keypair generation. It is taken
+    // on the sidecar lock file, NOT on the secret: Windows byte-range locks are
+    // mandatory, so a lock on the secret would fail both the re-check below
+    // (a read through a second handle) and the publish (a rename over the
+    // locked file). See the module docs.
+    let sec_lock = lock_generation(&sec_path)?;
 
     // Re-check under the lock: a concurrent process may have written a valid
     // key while we waited, in which case its key wins and ours is discarded —
     // two instances starting together must converge on ONE identity, or the
-    // second one's ACL entry would never match the key it presents. The
-    // re-check reads the PATH (not the locked file handle), which is what makes
-    // the lock sufficient even though publishing renames a new inode over it.
+    // second one's ACL entry would never match the key it presents. Nothing is
+    // open on the secret here, so this is an ordinary unlocked read of whatever
+    // the winner published (publishing renames a complete file into place, so
+    // this can never observe a torn one).
     let write_result = (|| -> Result<(TransportSecretKey, [u8; 32]), TransportError> {
         if let Some(sk) = load_secret_key(&sec_path)? {
             debug!("loaded existing transport secret key (written concurrently)");
@@ -103,38 +130,40 @@ pub fn ensure_transport_keypair() -> Result<(TransportSecretKey, [u8; 32]), Tran
         Ok((secret, public))
     })();
 
-    let unlock_result = sec_file.unlock();
+    let unlock_result = sec_lock.unlock();
     let pair = write_result?;
     unlock_result?;
     Ok(pair)
 }
 
-/// Open `path` for writing (creating it if needed) and take an advisory
-/// exclusive lock. On Unix, new files get owner-only 0o600 permissions
-/// because they contain a secret key.
-fn open_locked_for_write(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+/// The sidecar file that serializes generation: `<secret>.lock` beside it.
+///
+/// A sibling of the secret in the same private directory, so the lock is scoped
+/// to that one instance's config root and never crosses filesystems.
+fn generation_lock_path(sec_path: &std::path::Path) -> std::path::PathBuf {
+    let file_name = sec_path.file_name().map_or_else(
+        || "transport.sec".to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    sec_path.with_file_name(format!("{file_name}.lock"))
+}
+
+/// Create (if needed) and exclusively lock the generation sidecar, returning the
+/// locked handle. The caller unlocks it once generation and publishing are
+/// done; the OS releases it when the handle closes either way.
+///
+/// On Unix the sidecar is created owner-only (0o600) like everything else in the
+/// config root; elsewhere it inherits the directory's ACLs, which is what
+/// `write_private_atomic` does for the secret too.
+fn lock_generation(sec_path: &std::path::Path) -> Result<std::fs::File, TransportError> {
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)?;
-        file.lock()?;
-        Ok(file)
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
     }
-    #[cfg(not(unix))]
-    {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(path)?;
-        file.lock()?;
-        Ok(file)
-    }
+    let file = options.open(generation_lock_path(sec_path))?;
+    file.lock()?;
+    Ok(file)
 }
