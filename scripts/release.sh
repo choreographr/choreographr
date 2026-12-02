@@ -8,6 +8,7 @@
 #   scripts/release.sh                 # dry-run: artifacts + instructions
 #   scripts/release.sh --upload        # also run `gh release create`
 #   scripts/release.sh --allow-dirty   # skip the dirty-tree guard
+#   scripts/release.sh --only <triple> # build ONE tarball (repeatable)
 #
 # Requires: cargo install cargo-zigbuild (the Linux musl tarball build below —
 # x86_64 and arm64 — cross-compiles via zig).
@@ -25,27 +26,53 @@ set -euo pipefail
 
 usage() {
     cat <<EOF
-Usage: $0 [--upload] [--allow-dirty] [--help]
+Usage: $0 [--upload] [--allow-dirty] [--only <triple>]... [--help]
 
 Dry-run by default: builds, tarballs, checksums, .deb/.rpm, and prints the
 exact upload + checklist commands. Never uploads unless --upload is passed.
 
-  --upload        also run \`gh release create\` with the built artifacts
-  --allow-dirty   skip the "working tree must be clean" guard
-  --help          show this help
+  --upload            also run \`gh release create\` with the built artifacts
+  --allow-dirty       skip the "working tree must be clean" guard
+  --only <triple>     build only this tarball triple (repeatable). Default is
+                      every triple this host builds. A Darwin-arm64 host
+                      builds both darwin triples in one pass by default; each
+                      is its own cargo invocation, so a CI matrix can build
+                      them on separate runners.
+  --help              show this help
 EOF
 }
 
 UPLOAD=0
 ALLOW_DIRTY=0
-for arg in "$@"; do
-    case "$arg" in
+ONLY=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
         --upload) UPLOAD=1 ;;
         --allow-dirty) ALLOW_DIRTY=1 ;;
+        --only)
+            [ "$#" -ge 2 ] || { echo "$0: error: --only needs a target triple" >&2; usage >&2; exit 1; }
+            ONLY+=("$2")
+            shift
+            ;;
+        --only=*) ONLY+=("${1#*=}") ;;
         --help|-h) usage; exit 0 ;;
-        *) echo "$0: error: unknown option: $arg" >&2; usage >&2; exit 1 ;;
+        *) echo "$0: error: unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
+    shift
 done
+
+# Whether this pass builds `triple`. With no --only the answer is always yes:
+# the host decides what it builds (see the host detection below) and this script
+# produces all of it. --only narrows that set, which is what lets a CI matrix
+# give each tarball its own runner.
+wants() {
+    [ "${#ONLY[@]}" -eq 0 ] && return 0
+    local requested
+    for requested in "${ONLY[@]}"; do
+        [ "$requested" = "$1" ] && return 0
+    done
+    return 1
+}
 
 # The release build links the large binaries in one go; linking can open
 # thousands of files at once, and on machines with a low default soft fd limit
@@ -109,10 +136,14 @@ fi
 # an arm64 one (Linux-aarch64) so both Linux tarballs are produced natively.
 # NOTE: FreeBSD's `uname -m` is `amd64`, not `x86_64`.
 case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) TARGET="x86_64-unknown-linux-musl" ;;
-    Linux-aarch64) TARGET="aarch64-unknown-linux-musl" ;;
-    FreeBSD-amd64) TARGET="x86_64-unknown-freebsd" ;;
-    Darwin-arm64) TARGET="aarch64-apple-darwin" ;;  # host tarball; x86_64 is cross-built below
+    Linux-x86_64) TARGET="x86_64-unknown-linux-musl"; HOST_TARGETS=("$TARGET") ;;
+    Linux-aarch64) TARGET="aarch64-unknown-linux-musl"; HOST_TARGETS=("$TARGET") ;;
+    FreeBSD-amd64) TARGET="x86_64-unknown-freebsd"; HOST_TARGETS=("$TARGET") ;;
+    Darwin-arm64)
+        # The host tarball plus the cross-built x86_64 one; see the build branch.
+        TARGET="aarch64-apple-darwin"
+        HOST_TARGETS=("aarch64-apple-darwin" "x86_64-apple-darwin")
+        ;;
     *)
         echo "error: unsupported platform: $(uname -s) $(uname -m)" >&2
         echo "error: ${VERSION} ships Linux x86_64 + arm64 (static musl), macOS arm64, macOS x86_64, and FreeBSD x86_64" >&2
@@ -120,6 +151,22 @@ case "$(uname -s)-$(uname -m)" in
         exit 1
         ;;
 esac
+
+# Reject an --only this host cannot build BEFORE the first build starts: caught
+# afterwards, a typo would surface as a failure following tens of minutes of dist
+# building, and it would read like a build failure rather than a bad argument.
+# `HOST_TARGETS` (host detection above) is the set this script can produce here;
+# the per-branch `wants` gates below are what actually select the work.
+for requested in ${ONLY[@]+"${ONLY[@]}"}; do
+    known=0
+    for host_target in "${HOST_TARGETS[@]}"; do
+        [ "$requested" = "$host_target" ] && known=1
+    done
+    if [ "$known" -ne 1 ]; then
+        echo "error: --only $requested is not buildable on this host ($(uname -s) $(uname -m)); this host builds: ${HOST_TARGETS[*]}" >&2
+        exit 1
+    fi
+done
 
 # Linux package arch tag for the .deb/.rpm filenames — the same spelling the
 # tarballs use (x86_64 / aarch64), NOT Debian's control-file arch (amd64 /
@@ -204,7 +251,7 @@ BINARIES=(choreographr choreo-tui)
 # distinct keyed target/<triple>/dist dirs and the staging loop below is
 # uniform across all shipped targets.
 TARBALL_JOBS=()
-if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
+if [ "$TARGET" = "x86_64-unknown-linux-musl" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
     # CPU floor: x86-64-v2 (SSE3/SSSE3/SSE4.1/SSE4.2/POPCNT/CMPXCHG16B) — the
     # level every AMD64 CPU since Intel Nehalem (2008) / AMD Bulldozer (2011)
@@ -228,7 +275,7 @@ if [ "$TARGET" = "x86_64-unknown-linux-musl" ]; then
     # link time (same as the relro args), which is why pinning it down needs a
     # spy-linker. Do NOT silence it with `-A linker_messages`: that hides real
     # linker warnings too.
-elif [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
+elif [ "$TARGET" = "aarch64-unknown-linux-musl" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
     # aarch64 musl: the SAME fully-static-musl + mimalloc story as x86_64,
     # cross-built through cargo-zigbuild the same way (zig cc compiles the C
@@ -239,7 +286,7 @@ elif [ "$TARGET" = "aarch64-unknown-linux-musl" ]; then
     # same reasoning as the Darwin-arm64 arm below.
     ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p choreo-tui --target aarch64-unknown-linux-musl --features choreographr/metrics,choreographr/blockchain,choreographr/mimalloc,choreo-tui/mimalloc
     TARBALL_JOBS+=("aarch64-unknown-linux-musl target/aarch64-unknown-linux-musl/dist")
-elif [ "$TARGET" = "x86_64-unknown-freebsd" ]; then
+elif [ "$TARGET" = "x86_64-unknown-freebsd" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
     # FreeBSD: a NATIVE stable build via the base-system clang/ld — no musl
     # (FreeBSD is not glibc) and no mimalloc (its allocator is fine; mimalloc
@@ -250,38 +297,54 @@ elif [ "$TARGET" = "x86_64-unknown-freebsd" ]; then
     RUSTFLAGS="-C target-cpu=x86-64" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target x86_64-unknown-freebsd --features choreographr/metrics,choreographr/blockchain
     TARBALL_JOBS+=("x86_64-unknown-freebsd target/x86_64-unknown-freebsd/dist")
 else
-    echo "==> building release binaries (daemon + TUI packages)"
-    # Native aarch64: NO target-cpu flag — the aarch64-apple-darwin target spec
-    # already defaults to apple-a14 (Apple-Silicon-tuned), and the fleet is
-    # homogeneous by definition, so the target default is the right answer here.
-    ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target aarch64-apple-darwin --features choreographr/metrics,choreographr/blockchain
-    TARBALL_JOBS+=("aarch64-apple-darwin target/aarch64-apple-darwin/dist")
+    # Only the darwin branch can build MORE than one triple, so it is the only
+    # branch where --only can select a subset of what the host would otherwise
+    # produce — each tarball is its own cargo invocation with its own RUSTFLAGS,
+    # so they are independent and can be built on separate CI runners.
+    if wants aarch64-apple-darwin; then
+        echo "==> building release binaries (daemon + TUI packages)"
+        # Native aarch64: NO target-cpu flag — the aarch64-apple-darwin target
+        # spec already defaults to apple-a14 (Apple-Silicon-tuned), and the
+        # fleet is homogeneous by definition, so the target default is the right
+        # answer here.
+        ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target aarch64-apple-darwin --features choreographr/metrics,choreographr/blockchain
+        TARBALL_JOBS+=("aarch64-apple-darwin target/aarch64-apple-darwin/dist")
+    fi
 
-    # Cross x86_64: -C target-cpu=x86-64-v3 (AVX2/FMA). Unlike the aarch64 case,
-    # the x86_64-apple-darwin target defaults to GENERIC baseline x86-64 (2003
-    # SSE2), which undershoots the real fleet: the last Intel-capable macOS
-    # (26 Tahoe) supports only 2019–2020 Intel Macs (Coffee/Ice/Comet Lake +
-    # mac Pro 2019), every one of which implements AVX2 — so v3 DESCRIBES the
-    # fleet rather than betting on it (contrast the musl build's v2 floor over
-    # an open-ended Linux fleet). The fleet can only shrink from here (macOS 27
-    # is Apple-Silicon-only), so v3 can never become too aggressive; Rosetta 2
-    # emulates AVX2/FMA, so the binary also stays valid if ever run translated
-    # on Apple Silicon. Same env-RUSTFLAGS-not-profile-rustflags reasoning as
-    # the musl branch above, and the same reason this build is its own cargo
-    # invocation: rustflags differ per triple within one pass.
-    echo "==> cross-building the macOS x86_64 tarball"
-    # --toolchain stable is REQUIRED (not the default bare invocation): the
-    # workspace default toolchain is NIGHTLY (rust-toolchain.toml), so a bare
-    # `rustup target add` installs x86_64-apple-darwin std on nightly — and
-    # then the build-stable.sh cross build (cargo +stable) fails with
-    # E0463 "can't find crate for `core`" because STABLE has no std for that
-    # target (seen in the 2026-09-16 release run). add --toolchain stable
-    # (build-stable.sh resolves `stable`; this installs for the same toolchain
-    # the build actually uses).
-    rustup target add x86_64-apple-darwin --toolchain stable
-    RUSTFLAGS="-C target-cpu=x86-64-v3" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target x86_64-apple-darwin --features choreographr/metrics,choreographr/blockchain
-    TARBALL_JOBS+=("x86_64-apple-darwin target/x86_64-apple-darwin/dist")
+    if wants x86_64-apple-darwin; then
+        # Cross x86_64: -C target-cpu=x86-64-v3 (AVX2/FMA). Unlike the aarch64
+        # case, the x86_64-apple-darwin target defaults to GENERIC baseline
+        # x86-64 (2003 SSE2), which undershoots the real fleet: the last
+        # Intel-capable macOS (26 Tahoe) supports only 2019–2020 Intel Macs
+        # (Coffee/Ice/Comet Lake + mac Pro 2019), every one of which implements
+        # AVX2 — so v3 DESCRIBES the fleet rather than betting on it (contrast
+        # the musl build's v2 floor over an open-ended Linux fleet). The fleet
+        # can only shrink from here (macOS 27 is Apple-Silicon-only), so v3 can
+        # never become too aggressive; Rosetta 2 emulates AVX2/FMA, so the
+        # binary also stays valid if ever run translated on Apple Silicon. Same
+        # env-RUSTFLAGS-not-profile-rustflags reasoning as the musl branch
+        # above, and the same reason this build is its own cargo invocation:
+        # rustflags differ per triple within one pass.
+        echo "==> cross-building the macOS x86_64 tarball"
+        # --toolchain stable is REQUIRED (not the default bare invocation): the
+        # workspace default toolchain is NIGHTLY (rust-toolchain.toml), so a
+        # bare `rustup target add` installs x86_64-apple-darwin std on nightly —
+        # and then the build-stable.sh cross build (cargo +stable) fails with
+        # E0463 "can't find crate for `core`" because STABLE has no std for that
+        # target (seen in the 2026-09-16 release run). add --toolchain stable
+        # (build-stable.sh resolves `stable`; this installs for the same
+        # toolchain the build actually uses).
+        rustup target add x86_64-apple-darwin --toolchain stable
+        RUSTFLAGS="-C target-cpu=x86-64-v3" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target x86_64-apple-darwin --features choreographr/metrics,choreographr/blockchain
+        TARBALL_JOBS+=("x86_64-apple-darwin target/x86_64-apple-darwin/dist")
+    fi
 fi
+
+# Refuse to stage an EMPTY selection: the --only validation above already
+# rejected anything this host cannot build, so an empty set means the `wants`
+# gates and the host detection disagree — a bug in this script, not a bad
+# argument. Failing here keeps it from emitting a SHA256SUMS over nothing.
+[ "${#TARBALL_JOBS[@]}" -gt 0 ] || { echo "error: no tarball selected for this host" >&2; exit 1; }
 
 # Stage each tarball: the shipped binaries plus the service files (systemd
 # unit, launchd agent, FreeBSD rc.d script), all at the top level of the

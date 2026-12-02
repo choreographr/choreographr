@@ -28,15 +28,19 @@
 #                   branch (same cargo-zigbuild path, no target-cpu flag). Because
 #                   the runner is arm64, its smoke tests execute the binaries
 #                   NATIVELY (no qemu) — the strongest coverage of the arm64 slice.
-#   macos-arm64     scripts/release.sh on the arm64 macOS runner — native
-#                   aarch64-apple-darwin tarball PLUS the cross-built
-#                   x86_64-apple-darwin tarball (both from one release.sh
-#                   pass; .deb/.rpm skipped as on the MacBook; zig is still
-#                   required — zlob's build.rs compiles its Zig source with
-#                   `zig cc` on every host target). The Intel slice is never
-#                   executed natively in CI (GitHub's macOS x64 runners are
-#                   paid larger-runners only) — it gets Rosetta smoke tests
-#                   here plus digest-level verification downstream.
+#   macos-arm64     scripts/release.sh --only aarch64-apple-darwin on the arm64
+#                   macOS runner — the native aarch64-apple-darwin tarball
+#                   (.deb/.rpm skipped as on the MacBook; zig is still required
+#                   — zlob's build.rs compiles its Zig source with `zig cc` on
+#                   every host target).
+#   macos-x86_64    scripts/release.sh --only x86_64-apple-darwin on the same
+#                   runner — the cross-built Intel tarball. The two darwin
+#                   triples are independent cargo invocations, so they get one
+#                   job each and build concurrently instead of back to back.
+#                   The Intel slice is never executed natively in CI (GitHub's
+#                   macOS x64 runners are paid larger-runners only) — it gets
+#                   Rosetta smoke tests here plus digest-level verification
+#                   downstream.
 #   windows-msvc    hand-rolled: build-stable.sh host build (same --profile
 #                   dist shipped-artifact profile as release.sh) + zip of the
 #                   .exe files. release.sh is not reused here because its
@@ -276,9 +280,15 @@ jobs:
           if-no-files-found: error
 
   macos-arm64:
-    name: macOS aarch64 + x86_64 cross
+    name: macOS aarch64
+    # One runner PER darwin triple. Both triples are independent cargo
+    # invocations (different RUSTFLAGS, different target dirs), so building them
+    # in one job was pure serialization: a cold-cache run spent ~29 min on the
+    # native build and ~26 min on the cross build, back to back, inside one
+    # 90-minute timeout. Split, each job's wall clock is its own build, and the
+    # rust-cache keys differ per job name, so each keeps its own target dir warm.
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -290,7 +300,7 @@ jobs:
 
       # zlob's build.rs compiles its Zig source with `zig cc` on EVERY target
       # (host builds included) — without zig on PATH it panics with
-      # "Failed to find zig" (seen on the windows runner). The macOS job needs
+      # "Failed to find zig" (seen on the windows runner). The macOS jobs need
       # it for the same reason (release.sh's own preflight lists zig for the
       # MacBook), and the android job because cargo-ndk does not satisfy
       # zlob's direct zig dependency.
@@ -301,39 +311,75 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build (aarch64 + x86_64-apple-darwin tarballs)
+      - name: Build (aarch64-apple-darwin tarball)
         run: |
-          # On a Darwin-arm64 host release.sh builds BOTH darwin tarballs in
-          # one pass: native aarch64-apple-darwin plus cross-built
-          # x86_64-apple-darwin (no musl/mimalloc, .deb/.rpm skipped). The
-          # x86_64 target is added here so the toolchain setup is visible in
-          # the job log (release.sh re-runs it idempotently). Same
-          # --allow-dirty rationale as the linux job: a CI checkout IS the
-          # pushed commit, so the guard's uncommitted-edits threat model
-          # cannot apply; --allow-dirty is its documented CI-style escape
-          # hatch (the BSD-sed run died inside the strips — never reached the
-          # build — so any tooling-dirt here has not surfaced yet; the
-          # diagnostic above the linux build would show it).
-          # --toolchain stable: see release.sh's cross-build comment — a
-          # bare target add lands on the workspace's NIGHTLY default, leaving
-          # stable (which build-stable.sh uses) without the std crates.
-          rustup target add x86_64-apple-darwin --toolchain stable
-          ./scripts/release.sh --allow-dirty
+          # --only narrows release.sh's Darwin-arm64 pass (which builds both
+          # darwin tarballs by default) to this job's one triple; the sibling
+          # macos-x86_64 job builds the other. No musl/mimalloc, .deb/.rpm
+          # skipped. Same --allow-dirty rationale as the linux job: a CI
+          # checkout IS the pushed commit, so the guard's uncommitted-edits
+          # threat model cannot apply, and --allow-dirty is its documented
+          # CI-style escape hatch.
+          ./scripts/release.sh --allow-dirty --only aarch64-apple-darwin
 
-      - name: Smoke-test the aarch64 tarball
+      - name: Smoke-test the tarball
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           ./scripts/smoke-test.sh "dist/choreographr-${VERSION}-aarch64-apple-darwin.tar.gz"
 
-      - name: Daemon smoke-test the aarch64 tarball
+      - name: Daemon smoke-test the tarball
         run: |
-          # Boot the shipped daemon hermetically (scratch socket + config dir,
-          # see scripts/daemon-smoke.sh's header) — smoke-test.sh above only
+          # Boot the shipped daemon hermetically (scratch base dir, see
+          # scripts/daemon-smoke.sh's header) — smoke-test.sh above only
           # exercises --version/--help, which never touches the listener.
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           ./scripts/daemon-smoke.sh "dist/choreographr-${VERSION}-aarch64-apple-darwin.tar.gz"
 
-      - name: Smoke-test the x86_64 tarball under Rosetta
+      - uses: actions/upload-artifact@v7
+        with:
+          # Only this job's triple: the release job merges both darwin
+          # artifacts, and a glob covering both would upload the same file from
+          # two jobs.
+          name: macos-aarch64
+          path: dist/choreographr-*-aarch64-apple-darwin.tar.gz
+          if-no-files-found: error
+
+  macos-x86_64:
+    name: macOS x86_64 (cross-built)
+    # The Intel slice, cross-built on the same arm64 image as the aarch64 job
+    # (Apple's clang targeting x86_64 from an arm64 host is first-class and
+    # shares the single Xcode SDK both triples need). One job per triple — see
+    # the macos-arm64 job's comment.
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install stable toolchain
+        run: |
+          # Same release policy as the linux job.
+          rustup toolchain install stable --profile minimal --no-self-update
+          # --toolchain stable is REQUIRED: a bare `rustup target add` lands on
+          # the workspace's NIGHTLY default (rust-toolchain.toml), leaving
+          # STABLE — which build-stable.sh uses — without the target's std.
+          # release.sh's cross branch re-runs this idempotently; doing it here
+          # keeps the toolchain setup visible in the job log.
+          rustup target add x86_64-apple-darwin --toolchain stable
+
+      # Same zlob/zig requirement as the aarch64 job.
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (x86_64-apple-darwin tarball)
+        run: |
+          # --only selects the cross-build half of release.sh's Darwin-arm64
+          # pass; the sibling macos-arm64 job builds the native half.
+          ./scripts/release.sh --allow-dirty --only x86_64-apple-darwin
+
+      - name: Smoke-test the tarball under Rosetta
         run: |
           # No free x64 macOS runner exists, so the Intel slice is exercised
           # interpretively here: Rosetta 2 (preinstalled on runners; the
@@ -342,8 +388,8 @@ jobs:
           # approximation, not proof — Rosetta masks some real-hardware
           # failure classes — so this is coverage, not a guarantee; what
           # structurally protects the Intel channel is generation-side (both
-          # tarballs required by release.sh and update-homebrew-tap.sh),
-          # plus the digest-level checks downstream.
+          # tarballs required by release.sh and update-homebrew-tap.sh), plus
+          # the digest-level checks downstream.
           #
           # softwareupdate is a belt-and-braces bootstrap (runners normally
           # have Rosetta preinstalled) — package metadata for Apple's own
@@ -365,17 +411,17 @@ jobs:
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           arch -x86_64 ./scripts/smoke-test.sh "dist/choreographr-${VERSION}-x86_64-apple-darwin.tar.gz"
 
-      - name: Daemon smoke-test the x86_64 tarball under Rosetta
+      - name: Daemon smoke-test the tarball under Rosetta
         run: |
-          # Same daemon boot as the aarch64 step above, translated (Rosetta
+          # Same daemon boot as the aarch64 job's step, translated (Rosetta
           # caveat as in the previous step's comment).
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           arch -x86_64 ./scripts/daemon-smoke.sh "dist/choreographr-${VERSION}-x86_64-apple-darwin.tar.gz"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: macos-aarch64
-          path: dist/choreographr-*.tar.gz
+          name: macos-x86_64
+          path: dist/choreographr-*-x86_64-apple-darwin.tar.gz
           if-no-files-found: error
 
   windows-msvc:
@@ -914,7 +960,7 @@ jobs:
 
   release:
     name: verify + (on tag) create GitHub release
-    needs: [linux-x86_64, linux-arm64, macos-arm64, freebsd-x86_64, windows-msvc, android-termux]
+    needs: [linux-x86_64, linux-arm64, macos-arm64, macos-x86_64, freebsd-x86_64, windows-msvc, android-termux]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Runs on BOTH tag pushes and workflow_dispatch so the dry run exercises this
@@ -940,11 +986,12 @@ jobs:
       # which downloads EVERY artifact in the run (it once raced a stray artifact
       # into a release and leaked it into SHA256SUMS). `needs` gates when this job
       # starts; it does not scope the download. Each platform ships from its own
-      # runner: both Linux arches, macOS (both darwin tarballs), FreeBSD x86_64,
-      # Windows (the .exe zip), and Android/Termux (tarball + .deb).
+      # runner: both Linux arches, macOS (one artifact per darwin triple — the
+      # two triples build on separate runners, see the macos-arm64 job), FreeBSD
+      # x86_64, Windows (the .exe zip), and Android/Termux (tarball + .deb).
       - uses: actions/download-artifact@v8
         with:
-          pattern: "{linux-x86_64-musl,linux-aarch64-musl,macos-aarch64,freebsd-x86_64,windows-x86_64-msvc,android-aarch64-termux}"
+          pattern: "{linux-x86_64-musl,linux-aarch64-musl,macos-aarch64,macos-x86_64,freebsd-x86_64,windows-x86_64-msvc,android-aarch64-termux}"
           merge-multiple: true
           path: dist
 

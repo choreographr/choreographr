@@ -64,18 +64,21 @@ the release set (the `ios-build` job only compile-checks it).
 |---|---|---|
 | `linux-x86_64` | ubuntu-latest | static `x86_64-unknown-linux-musl` tarball + `.deb` + `.rpm` (via `scripts/release.sh`; `rpmbuild` is apt-installed in the job, since it is not preinstalled) |
 | `linux-arm64` | ubuntu-24.04-arm | static `aarch64-unknown-linux-musl` tarball + arm64 `.deb` + `.rpm` (via `scripts/release.sh` on a NATIVE arm64 runner, so its smoke tests execute the arm64 binaries on real arm64 hardware) |
-| `macos-arm64` | macos-latest | native `aarch64-apple-darwin` tarball **plus** the cross-built `x86_64-apple-darwin` tarball (both via one `scripts/release.sh` pass; the Intel slice is smoke-tested under Rosetta and verified by construction downstream — no free x64 macOS runner exists) |
+| `macos-arm64` | macos-latest | native `aarch64-apple-darwin` tarball (via `scripts/release.sh --only aarch64-apple-darwin`) |
+| `macos-x86_64` | macos-latest | cross-built `x86_64-apple-darwin` tarball (via `scripts/release.sh --only x86_64-apple-darwin`; the Intel slice is smoke-tested under Rosetta and verified by construction downstream — no free x64 macOS runner exists). One job per darwin triple: the two builds are independent cargo invocations, so splitting them halves the critical path instead of running them back to back |
 | `freebsd-x86_64` | FreeBSD VM (vmactions) | native `x86_64-unknown-freebsd` tarball (via `scripts/release.sh`; there is no hosted FreeBSD runner, so the build runs in a VM and both smoke suites execute natively there) |
 | `windows-msvc` | windows-latest | `x86_64-pc-windows-msvc` zip of the shipped `.exe` files — built, smoke-tested, and published with the release (the `release` job downloads it and folds it into the combined `SHA256SUMS`) |
 | `android-termux` | ubuntu-latest + NDK | `aarch64-linux-android` Termux tarball (via `scripts/build-android.sh --features metrics,blockchain`) + the Termux-native `.deb` (via `scripts/build-deb-termux.sh`, structural smoke-test on the runner; the packaged binaries are then extracted with Termux's own dpkg-deb under qemu-user and executed against an unpacked Termux aarch64 rootfs — see the workflow's qemu step) |
 | `ios-build` | macos-latest | **none** — `choreo-gui` (the only crate that ships to iOS) compile check for both iOS targets, the real Xcode app link via the `ios/` scaffold, and a non-blocking simulator boot smoke (`continue-on-error` until the plumbing has proven stable). Deliberately not part of the release; a failing link is diagnosed from the log |
 
 Every build job smoke-tests its own artifact beyond the clap surface: the
-desktop jobs (both Linux arches, macOS, FreeBSD) run `scripts/daemon-smoke.sh`
+desktop jobs (both Linux arches, both macOS triples, FreeBSD) run
+`scripts/daemon-smoke.sh`
 (boots the shipped daemon
-hermetically — scratch socket + config dir — and proves the listener comes
+hermetically — one scratch base dir, `CHOREOGRAPHR_BASE_DIR`, holding config,
+state, socket, and logs — and proves the listener comes
 up); the arm64 Linux job runs both smoke suites NATIVELY on real arm64
-hardware; the macOS job additionally runs the x86_64 tarball's smoke suites under
+hardware; the `macos-x86_64` job runs the Intel tarball's smoke suites under
 Rosetta (an approximation, not native execution — no free x64 macOS runner
 exists; see the release.yml comments); the FreeBSD job runs both suites inside
 the VM; and the android job **executes** its
