@@ -520,6 +520,7 @@ fn run_exec_tool(
     tool: impl Tool + 'static,
     tool_name: &str,
     tool_args: &str,
+    budget: Option<Duration>,
     timeout_dur: Duration,
     cancel_rx: &crossbeam_channel::Receiver<()>,
 ) -> (
@@ -563,10 +564,11 @@ fn run_exec_tool(
         tool_call: &tool_call,
         x_credentials: None,
         working_dir: None,
-        // One number for both halves of the wait: these tests drive the wait
-        // loops, and none of the test tools arms a child from its budget, so the
-        // two are deliberately equal here rather than budget + teardown grace.
-        budget: Some(timeout_dur),
+        // The two numbers are passed separately so a caller can keep them
+        // distinct: these tests drive the wait loops, and none of the test tools
+        // arms a child from its budget, so most call sites pass one value twice
+        // rather than budget + teardown grace.
+        budget,
         timeout_dur,
         stream_id: 1,
         session_id: 1,
@@ -679,6 +681,10 @@ fn run_spawn_single_tool(
     // would disconnect the kill channel and stop the wait-loop early.
     let _kill_tx = spawn_single_tool(SpawnToolArgs {
         tool_call,
+        // One number for both halves of the wait, matching `run_exec_tool`: these
+        // tests drive the wait itself, and no test tool arms a child from its
+        // budget, so there is no teardown grace to separate the two here.
+        budget: timeout,
         timeout,
         stream_id: 1,
         session_id: 1,

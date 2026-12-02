@@ -9,6 +9,7 @@ fn execute_tool_normal_completion() {
         FastTestTool,
         "_test_fast",
         "{}",
+        Some(Duration::from_secs(60)),
         Duration::from_secs(60),
         &cancel_rx,
     );
@@ -35,6 +36,7 @@ fn execute_tool_cancelled_before_execution() {
         },
         "_test_blocking",
         "{}",
+        Some(Duration::from_secs(60)),
         Duration::from_secs(60),
         &cancel_rx,
     );
@@ -70,12 +72,44 @@ fn execute_tool_timeout() {
         },
         "_test_blocking",
         "{}",
+        Some(Duration::ZERO),
         Duration::ZERO,
         &cancel_rx,
     );
 
     assert!(result.is_error, "expected error: {}", result.content);
     assert!(result.content.contains("timed out"), "{}", result.content);
+    assert!(!cancelled, "a timeout is not a cancellation");
+
+    drop(proceed_tx);
+}
+
+#[test]
+fn execute_tool_timeout_message_names_the_budget() {
+    let (_cancel_tx, cancel_rx) = crossbeam_channel::unbounded::<()>();
+    let (proceed_tx, proceed_rx) = mpsc::channel::<()>();
+
+    // The wait is armed with a ZERO deadline (immediately ready in the biased
+    // fast path, so nothing sleeps) while the call's budget is a distinct
+    // non-zero number: the message can only say 2s by reading the budget, since
+    // the deadline this wait armed was zero.
+    let (result, cancelled, _cmd_rx) = run_exec_tool(
+        BlockingTestTool {
+            proceed: std::sync::Mutex::new(Some(proceed_rx)),
+        },
+        "_test_blocking",
+        "{}",
+        Some(Duration::from_secs(2)),
+        Duration::ZERO,
+        &cancel_rx,
+    );
+
+    assert!(result.is_error, "expected error: {}", result.content);
+    assert!(
+        result.content.contains("timed out after 2s"),
+        "the message must name the call's budget, not the deadline: {}",
+        result.content
+    );
     assert!(!cancelled, "a timeout is not a cancellation");
 
     drop(proceed_tx);
@@ -164,6 +198,7 @@ fn execute_tool_forwards_streaming_output() {
         StreamingTestTool,
         "_test_streaming",
         "{}",
+        Some(Duration::from_secs(60)),
         Duration::from_secs(60),
         &cancel_rx,
     );
@@ -352,6 +387,32 @@ fn outer_deadline_is_the_budget_plus_exactly_the_teardown_grace() {
     assert_eq!(outer_deadline(None), None);
 }
 
+#[test]
+fn timed_out_message_names_the_budget_not_the_outer_deadline() {
+    // The number the user set is the budget, and it is what the model must read:
+    // the wait's own deadline is one teardown grace larger (see the test above),
+    // so reporting the deadline would tell the model a 60s tool ran for 65s while
+    // the tool's own stop vocabulary said 60s.
+    assert_eq!(
+        timed_out_message("sh", Some(Duration::from_secs(60))),
+        "tool 'sh' timed out after 60s",
+    );
+    // A call that runs unbounded has no number of its own, and its wait has no
+    // deadline to fire: the generic guard is the only number it could carry.
+    assert_eq!(
+        timed_out_message("sh", None),
+        format!(
+            "tool 'sh' timed out after {}s",
+            crate::tools::DEFAULT_TOOL_BUDGET.as_secs()
+        ),
+    );
+    // The rendering is NOT the deadline the wait arms: 65 is what `outer_deadline`
+    // makes of a 60s budget, and it must not appear.
+    let deadline = outer_deadline(Some(Duration::from_secs(60))).expect("a budget has a deadline");
+    assert_eq!(deadline.as_secs(), 65);
+    assert!(!timed_out_message("sh", Some(Duration::from_secs(60))).contains("65"));
+}
+
 /// A registry holding just the tools the resolution cases name: the real
 /// registry's shell tools depend on what is installed on the host, and these
 /// assertions must not.
@@ -521,8 +582,12 @@ fn concurrent_tools_deliver_in_completion_order() {
     // the name assertion below would fail the test rather than hang it.
     // The kill senders are held for the drain's lifetime — dropping them
     // would disconnect the kill channels and stop the wait-loops early.
+    // Each call's `budget` repeats the number its wait is armed with: no
+    // deadline arm can fire here, so the two need no teardown grace between
+    // them.
     let _slow_kill = spawn_single_tool(SpawnToolArgs {
         tool_call: slow_call,
+        budget: Some(Duration::from_secs(5)),
         timeout: Some(Duration::from_secs(5)),
         stream_id: 1,
         session_id: 1,
@@ -539,6 +604,7 @@ fn concurrent_tools_deliver_in_completion_order() {
     });
     let _fast_kill = spawn_single_tool(SpawnToolArgs {
         tool_call: fast_call,
+        budget: Some(Duration::from_secs(60)),
         timeout: Some(Duration::from_secs(60)),
         stream_id: 1,
         session_id: 1,
@@ -602,6 +668,7 @@ fn wait_loop_honors_kill_while_tool_is_still_running() {
     let (result_tx, result_rx) = crossbeam_channel::unbounded::<ToolHandle>();
     let kill_tx = spawn_single_tool(SpawnToolArgs {
         tool_call,
+        budget: None,
         timeout: None, // unbounded — the kill is the only wakeup
         stream_id: 1,
         session_id: 1,
@@ -698,13 +765,19 @@ impl CancelCallFixture {
         }
     }
 
-    /// Dispatch one `CancelWatchingTool` call under `timeout` and return the
-    /// batch receiver, the signal's observation handles, and the collector's
-    /// kill sender (dropping it would stop the wait loop, so the caller holds
-    /// it).
+    /// Dispatch one `CancelWatchingTool` call and return the batch receiver,
+    /// the signal's observation handles, and the collector's kill sender
+    /// (dropping it would stop the wait loop, so the caller holds it).
+    ///
+    /// `timeout` is the deadline the wait arms; `budget` is the call's own
+    /// number, which only a synthesized timeout message reads. The fixture's
+    /// tool arms nothing from either — it reads its cancel signal alone — so
+    /// the two are free to differ, which is what lets the deadline test tell a
+    /// message naming the budget from one naming the deadline.
     fn dispatch(
         &self,
         timeout: Option<Duration>,
+        budget: Option<Duration>,
     ) -> (
         crossbeam_channel::Receiver<ToolHandle>,
         crossbeam_channel::Receiver<()>,
@@ -726,6 +799,7 @@ impl CancelCallFixture {
                 arguments_json: "{}".into(),
                 caller: None,
             },
+            budget,
             timeout,
             stream_id: 1,
             session_id: 1,
@@ -756,7 +830,7 @@ fn spawn_cancel_watcher(
     crossbeam_channel::Sender<()>,
     crossbeam_channel::Receiver<()>,
 ) {
-    CancelCallFixture::new().dispatch(timeout)
+    CancelCallFixture::new().dispatch(timeout, None)
 }
 
 /// The wait this test mirrors is bounded by a *event*, not by a clock: the tool
@@ -791,9 +865,14 @@ fn kill_arm_fires_the_calls_cancel_signal() {
 #[test]
 fn deadline_arm_fires_the_calls_cancel_signal() {
     // An overrun tool must stop, not merely be reported as timed out: the
-    // deadline arm fires the signal exactly as the kill arm does. A zero budget
-    // makes the exact timer immediately ready in the biased fast path, so no
-    // time passes.
+    // deadline arm fires the signal exactly as the kill arm does. A zero outer
+    // deadline makes the exact timer immediately ready in the biased fast path,
+    // so no time passes.
+    //
+    // The call's own budget is a separate, non-zero number, and that is what pins
+    // the delivered message to the budget field: an arm naming the deadline it
+    // armed could only report the zero, while the message must carry the number
+    // the user set.
     //
     // The dispatch repeats because ONE iteration cannot see the defect this test
     // guards. The deadline arm must drain the result channel BEFORE it fires the
@@ -826,9 +905,13 @@ fn deadline_arm_fires_the_calls_cancel_signal() {
     // overlap within a batch: 4000 dispatches take ~0.3 s, versus ~0.14 ms each
     // run one at a time.
     let fixture = CancelCallFixture::new();
+    // What the delivered message must say to prove it named the budget: these
+    // calls are armed with a ZERO deadline, so no message that reported the
+    // deadline could carry this number.
+    let budget_message = format!("timed out after {}s", DEADLINE_TEST_BUDGET.as_secs());
     for round in 0..DEADLINE_REGRESSION_ROUNDS {
         let calls: Vec<_> = (0..DEADLINE_REGRESSION_BATCH)
-            .map(|_| fixture.dispatch(Some(Duration::ZERO)))
+            .map(|_| fixture.dispatch(Some(Duration::ZERO), Some(DEADLINE_TEST_BUDGET)))
             .collect();
         for (result_rx, woke_rx, _kill_tx, _probe) in calls {
             let handle = result_rx
@@ -840,8 +923,8 @@ fn deadline_arm_fires_the_calls_cancel_signal() {
                 handle.output.content
             );
             assert!(
-                handle.output.content.contains("timed out"),
-                "round {round}: {}",
+                handle.output.content.contains(&budget_message),
+                "round {round}: the message must name the call's budget, not the deadline: {}",
                 handle.output.content
             );
             woke_rx
@@ -856,6 +939,11 @@ fn deadline_arm_fires_the_calls_cancel_signal() {
 /// batch holds; see that test for the measurement behind the numbers.
 const DEADLINE_REGRESSION_ROUNDS: usize = 500;
 const DEADLINE_REGRESSION_BATCH: usize = 8;
+
+/// The budget [`deadline_arm_fires_the_calls_cancel_signal`] dispatches under —
+/// deliberately far from the zero deadline that makes its timer fire, so the
+/// delivered message can name this number only by reading the call's budget.
+const DEADLINE_TEST_BUDGET: Duration = Duration::from_secs(2);
 
 /// The per-call setup [`serial_deadline_arm_records_a_timeout_not_the_tools_return`]
 /// can reuse for every call: the store, the [`RequestContext`] the serial wait
@@ -1073,7 +1161,9 @@ fn a_finished_call_fires_no_cancel() {
             arguments_json: "{}".into(),
             caller: None,
         },
-        // No timer at all: only the completion arm can end this wait.
+        // No timer and no budget of its own (the fast tool declares none, and
+        // it finishes): only the completion arm can end this wait.
+        budget: None,
         timeout: None,
         stream_id: 1,
         session_id: 1,

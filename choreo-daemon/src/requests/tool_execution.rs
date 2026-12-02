@@ -231,6 +231,20 @@ pub(crate) fn outer_deadline(budget: Option<Duration>) -> Option<Duration> {
     budget.map(|budget| budget + TOOL_TIMEOUT_GRACE)
 }
 
+/// The timeout message a wait synthesizes when its deadline fires.
+///
+/// It names the call's **budget**, not the outer wait's deadline: the deadline
+/// is that budget plus [`TOOL_TIMEOUT_GRACE`], and reporting the grace would
+/// tell the model a 60s tool ran for 65s. `budget` is `None` only for a call
+/// that runs unbounded, whose wait then has no deadline to fire; the generic
+/// guard is the only number such a wait could have been armed with.
+pub(crate) fn timed_out_message(name: &str, budget: Option<Duration>) -> String {
+    format!(
+        "tool '{name}' timed out after {}s",
+        budget.unwrap_or(DEFAULT_TOOL_BUDGET).as_secs()
+    )
+}
+
 /// Aggregated result of a single concurrent tool execution, including any
 /// image the tool emitted through its streaming channel.
 pub(crate) struct ToolHandle {
@@ -246,6 +260,16 @@ pub(crate) struct ToolHandle {
 /// Parameters for spawning a single concurrent tool call.
 pub(crate) struct SpawnToolArgs {
     pub(crate) tool_call: ChatToolCall,
+    /// The call's own budget — the number a synthesized timeout message names.
+    /// It is **not** the deadline the wait arms: that is [`outer_deadline`] of
+    /// this, one teardown grace larger, because a call whose children were
+    /// killed at `budget` still needs time to drain its output and serialize a
+    /// result.
+    pub(crate) budget: Option<Duration>,
+    /// How long the wait blocks before it stops the call — in production
+    /// [`outer_deadline`] of `budget`, so one teardown grace over the tool's own
+    /// ceiling. `None` waits unbounded, until the tool delivers or the collector
+    /// kills the wait.
     pub(crate) timeout: Option<Duration>,
     pub(crate) stream_id: u64,
     pub(crate) session_id: u64,
@@ -485,6 +509,7 @@ pub(crate) fn spawn_tool_execution(spec: ToolExecutionSpec<'_>) -> SpawnedToolEx
 pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sender<()> {
     let SpawnToolArgs {
         tool_call,
+        budget,
         timeout,
         stream_id,
         session_id,
@@ -634,11 +659,7 @@ pub(crate) fn spawn_single_tool(args: SpawnToolArgs) -> crossbeam_channel::Sende
                     started_at,
                     &invocation_description,
                     &exec_rx,
-                    format!(
-                        "tool '{}' timed out after {}s",
-                        tool_call.name,
-                        timeout.unwrap_or(Duration::ZERO).as_secs(),
-                    ),
+                    timed_out_message(&tool_call.name, budget),
                     false,
                 );
                 cancel.send();
@@ -1018,11 +1039,7 @@ pub(crate) fn execute_tool_with_timeout(
                 exec_start,
                 invocation_description,
                 &result_rx,
-                format!(
-                    "tool '{}' timed out after {}s",
-                    tool_call.name,
-                    timeout_dur.as_secs()
-                ),
+                timed_out_message(&tool_call.name, budget),
                 false,
             );
             cancel_handle.send();

@@ -739,6 +739,9 @@ pub(crate) fn handle_tool_use_turn(
             // running wait-loop promptly.
             let kill_tx = spawn_single_tool(SpawnToolArgs {
                 tool_call,
+                // The budget and the deadline derived from it: the wait blocks
+                // on the latter, a synthesized timeout message names the former.
+                budget,
                 timeout,
                 stream_id,
                 session_id: ctx.session_id,
