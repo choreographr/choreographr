@@ -14,20 +14,21 @@
 # running the daemon the way a user would, with every piece of mutable state
 # redirected into a scratch dir:
 #
-#   * CHOREOGRAPHR_SOCKET_PATH → scratch socket (choreo-proto/src/io.rs)
-#   * XDG_CONFIG_HOME / XDG_STATE_HOME / XDG_RUNTIME_DIR / HOME → scratch tree
-#     on POSIX: config (transport.sec, authorized_clients.toml, config.toml,
-#     accounts.toml — under dirs::config_dir()/choreographr), state (log files
-#     under $XDG_STATE_HOME/choreographr), and runtime (the default socket under
-#     $XDG_RUNTIME_DIR) all resolve inside the scratch dir
-#   * On WINDOWS hermeticity is deliberately relaxed: dirs resolves config/
-#     data dirs through the known-folder API, which ignores env redirects, and
-#     redirecting APPDATA/USERPROFILE proved flaky-fatal in CI. The runner
-#     profile is ephemeral, so the keypair/config land there; only the paths
-#     the daemon supports overriding via env are pinned (socket +
-#     CHOREOGRAPHR_DB_PATH), converted to native Windows paths with cygpath.
-#   * HOME / USERPROFILE → scratch on POSIX, belt-and-braces against anything
-#     that bypasses dirs and reads $HOME directly
+#   * CHOREOGRAPHR_BASE_DIR → one scratch root for ALL of it, using the daemon's
+#     own base-dir layout (the same one `--base-dir` selects): {base}/config
+#     (transport.sec, authorized_clients.toml, config.toml, accounts.toml),
+#     {base}/data (the database), {base}/run (the socket), and {base}/log (the
+#     per-process log files). This is the ONE redirect that has to work, and it
+#     has to work the same way everywhere: the platform dirs it replaces do not
+#     agree across OSes, and each one defeats a different attempt to intercept
+#     it — `XDG_CONFIG_HOME` is honoured only on Linux (macOS always resolves
+#     `$HOME/Library/Application Support`), and `dirs` on Windows goes through
+#     the known-folder API, which ignores %APPDATA% redirects entirely. Because
+#     the daemon resolves the base itself, the assertion below does not have to
+#     model any of that: the shipped binary either lays its identity down under
+#     the scratch root or it does not.
+#   * HOME → scratch on POSIX, belt-and-braces against anything that bypasses
+#     the resolver and reads $HOME directly (Windows has no equivalent knob).
 #
 # Scope of the "prove serve" check (deliberate, not laziness): the shipped
 # artifact set is the daemon (a server) and choreo-tui — and the TUI has NO
@@ -82,16 +83,10 @@ case "$(uname -s)" in
 esac
 
 TMP="$(mktemp -d)"
-SCRATCH_CONFIG="$TMP/config"
-SCRATCH_STATE="$TMP/state"
-SCRATCH_RUNTIME="$TMP/run"
-mkdir -p "$SCRATCH_CONFIG" "$SCRATCH_STATE"
-# The spec requires XDG_RUNTIME_DIR to be 0700, and the process creating it is
-# responsible for that — so this scratch replacement sets the mode here.
-# The daemon resolves its default socket into $XDG_RUNTIME_DIR when
-# CHOREOGRAPHR_SOCKET_PATH is unset.
-mkdir -p "$SCRATCH_RUNTIME"
-chmod 700 "$SCRATCH_RUNTIME"
+# The one scratch root the daemon is pointed at; every path it writes resolves
+# under it (see the header).
+BASE="$TMP/base"
+mkdir -p "$BASE"
 DAEMON_LOG="$TMP/daemon.log"
 FAIL=0
 DAEMON_PID=""
@@ -126,54 +121,33 @@ esac
 # extensionless ELF/Mach-O binaries.
 if [ "$OS" = windows ]; then
     DAEMON="$TMP/choreographr.exe"
-    # Windows config-dir resolution: dirs::config_dir() resolves through the
-    # known-folder API (%APPDATA% redirect is NOT honored, and overriding
-    # APPDATA/USERPROFILE proved flaky-fatal in CI — runs alternated between
-    # "could not determine data directory" and "could not determine config
-    # directory" depending on which resolution path the binary took). The
-    # runner profile is ephemeral, so hermeticity is relaxed on Windows: the
-    # keypair/config land in the runner's throwaway profile. Only the paths
-    # the daemon supports overriding via env (DB, socket) are pinned — and
-    # converted to NATIVE Windows paths with cygpath, because Git Bash passes
-    # arbitrary env vars to native processes verbatim (a "/tmp/..." value
-    # would resolve relative to the current drive, not to the MSYS temp dir).
-    export CHOREOGRAPHR_DB_PATH="$(cygpath -w "$TMP/choreographr.redb")"
 else
     DAEMON="$TMP/choreographr"
-    # Redirect every XDG base the daemon or a client might resolve through into
-    # the scratch tree: config (keypair/ACL/config.toml/accounts.toml), state
-    # (log files), and runtime (the default socket). The socket is ALSO pinned
-    # below, so XDG_RUNTIME_DIR is defense-in-depth — but redirecting it keeps
-    # the run hermetic if a future change stops pinning the socket. HOME backs
-    # all of them up (and covers any code path that bypasses dirs).
-    export XDG_CONFIG_HOME="$SCRATCH_CONFIG"
-    export XDG_STATE_HOME="$SCRATCH_STATE"
-    export XDG_RUNTIME_DIR="$SCRATCH_RUNTIME"
+fi
+
+# Point the daemon at the scratch base. Git Bash passes arbitrary env vars to
+# native Windows processes verbatim, so a "/tmp/..." value would resolve
+# relative to the current drive instead of to the MSYS temp dir — convert it once
+# here with cygpath. The daemon then resolves config, data, the socket, and its
+# log files under that root itself.
+if [ "$OS" = windows ]; then
+    # Assigned before exporting so a cygpath failure is not masked by the
+    # export's own exit status (shellcheck SC2155).
+    NATIVE_BASE="$(cygpath -w "$BASE")"
+    export CHOREOGRAPHR_BASE_DIR="$NATIVE_BASE"
+else
+    export CHOREOGRAPHR_BASE_DIR="$BASE"
     export HOME="$TMP"
 fi
-export CHOREOGRAPHR_SOCKET_PATH="$TMP/choreographr.sock"
-if [ "$OS" = windows ]; then
-    export CHOREOGRAPHR_SOCKET_PATH="$(cygpath -w "$CHOREOGRAPHR_SOCKET_PATH")"
-fi
+# The same three paths in the script's OWN (MSYS/POSIX) spelling, which is what
+# `test` and `rm` below operate on. They are derived from the documented
+# under-base layout, so a change to that layout has to be made here too.
+SOCKET="$BASE/run/choreographr.sock"
+SEC_PATH="$BASE/config/transport.sec"
 # Pin the log level: the readiness check greps for the daemon's own
 # "choreographr listening" line, which the default (info) filter emits —
 # setting RUST_LOG explicitly keeps that contract independent of flag defaults.
 export RUST_LOG=info
-
-# Windows additionally needs the DB path pinned explicitly: the daemon's DB
-# directory resolves through dirs::data_dir(), which on Windows goes through
-# the SHGetKnownFolderPath API and does NOT honor the APPDATA override —
-# observed in CI as "could not determine data directory" when only the env
-# vars were redirected. The daemon has a first-class CHOREOGRAPHR_DB_PATH
-# override (choreo-daemon/src/db/mod.rs), so use that. A CHOREOGRAPHR_BASE_DIR
-# override now also exists (it relocates config, data, socket, and logs under
-# one root; see `--base-dir`), but this script keeps its per-file env pins; on
-# Windows dirs may therefore still resolve the config dir to the
-# runner's real profile — acceptable here because the runner is ephemeral
-# and the smoke run only auto-generates a throwaway keypair there.
-if [ "$OS" = windows ]; then
-    export CHOREOGRAPHR_DB_PATH="$TMP/choreographr.redb"
-fi
 
 [ -x "$DAEMON" ] || { echo "error: $DAEMON missing or not executable after extraction" >&2; exit 1; }
 
@@ -203,15 +177,17 @@ BOOT_OK=0
 for ATTEMPT in 1 2 3; do
     [ "$ATTEMPT" -gt 1 ] && {
         echo "==> retrying daemon boot (attempt $ATTEMPT/3)"
-        # A failed migration can leave the scratch DB in a half-written or
-        # still-locked state; it is disposable, so remove it (and a stale
-        # socket) before retrying.
-        # (CHOREOGRAPHR_DB_PATH is Windows-only, hence the :- default under
-        # set -u.)
-        rm -f "${CHOREOGRAPHR_DB_PATH:-}" "$CHOREOGRAPHR_SOCKET_PATH" 2>/dev/null || true
+        # A failed start can leave the scratch root half-built, and every piece
+        # of it is disposable: the database, its pre-migration backup
+        # (`state.redb.bak-v*`, which the backup path's `create_new` refuses to
+        # overwrite — a leftover there turns attempt 2 into a confusing
+        # "The file exists" instead of the real error), a stale socket, a
+        # keypair, and the generation lock. Clear the WHOLE tree so a retry
+        # starts from exactly the state attempt 1 did.
+        rm -rf "$BASE/config" "$BASE/data" "$BASE/run" "$BASE/log"
     }
 
-    echo "==> booting daemon (attempt $ATTEMPT; socket: $CHOREOGRAPHR_SOCKET_PATH, config: $SCRATCH_CONFIG)"
+    echo "==> booting daemon (attempt $ATTEMPT; socket: $SOCKET, base: $BASE)"
     # stdout+stderr both go to the log: tracing writes to stdout, and the
     # "listen" line plus any startup panic land here for the readiness check
     # and dump_log.
@@ -234,9 +210,9 @@ for ATTEMPT in 1 2 3; do
         # creates a regular rendezvous FILE at the path (not a named pipe),
         # so test -e.
         if [ "$OS" = windows ]; then
-            if [ -e "$CHOREOGRAPHR_SOCKET_PATH" ]; then SOCKET_UP=1; break; fi
+            if [ -e "$SOCKET" ]; then SOCKET_UP=1; break; fi
         else
-            if [ -S "$CHOREOGRAPHR_SOCKET_PATH" ]; then SOCKET_UP=1; break; fi
+            if [ -S "$SOCKET" ]; then SOCKET_UP=1; break; fi
         fi
         sleep 0.1
     done
@@ -277,7 +253,7 @@ echo "  ok: daemon log reports the listener started"
 # when it is absent, the file+log+process-liveness checks above stand as the
 # evidence (they are sufficient — see the scope note in the header).
 if [ "$OS" != windows ] && command -v python3 >/dev/null 2>&1; then
-    if python3 - "$CHOREOGRAPHR_SOCKET_PATH" <<'PYEOF'
+    if python3 - "$SOCKET" <<'PYEOF'
 import socket, sys
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 s.settimeout(2)
@@ -294,25 +270,22 @@ PYEOF
 fi
 
 # Hermeticity proof: the daemon wrote its Noise identity (transport.sec) into
-# THIS config dir, and `pubkey` — which only DERIVES the public half from that
-# secret and never generates one (see choreo-daemon/src/cli/mod.rs) — reads it back
-# from there. Both succeeding under the scratch env proves the daemon's keypair
-# landed in the scratch config dir and the daemon never touched the runner's
-# real one.
+# THIS scratch base's config dir, and `pubkey` — which only DERIVES the public
+# half from that secret and never generates one (see choreo-daemon/src/cli/mod.rs)
+# — reads it back from there. Both succeeding under the scratch base proves the
+# keypair landed where the base dir says it should and the daemon never touched
+# the runner's real config directory.
 #
-# The file assertion is POSIX-only: on Windows the config dir resolves through
-# the known-folder API and ignores the XDG redirects (see the header), so the
-# keypair lands in the ephemeral runner profile there. `pubkey` still runs on
-# both, since it reads whatever config dir the platform actually resolved.
-if [ "$OS" != windows ]; then
-    SEC_PATH="$SCRATCH_CONFIG/choreographr/transport.sec"
-    if [ -f "$SEC_PATH" ]; then
-        echo "  ok: transport identity written to the scratch config dir"
-    else
-        echo "  FAIL: no transport.sec in the scratch config dir ($SEC_PATH)" >&2
-        dump_log
-        exit 1
-    fi
+# This runs on every OS, Windows included: the base dir is resolved by the
+# daemon itself, so the expected path is the same `{base}/config` everywhere
+# (see the header on why the platform dirs it replaces could not be asserted
+# portably).
+if [ -f "$SEC_PATH" ]; then
+    echo "  ok: transport identity written to the scratch config dir"
+else
+    echo "  FAIL: no transport.sec in the scratch config dir ($SEC_PATH)" >&2
+    dump_log
+    exit 1
 fi
 
 echo "==> daemon pubkey (proves config-dir hermeticity)"
