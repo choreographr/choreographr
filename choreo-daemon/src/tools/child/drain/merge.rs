@@ -27,6 +27,9 @@ use super::pipe::drain_reader;
 use super::pipe::{DrainAccumulate, DrainStopGuard};
 use choreo_sanitize::ByteBudget;
 use crossbeam_channel::{Receiver, Sender};
+// Only the Windows drain still goes through `Read`: a Unix drain polls and reads
+// its descriptor directly (see `pipe::PollSet`), so its bound is `AsFd` alone.
+#[cfg(windows)]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::AsFd;
@@ -267,7 +270,7 @@ pub(super) fn spawn_line_drain<R>(
     merge_tx: Sender<Vec<u8>>,
 ) -> Drain<()>
 where
-    R: Read + AsFd + Send + 'static,
+    R: AsFd + Send + 'static,
 {
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let handle = std::thread::spawn(move || {
