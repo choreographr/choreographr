@@ -24,10 +24,11 @@
 //! - A declared-geometry pre-check rejects a hostile *measurable* geometry from
 //!   the container header, before any decoding work starts. [`probe_heic_dimensions`]
 //!   applies it for a size-only caller (the daemon's `display_image` probe) and
-//!   must therefore fail on any container it cannot measure; [`decode_heic`]'s own
-//!   pre-check is narrower — it fires only on a measurable over-budget geometry
-//!   and otherwise defers to the decoder, so a container the probe cannot size but
-//!   `heifer` can assemble is still decoded (the limit below bounds it).
+//!   must therefore fail on any container whose extent it cannot establish;
+//!   [`decode_heic`]'s own pre-check is narrower — it fires only on a measurable
+//!   over-budget geometry and otherwise defers to the decoder, so a container the
+//!   probe cannot size but `heifer` can assemble is still decoded (the limit
+//!   below bounds it).
 //! - `heifer` enforces the same ceiling itself, at the allocation site, against
 //!   the picture it is about to produce — including a `grid` item's tile
 //!   amplification. That is the bound that holds when a container's declaration
@@ -35,7 +36,6 @@
 //!   defence in depth rather than the load-bearing guard.
 
 use crate::{DecodeError, MAX_DECODE_PIXELS};
-use heifer_isobmff::boxes::Property;
 use image::{DynamicImage, RgbImage, RgbaImage};
 use tracing::warn;
 
@@ -80,10 +80,14 @@ pub fn decode_heic(data: &[u8]) -> Result<DynamicImage, DecodeError> {
 /// fires only on a measurable over-budget geometry and otherwise returns `Ok`,
 /// letting the decoder (and its limit) take over.
 fn check_declared_budget(data: &[u8]) -> Result<(), DecodeError> {
-    match declared_heic_geometry(data) {
-        Ok(geometry) => crate::check_pixel_budget(geometry.canvas.0, geometry.canvas.1),
-        // Could not measure the declared geometry: not a rejection here — the
-        // decoder's own pixel limit is the backstop.
+    // A container that does not parse has no declared geometry to check and is
+    // about to fail in the decoder anyway, so an unmeasurable extent is not a
+    // rejection here — the decoder's own pixel limit is the backstop.
+    let Ok(file) = heifer_isobmff::HeifFile::parse(data) else {
+        return Ok(());
+    };
+    match declared_canvas(&file, file.primary_id) {
+        Ok(canvas) => crate::check_pixel_budget(canvas.0, canvas.1),
         Err(_) => Ok(()),
     }
 }
@@ -139,18 +143,6 @@ fn decode_heic_with_budget(data: &[u8], max_pixels: u64) -> Result<DynamicImage,
     img.ok_or(DecodeError::BufferSize { width, height })
 }
 
-/// The container-declared geometry of a HEIC's primary item.
-struct DeclaredGeometry {
-    /// The extent the decoder works at — the picture extent of a single coded
-    /// image, or a `grid`'s canvas. This is the size the pixel budget is checked
-    /// against, because it is what the decoder allocates before the container's
-    /// crop shrinks it.
-    canvas: (u32, u32),
-    /// The size of the picture the decode produces, after the container's crop
-    /// (`clap`) and rotation/mirror (`irot`/`imir`) transforms.
-    display: (u32, u32),
-}
-
 /// Report a HEIC/HEIF image's dimensions as the decode will produce them,
 /// without decoding pixels.
 ///
@@ -160,43 +152,58 @@ struct DeclaredGeometry {
 /// geometry (a size probe before displaying, a layout calculation) uses this
 /// instead of paying for a decode.
 ///
-/// The returned size is the one a decode would produce: the primary item's
-/// `grid` canvas (the assembled tiles, already cropped) or its `ispe` extent,
-/// with the container's crop and rotation/mirror transforms applied. Because it
-/// trusts those declarations rather than inspecting the coded picture, the probe
-/// is **conservative** — a file declaring an oversized extent is rejected even
-/// if the coded picture would turn out to be small.
+/// The returned size is the one a decode will produce: `heifer`'s own header
+/// reader resolves the primary item (a coded image, a `grid`'s assembled tiles,
+/// an `iovl` composition or an `iden` reference) and applies that item's `clap`,
+/// `irot` and `imir` transforms, so this crate carries no second implementation
+/// of the container's transform arithmetic and no copy of it to drift from.
+/// Because it trusts those declarations rather than inspecting the coded
+/// picture, the probe is **conservative** — a file declaring an oversized extent
+/// is rejected even if the coded picture would turn out to be small.
 ///
 /// # Errors
 ///
 /// Returns [`DecodeError::HeicGeometry`] when the container does not parse or has
-/// no size for its primary item, and [`DecodeError::OverBudget`] when it declares
-/// more than [`MAX_DECODE_PIXELS`] — the probe never reports a size over the
-/// decode budget. (The decode itself tolerates an unmeasurable geometry; see
-/// [`decode_heic`].)
+/// no size for its primary item, and [`DecodeError::OverBudget`] when the
+/// measurable extent exceeds [`MAX_DECODE_PIXELS`] — the probe never reports a
+/// size over the decode budget. (The decode itself tolerates an unmeasurable
+/// geometry; see [`decode_heic`].)
 pub fn probe_heic_dimensions(data: &[u8]) -> Result<(u32, u32), DecodeError> {
-    let geometry = declared_heic_geometry(data)?;
-    let (width, height) = geometry.canvas;
-    crate::check_pixel_budget(width, height)?;
-    Ok(geometry.display)
-}
-
-/// Read the container-declared geometry of a HEIC's primary item.
-///
-/// A `grid` item's canvas wins: it is the assembled, cropped size the decoder
-/// produces. A non-grid item falls back to its `ispe` extent, and a container
-/// that declares neither size is an error rather than a guessed size.
-///
-/// A derived item type `heifer` resolves by reference (`iovl`, `iden`) has no
-/// extent of its own beyond its `ispe`, so a container that omits one is
-/// rejected here even though the decoder could assemble it. That is deliberate:
-/// a probe that cannot prove the size must not report one, while [`decode_heic`]'s
-/// [`check_declared_budget`] ignores a geometry it cannot measure and lets
-/// `heifer`'s own limit bound the allocation.
-fn declared_heic_geometry(data: &[u8]) -> Result<DeclaredGeometry, DecodeError> {
     let file = heifer_isobmff::HeifFile::parse(data)
         .map_err(|e| DecodeError::HeicGeometry(format!("the container does not parse: {e}")))?;
     let id = file.primary_id;
+    // The displayed extent comes from `heifer`, not from a replay of its
+    // arithmetic. `item_info` is header-only and resolves every primary-item
+    // shape the decoder handles, so it also sizes a derived image (`iovl`,
+    // `iden`) whose extent lives in its payload or its source rather than in an
+    // `ispe` of its own.
+    let info = heifer::item_info(&file, id).map_err(|e| {
+        DecodeError::HeicGeometry(format!("it declares no size for its primary image: {e}"))
+    })?;
+    let display = (info.width, info.height);
+    // The budget keys on the extent the *decoder* allocates, which is the
+    // container's own canvas rather than the cropped picture it hands back: an
+    // `ispe` of 60000x60000 that a `clap` crops to 16x16 still makes the decoder
+    // allocate 3.6e9 pixels. A derived image declares no separate canvas, so its
+    // displayed extent is the only measurable one and is what the budget gets
+    // checked against.
+    let canvas = declared_canvas(&file, id).unwrap_or(display);
+    crate::check_pixel_budget(canvas.0, canvas.1)?;
+    Ok(display)
+}
+
+/// The container-declared allocation extent of a HEIC's primary item.
+///
+/// This is the size the pixel budget is checked against, because it is the
+/// extent the decoder works at before the container's crop shrinks the picture:
+/// a `grid` item's canvas (the assembled tiles), otherwise the item's `ispe`.
+/// A container that declares neither is an error rather than a guessed size, and
+/// the caller decides whether that is fatal (see [`probe_heic_dimensions`]) or a
+/// reason to defer to the decoder's own limit (see [`check_declared_budget`]).
+fn declared_canvas(
+    file: &heifer_isobmff::HeifFile<'_>,
+    id: heifer_isobmff::ItemId,
+) -> Result<(u32, u32), DecodeError> {
     // `grid` errors when the item is not a grid at all, which is the signal to
     // fall back to the plain image extent rather than a hard failure.
     let canvas = if let Ok(grid) = file.grid(id) {
@@ -221,89 +228,7 @@ fn declared_heic_geometry(data: &[u8]) -> Result<DeclaredGeometry, DecodeError> 
             "it declares a zero-sized image".to_string(),
         ));
     }
-    // The properties come back in association order, which is exactly the order
-    // the decoder applies them in — `transformed_extent` relies on that to
-    // replay the same arithmetic.
-    let properties = file.item_properties(id).map_err(|e| {
-        DecodeError::HeicGeometry(format!("its image properties cannot be read: {e}"))
-    })?;
-    let display = transformed_extent(properties, canvas)?;
-    Ok(DeclaredGeometry { canvas, display })
-}
-
-/// Apply the container's transformative properties to a declared extent.
-///
-/// This re-derives arithmetic that lives in `heifer`, and it has to stay in step
-/// with it: `heifer`'s `decode_item_with` walks `item_properties` in association
-/// order and applies each one, so replaying the same properties in the same
-/// order yields the extent it will hand back. Keep this in step with:
-///
-/// - `heifer::clean_aperture` for `clap` — the same rational-to-`f64` declared
-///   size, the same `(extent - 1) / 2` centre, and the same `.round()`, because
-///   a half-pixel difference in that convention moves the result by one;
-/// - `heifer::Image::crop` for the clamp — an aperture that runs past the edge
-///   yields what is left of the picture (see [`aperture_side`]);
-/// - `heifer::Image::rotate_ccw` for `irot` — only an odd quarter count swaps
-///   the sides, and `imir` never changes either side.
-///
-/// Taking the property list rather than the container is what makes each of
-/// those three rules directly assertable: the test module hands this function
-/// the properties a camera file would declare, including the `irot`/`imir`
-/// transforms `heifer`'s encoder never emits and so no container in the
-/// fixtures can carry. The end-to-end counterpart is
-/// `probe_dimensions_agree_with_the_decode`, which checks the whole prediction
-/// against the decoder's own output for the containers that can be encoded.
-fn transformed_extent<'a>(
-    properties: impl IntoIterator<Item = &'a Property>,
-    (width, height): (u32, u32),
-) -> Result<(u32, u32), DecodeError> {
-    let (mut width, mut height) = (width, height);
-    for property in properties {
-        match *property {
-            Property::CleanAperture {
-                width: aperture_width,
-                height: aperture_height,
-                horiz_offset,
-                vert_offset,
-            } => {
-                if aperture_width.1 == 0
-                    || aperture_height.1 == 0
-                    || horiz_offset.1 == 0
-                    || vert_offset.1 == 0
-                {
-                    return Err(DecodeError::HeicGeometry(
-                        "it declares a clean aperture with a zero denominator".to_string(),
-                    ));
-                }
-                width = aperture_side(aperture_width, horiz_offset, width);
-                height = aperture_side(aperture_height, vert_offset, height);
-            }
-            // `irot` rotates anti-clockwise in quarter turns, so only an odd
-            // count exchanges the sides; a half turn swaps them twice. `imir`
-            // reflects within the existing extent and never changes either side.
-            Property::Rotation(quarters) if quarters % 2 == 1 => {
-                core::mem::swap(&mut width, &mut height);
-            }
-            _ => {}
-        }
-    }
-    Ok((width, height))
-}
-
-/// One axis of a `clap` (clean aperture) crop: the aperture's declared size,
-/// clamped to the remaining span the way `heifer::Image::crop` clamps it — an
-/// aperture that runs past the edge yields what is left of the picture.
-fn aperture_side(size: (u32, u32), offset: (i32, u32), extent: u32) -> u32 {
-    let declared = f64::from(size.0) / f64::from(size.1);
-    let centre = f64::from(offset.0) / f64::from(offset.1) + (f64::from(extent) - 1.0) / 2.0;
-    let start = (centre - (declared - 1.0) / 2.0).round().max(0.0);
-    let remaining = (f64::from(extent) - start).max(0.0);
-    // Non-negative and bounded by `extent` (a `u32`), so the cast is exact for
-    // every value this can produce.
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        declared.round().min(remaining) as u32
-    }
+    Ok(canvas)
 }
 
 #[cfg(test)]

@@ -118,20 +118,30 @@ impl ConfigWatcher {
         ensure_config_dir(&self.dir);
         let (raw_tx, raw_rx) =
             crossbeam_channel::unbounded::<Result<notify::Event, notify::Error>>();
-        let mut watcher: Option<notify::RecommendedWatcher> =
-            match notify::recommended_watcher(move |res: Result<notify::Event, notify::Error>| {
+        let mut watcher: Option<notify::RecommendedWatcher> = match notify::RecommendedWatcher::new(
+            move |res: Result<notify::Event, notify::Error>| {
                 let _ = raw_tx.send(res);
-            }) {
-                Ok(w) => Some(w),
-                Err(e) => {
-                    warn!(
-                        error = %e,
-                        "failed to create the filesystem watcher; config-file changes \
-                         will not reload automatically",
-                    );
-                    None
-                }
-            };
+            },
+            // Only ask the backend for the three event kinds that can change
+            // a config file: `classify` below drops everything else, and on
+            // inotify this mask is translated into native flags, so an access
+            // event is never generated, queued, or woken on at all (the
+            // default mask in notify 9 asks for open- and close-after-write
+            // too). `CORE` is exactly create + remove + every modify kind;
+            // `EventKind::Any`/`Other` always pass the mask, and so does the
+            // rescan flag the transport loop's overflow handling reads.
+            notify::Config::default().with_event_kinds(notify::EventKindMask::CORE),
+        ) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    "failed to create the filesystem watcher; config-file changes \
+                     will not reload automatically",
+                );
+                None
+            }
+        };
         // Arm the initial watch synchronously; the result seeds the thread's
         // `armed` state (false means the re-arm loop keeps retrying).
         let armed = match watcher.as_mut() {

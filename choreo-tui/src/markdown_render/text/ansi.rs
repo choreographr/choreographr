@@ -30,7 +30,12 @@ pub(crate) fn ansi_lines(text: &str, width: u16) -> Vec<Line<'static>> {
 pub(crate) fn ansi_lines_joined(text: &str, width: u16) -> (Vec<Line<'static>>, Vec<LineJoin>) {
     let width_usize = width as usize;
 
-    match text.as_bytes().into_text() {
+    // `to_text` is the zero-copy entry point: it borrows each span's content
+    // from the input rather than allocating a fresh `String` per span the way
+    // `into_text` does. Every span is copied into an owned `Span<'static>` below
+    // anyway, so the parser's copy would be allocated and dropped immediately —
+    // this halves the allocations on the tool-output paint path.
+    match text.as_bytes().to_text() {
         Ok(t) => {
             let mut result: Vec<Line<'static>> = Vec::new();
             let mut joins: Vec<LineJoin> = Vec::new();

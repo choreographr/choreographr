@@ -2,6 +2,7 @@
 
 use super::*;
 use heifer_isobmff::HeifFile;
+use heifer_isobmff::boxes::Property;
 use image::{ColorType, GenericImageView};
 
 /// A 16×16 HEIC with no embedded colour profile and no alpha plane.
@@ -13,11 +14,11 @@ const FIXTURE_ICC: &[u8] = include_bytes!("../../tests/fixtures/heic-16x16-icc.h
 ///
 /// An odd extent in 4:2:0 rounds up to the chroma grid on encode, so the
 /// container declares a 66×42 `ispe` and shrinks it with a clean aperture — the
-/// transform the probe has to replay.
+/// transform the probe has to apply.
 const FIXTURE_CROPPED: &[u8] = include_bytes!("../../tests/fixtures/heic-65x41-clap.heic");
 /// A 520×100 4:2:0 picture: one 512-pixel tile plus a sliver, so it is stored as
 /// a 2×1 `grid` and assembled on decode — the other transform path the probe
-/// re-derives.
+/// has to measure.
 const FIXTURE_TILED: &[u8] = include_bytes!("../../tests/fixtures/heic-520x100-grid.heic");
 
 /// Encode a mixed-colour ramp as a HEIC, through `heifer`'s own encoder.
@@ -253,13 +254,12 @@ fn decode_heic_enforces_the_decoders_own_pixel_limit() {
 
 #[test]
 fn probe_dimensions_agree_with_the_decode() {
-    // The probe re-derives the extent from the container's own transforms, so it
-    // must predict exactly what the decoder produces for a cropped and for a
-    // tiled picture. This is what makes a change in `heifer`'s crop arithmetic a
-    // test failure here rather than a silently wrong size. (The rotate/mirror
-    // half of that replay has no container to agree with: `heifer`'s encoder
-    // emits neither `irot` nor `imir`, so those rules are asserted directly on
-    // `transformed_extent` below instead.)
+    // The probe reports `heifer`'s own header-read extent, so it must predict
+    // exactly what that same decoder produces for a cropped and a tiled picture.
+    // Because both numbers come from upstream, a drift in its crop arithmetic can
+    // no longer make the probe and the decode disagree — what this pins is that
+    // the probe really is reading the transform pipeline (`clap`, and the `grid`
+    // canvas) rather than a raw `ispe`.
     //
     // Each fixture is checked to carry the box structure it exists for, by
     // parsing it rather than by scanning for the four-character box name: a raw
@@ -271,7 +271,7 @@ fn probe_dimensions_agree_with_the_decode() {
         .expect("the cropped fixture's primary item is well formed");
     assert!(
         cropped_properties.any(|property| matches!(property, Property::CleanAperture { .. })),
-        "the cropped fixture must carry the `clap` transform the probe has to replay"
+        "the cropped fixture must carry the `clap` transform the probe has to apply"
     );
     let tiled = HeifFile::parse(FIXTURE_TILED).expect("the tiled fixture parses");
     assert!(
@@ -292,143 +292,4 @@ fn probe_dimensions_agree_with_the_decode() {
             "{label}: the decoder must produce the extent the probe reported"
         );
     }
-}
-
-/// A `clap` whose kept area and centre offsets are whole pixels: a clean aperture
-/// stores them as fractions, so the denominators here are the ones a container
-/// uses for whole-pixel values (a denominator of 1 for the size, 2 for a
-/// half-pixel-based offset).
-fn clean_aperture(width: u32, height: u32, horiz: i32, vert: i32) -> Property {
-    Property::CleanAperture {
-        width: (width, 1),
-        height: (height, 1),
-        horiz_offset: (horiz, 2),
-        vert_offset: (vert, 2),
-    }
-}
-
-#[test]
-fn a_quarter_turn_swaps_the_sides_and_a_half_turn_does_not() {
-    let extent = |quarters| {
-        transformed_extent(&[Property::Rotation(quarters)], (64, 32)).expect("replay the rotation")
-    };
-    assert_eq!(extent(1), (32, 64), "a quarter turn exchanges the sides");
-    // The two arms a modulo-free implementation would get wrong: a half turn
-    // swaps the sides twice, landing back where it started, and three quarters
-    // is an odd count just like one.
-    assert_eq!(
-        extent(2),
-        (64, 32),
-        "a half turn must leave the sides alone"
-    );
-    assert_eq!(extent(3), (32, 64), "three quarters exchanges the sides");
-    assert_eq!(extent(0), (64, 32), "no rotation changes nothing");
-}
-
-#[test]
-fn a_mirror_never_changes_either_side() {
-    // `imir` reflects within the extent it is given, so it can never move a side
-    // — the property the probe depends on to skip it entirely.
-    for top_bottom in [true, false] {
-        assert_eq!(
-            transformed_extent(&[Property::Mirror(top_bottom)], (64, 32))
-                .expect("replay the mirror"),
-            (64, 32),
-            "a mirror must not change the extent (top_bottom = {top_bottom})"
-        );
-    }
-}
-
-#[test]
-fn a_clean_aperture_keeps_its_size_when_it_fits_the_picture() {
-    assert_eq!(
-        transformed_extent(&[clean_aperture(40, 20, 0, 0)], (100, 100)).expect("replay the crop"),
-        (40, 20),
-        "a centred aperture that fits keeps exactly its declared size"
-    );
-    // A positive offset moves the aperture right and down; one that still fits
-    // entirely inside the picture is unaffected by it.
-    assert_eq!(
-        transformed_extent(&[clean_aperture(40, 20, 60, 20)], (100, 100)).expect("replay the crop"),
-        (40, 20),
-        "an offset aperture that fits keeps its declared size"
-    );
-}
-
-#[test]
-fn a_clean_aperture_is_clamped_to_what_is_left_of_the_picture() {
-    // The clamp `heifer::Image::crop` applies: an aperture running past the far
-    // edge yields only the part still inside, never a larger extent than the
-    // picture has.
-    assert_eq!(
-        transformed_extent(&[clean_aperture(200, 200, 0, 0)], (100, 50)).expect("replay the crop"),
-        (100, 50),
-        "an over-wide aperture must not report more than the picture holds"
-    );
-    assert_eq!(
-        transformed_extent(&[clean_aperture(40, 20, 130, 170)], (100, 100))
-            .expect("replay the crop"),
-        (5, 0),
-        "an aperture pushed past the corner keeps only the overlapping sliver, and \
-         a side clipped away entirely becomes zero"
-    );
-}
-
-#[test]
-fn a_clean_aperture_with_a_zero_denominator_is_refused() {
-    // Each fraction is divided by its denominator, so any zero one must be
-    // refused rather than reach the arithmetic.
-    for aperture in [
-        Property::CleanAperture {
-            width: (40, 0),
-            height: (20, 1),
-            horiz_offset: (0, 2),
-            vert_offset: (0, 2),
-        },
-        Property::CleanAperture {
-            width: (40, 1),
-            height: (20, 0),
-            horiz_offset: (0, 2),
-            vert_offset: (0, 2),
-        },
-        Property::CleanAperture {
-            width: (40, 1),
-            height: (20, 1),
-            horiz_offset: (0, 0),
-            vert_offset: (0, 2),
-        },
-        Property::CleanAperture {
-            width: (40, 1),
-            height: (20, 1),
-            horiz_offset: (0, 2),
-            vert_offset: (0, 0),
-        },
-    ] {
-        assert!(
-            matches!(
-                transformed_extent(core::iter::once(&aperture), (100, 100)),
-                Err(DecodeError::HeicGeometry(_))
-            ),
-            "a zero denominator must be refused: {aperture:?}"
-        );
-    }
-}
-
-#[test]
-fn the_properties_are_replayed_in_the_order_the_container_associates_them() {
-    // The decoder applies each property to the picture the previous one produced,
-    // so the order matters whenever a crop and a turn are both present: the
-    // aperture's centre is computed against a different extent either way.
-    let crop_then_turn = [clean_aperture(100, 40, 0, 0), Property::Rotation(1)];
-    assert_eq!(
-        transformed_extent(&crop_then_turn, (200, 100)).expect("replay crop then rotation"),
-        (40, 100),
-        "a crop applied first is measured against the uncropped picture, then turned"
-    );
-    let turn_then_crop = [Property::Rotation(1), clean_aperture(100, 40, 0, 0)];
-    assert_eq!(
-        transformed_extent(&turn_then_crop, (200, 100)).expect("replay rotation then crop"),
-        (100, 40),
-        "a turn applied first leaves the crop to be measured against the turned picture"
-    );
 }
