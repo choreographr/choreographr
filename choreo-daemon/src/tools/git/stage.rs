@@ -96,7 +96,7 @@ fn git_add_impl(
         )?;
     }
 
-    finalize_index(&mut index)?;
+    finalize_index(&repo, &mut index)?;
 
     info!(path_count = paths.len(), changed, "git_add completed");
 
@@ -248,13 +248,33 @@ fn worktree_metadata(
     )?)
 }
 
-fn finalize_index(index: &mut gix::index::File) -> Result<(), ToolError> {
+fn finalize_index(repo: &gix::Repository, index: &mut gix::index::File) -> Result<(), ToolError> {
     index.sort_entries();
     let _ = index.remove_tree();
     // gix's default write options are correct for every in-crate caller; no
     // custom config is ever needed here.
+    //
+    // Writing the index also stamps it with the repository's
+    // `core.sharedRepository` policy, so a shared clone's index keeps the group
+    // (or world) write access its configuration asks for instead of collapsing
+    // to the process umask. The policy is parsed from the key Git defines for
+    // it rather than assumed: an absent key means `umask`, and a bare
+    // `[core] sharedRepository` line is an implicit boolean `true`, which Git
+    // resolves to `group` — `string_implicit` is what distinguishes the two.
+    // The parser yields the exact `SharedPermissions` value the write consumes,
+    // so only the fallback names the type.
+    let shared_permissions = match repo
+        .config_snapshot()
+        .plumbing()
+        .string_implicit(gix::config::tree::Core::SHARED_REPOSITORY)
+    {
+        Some(value) => gix::config::tree::Core::SHARED_REPOSITORY
+            .try_into_shared_repository(value)
+            .map_err(io::Error::other)?,
+        None => gix::fs::SharedPermissions::Umask,
+    };
     index
-        .write(gix::index::write::Options::default())
+        .write(gix::index::write::Options::default(), shared_permissions)
         .map_err(io::Error::other)?;
     Ok(())
 }
