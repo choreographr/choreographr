@@ -30,21 +30,36 @@
 unmaintained = "workspace"
 yanked = "warn"
 
-# RUSTSEC-2026-0387: constant-time timing variability in `crypto-bigint` 0.5.5
-# (fixed only in 0.7.6+, with no 0.5.x backport). It is neither reachable for
-# secret-key math here nor fixable by a version bump today: the crate enters
-# only through `elliptic-curve` 0.13, whose roots are `sp-core` 43 (the latest,
-# which pins `k256` 0.13) and `alloy` 2.5 (the latest) — both still on
-# elliptic-curve 0.13. The affected operations are secp256k1/ECDSA constant-time
-# arithmetic; this workspace signs only sr25519 (`choreo-keystore` rejects any
-# keyring encoding other than pkcs8/sr25519 and signs via `schnorrkel`) and its
-# alloy usage is read-only EVM queries with no local secp256k1 signing, so those
-# operations never run on a secret. DELETE this entry — and bump the crate —
-# once `sp-core` or `alloy` moves to `crypto-bigint` 0.7 (elliptic-curve 0.14).
+# RUSTSEC-2026-0387: several operations in `crypto-bigint` 0.5.5 that are meant to
+# be constant-time — subtraction, zero counting, division, Montgomery
+# multiplication, `UintRef` equality, `BoxedMontyForm::invert` — can branch on
+# secret data and therefore leak through timing. Fixed in 0.7.6+, with no 0.5.x
+# backport.
 #
-# Written in the structured form (id + reason) rather than as a bare id so the
-# justification is repeated in cargo-deny's own output, where a future reader
-# meets the exemption without opening this file.
+# The 0.5.5 copy enters only through `sp-core`'s `k256` 0.13 → `ecdsa` 0.16 →
+# `elliptic-curve` 0.13, and it cannot be bumped away from here: `sp-core` 44
+# (the latest) still requires `k256` ^0.13.4, and `k256` 0.14 — the release
+# that pulls `elliptic-curve` 0.14 and `crypto-bigint` 0.7 — sits outside that
+# range. `alloy`, once a second root of this crate, now resolves
+# `crypto-bigint` 0.7.11.
+#
+# The affected arithmetic is compiled but never executes: the workspace uses
+# `sp-core` only for `Ss58Codec` and `sr25519`, no source in it names `k256`,
+# `ecdsa` or `secp256k1`, and no secret is ever handed to secp256k1 arithmetic
+# (`choreo-keystore` signs sr25519 through `schnorrkel` and rejects every other
+# keyring encoding). Note that this is a weaker claim than the AVX-512 exemption
+# below — "never executed" rather than "never compiled" — so it deserves the
+# re-check that the entry below does not: the workspace acquiring any secp256k1
+# signing would void it immediately.
+#
+# DELETE this entry — and the 0.5.5 copy with it — once `sp-core` depends on
+# `k256` 0.14 or newer.
+#
+# Both entries use the structured form (id + reason) rather than a bare id so each
+# exemption carries its justification here, where a reviewer meets it. This
+# cargo-deny prints nothing at all about ignored advisories — not the id, not the
+# reason — so this file is the only record of the reasoning: state it fully, and
+# state what would let the entry be deleted.
 # RUSTSEC-2026-0620: an AVX-512-backend scalar multiplication in
 # `curve25519-dalek` can produce wrong results for an attacker-chosen Edwards or
 # Ristretto point. Three facts make it non-actionable here rather than benign:
@@ -72,8 +87,8 @@ yanked = "warn"
 # window, at the cost of the AVX2 backend in every local build and test run.
 ignore = [
     # One line per entry: a TOML inline table cannot span lines.
-    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is reached only via elliptic-curve 0.13 (sp-core 43 / alloy 2.5, both latest). The affected secp256k1/ECDSA constant-time math never runs here: the workspace signs only sr25519 and makes read-only EVM queries." },
-    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pinned by schnorrkel 0.11.5 (latest) and ed25519-zebra 4.2.0 via sp-core 44 (latest) — no bump exists. The AVX-512 backend it warns about compiles only under the crate's nightly cfg, which a stable release build never sets, and x-only x25519 is unaffected. Residual exposure is nightly dev/test on AVX-512 hardware, never a shipped binary." },
+    { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is reached only through sp-core's k256 0.13 (sp-core 44, the latest, still requires k256 ^0.13.4, and k256 0.14 sits outside that range). The affected secp256k1/ECDSA arithmetic is compiled but never executed: the workspace uses sp-core only for Ss58Codec and sr25519, no source names k256/ecdsa/secp256k1, and no secret reaches it. alloy now resolves crypto-bigint 0.7.11." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pinned by schnorrkel 0.11.5 (latest) and ed25519-zebra 4.2.0; the workspace runs sp-core 43, and sp-core 44 (the latest) requires the same two lines, so no bump removes it. The AVX-512 backend it warns about compiles only under the crate's nightly cfg, which a stable release build never sets, and x-only x25519 is unaffected. Residual exposure is nightly dev/test on AVX-512 hardware, never a shipped binary." },
 ]
 
 [bans]
