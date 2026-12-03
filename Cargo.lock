@@ -3015,7 +3015,7 @@ dependencies = [
  "heifer",
  "heifer-isobmff",
  "image",
- "moxcms 0.9.2",
+ "moxcms",
  "resvg",
  "thiserror 2.0.21",
  "tracing",
@@ -7575,7 +7575,7 @@ dependencies = [
  "exr",
  "gif",
  "image-webp",
- "moxcms 0.8.1",
+ "moxcms",
  "mp4parse",
  "num-traits",
  "png",
@@ -9007,16 +9007,6 @@ name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
-dependencies = [
- "num-traits",
- "pxfm",
-]
-
-[[package]]
-name = "moxcms"
-version = "0.9.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "561875e11b3d8618524f974f85e4bbd05a64a112b8f7541ffcc236b5166c0564"
 dependencies = [
  "num-traits",
  "pxfm",
