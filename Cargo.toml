@@ -664,14 +664,19 @@ bs58 = "0.5"
 # native-tls nor rustls is needed (and native-tls would drag a C/OpenSSL build
 # into the static-musl release). `handshake` enables `tungstenite::connect`.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-nix = "0.31.4"
-# 0.31 is the release line whose `UtunIfname` and `KextControl` are gated
+nix = "0.32"
+# 0.32 is the release line whose `UtunIfname` and `KextControl` are gated
 # `#[cfg(target_os = "macos")]` rather than to all Apple targets, which is
 # what lets this workspace build for aarch64-apple-ios(-sim) against a
 # current libc: libc keeps `UTUN_*`/`SYSPROTO_*`/`AF_SYS_CONTROL` macOS-only,
 # so a nix that references them under an iOS-inclusive cfg fails there. The
 # iOS build (choreo-gui's embedded choreo-daemon, pulling nix through
-# choreo-sockreg/choreo-transport) therefore floors nix at 0.31.4.
+# choreo-sockreg/choreo-transport) therefore floors nix at 0.32.
+# The line also has to be the one `process-wrap` asks for: `rmcp` and
+# `choreo-mcp` both pull process-wrap in for the MCP child-process transport,
+# and process-wrap 11.x requires nix 0.32. Holding the workspace on the same
+# release as that transitive requirement is what keeps the binary tree
+# compiling ONE nix instead of two.
 # Windows FFI (Win32 APIs): Job Objects kill-switch (choreo-daemon), Winsock
 # socket shutdown/probe/keepalive (choreo-sockreg), suspend/resume
 # notifications (choreo-power-events). Per AGENTS.md a crate used by two or
@@ -703,7 +708,7 @@ rmcp = { version = "3.8", default-features = false }
 # in its own process group (so a launcher's grandchild is killed with it).
 # Already in the tree via rmcp's child-process transport; declared directly here
 # because choreo-mcp names `ProcessGroup` itself.
-process-wrap = { version = "10", features = ["tokio1"] }
+process-wrap = { version = "11", features = ["tokio1"] }
 # HTTP client for the MCP Streamable HTTP transport. Declared directly (not only
 # transitively through rmcp's `transport-streamable-http-client-reqwest`) because
 # choreo-mcp builds the client itself to set the connect timeout and to run the

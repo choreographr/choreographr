@@ -3133,7 +3133,7 @@ name = "choreo-sockreg"
 version = "0.2.3"
 dependencies = [
  "crossbeam-channel",
- "nix 0.31.4",
+ "nix 0.32.0",
  "tracing",
  "ureq",
  "windows-sys 0.61.2",
@@ -3147,7 +3147,7 @@ dependencies = [
  "choreo-proto",
  "choreo-shared",
  "choreo-sockreg",
- "nix 0.31.4",
+ "nix 0.32.0",
  "rand 0.10.4",
  "serial_test",
  "snow",
@@ -3182,7 +3182,7 @@ dependencies = [
  "lru 0.19.2",
  "mimalloc",
  "mio",
- "nix 0.31.4",
+ "nix 0.32.0",
  "ratatui",
  "ratatui-image",
  "serde",
@@ -9237,6 +9237,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.32.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77730ed34f01f4990cb2ea67fec715ecebc6fab9a6396cf83c5529b13f581bdc"
+dependencies = [
+ "bitflags 2.13.2",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+ "memoffset",
+]
+
+[[package]]
 name = "no_std_io2"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10829,15 +10842,14 @@ dependencies = [
 
 [[package]]
 name = "process-wrap"
-version = "10.0.2"
+version = "11.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89291549ac1d51b93677833a3de18d4ad0bc97b25cbea8a7b3dc5377c3990dab"
+checksum = "e3655b18489c90df24f2c401ac65f908b17210e59cf676127f79890f67f3e30e"
 dependencies = [
  "futures",
  "indexmap 2.14.2",
- "nix 0.31.4",
+ "nix 0.32.0",
  "tokio",
- "tracing",
  "windows 0.62.2",
 ]
 
@@ -11763,9 +11775,9 @@ dependencies = [
 
 [[package]]
 name = "rmcp"
-version = "3.12.0"
+version = "3.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc4fa9a7558c480e1817c0f02e9a73782001ac1f47fb9d26cc073915963282ea"
+checksum = "cd5a841e76c67fd1268613d8117baaf6b021019b07bc152b2dca77865865fc2d"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
