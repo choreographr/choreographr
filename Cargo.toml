@@ -664,28 +664,14 @@ bs58 = "0.5"
 # native-tls nor rustls is needed (and native-tls would drag a C/OpenSSL build
 # into the static-musl release). `handshake` enables `tungstenite::connect`.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
-nix = "0.31.3"
-# libc (a transitive dep, via nix) is held at 0.2.189 by an EXACT requirement
-# (`=0.2.189`) — deliberately a manifest constraint, not a lock-only
-# `cargo update -p libc --precise` hold, because a lock-only hold is regenerated
-# by the next `cargo update` and one such dependency refresh silently lifted
-# libc back to 0.2.190 and reddened the iOS build job. An exact manifest
-# requirement is enforced by the resolver, so `cargo update` can no longer lift
-# it: the version can only move when this line is edited. libc 0.2.190 moved
-# SYSPROTO_CONTROL, SYSPROTO_EVENT, AF_SYS_CONTROL, and UTUN_OPT_FLAGS/
-# UTUN_OPT_IFNAME behind `#[cfg(target_os = "macos")]` (they were unconditional
-# across all Apple targets before), while nix 0.31.3 still references them under
-# its `apple_targets` cfg (ios INCLUDED) — breaking the aarch64-apple-ios(-sim)
-# compile the iOS build job checks (choreo-gui embeds choreo-daemon, which pulls
-# nix through choreo-sockreg/choreo-transport). The requirement is declared here
-# but referenced from the PRIVATE `choreo-gui` manifest (the only member off
-# crates.io, and the crate whose iOS build motivates it), so the exact pin
-# constrains the shared lock without leaking an exact `libc` requirement into
-# the nineteen published manifests. Drop it once nix narrows KextControl/
-# UtunIfname to target_os = "macos" and ships a release carrying that fix —
-# upstream PR nix-rust/nix#2821 (merged 2026-10-14, unreleased as of the latest
-# 0.31.3, tracked in nix-rust/nix#2830); then bump nix and delete this line.
-libc = "=0.2.189"
+nix = "0.31.4"
+# 0.31 is the release line whose `UtunIfname` and `KextControl` are gated
+# `#[cfg(target_os = "macos")]` rather than to all Apple targets, which is
+# what lets this workspace build for aarch64-apple-ios(-sim) against a
+# current libc: libc keeps `UTUN_*`/`SYSPROTO_*`/`AF_SYS_CONTROL` macOS-only,
+# so a nix that references them under an iOS-inclusive cfg fails there. The
+# iOS build (choreo-gui's embedded choreo-daemon, pulling nix through
+# choreo-sockreg/choreo-transport) therefore floors nix at 0.31.4.
 # Windows FFI (Win32 APIs): Job Objects kill-switch (choreo-daemon), Winsock
 # socket shutdown/probe/keepalive (choreo-sockreg), suspend/resume
 # notifications (choreo-power-events). Per AGENTS.md a crate used by two or
