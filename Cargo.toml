@@ -577,7 +577,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 toml = "1.1"
 lru = "0.19"
-chrono = "0.4"
+# Civil-time formatting and RFC 2822 parsing for the three date-handling
+# sites: the TUI's timestamp column, the providers' HTTP `Retry-After` date
+# form, and the git tool's `git log`-style commit dates. No feature list is
+# needed: the default set is already what the tree unifies (`gix-date` enables
+# it), and `tz-system` — which the TUI's local-time rendering needs — is part
+# of that default.
+jiff = "1.1"
 zeroize = { version = "1", features = ["derive"] }
 rand_core = "0.10"
 # Constant-time comparison for the OAuth login flow's CSRF `state` check

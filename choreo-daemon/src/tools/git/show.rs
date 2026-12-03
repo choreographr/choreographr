@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
-use chrono::{DateTime, Utc};
 use gix::bstr::ByteSlice;
+use jiff::Timestamp;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use tracing::{debug, warn};
@@ -121,10 +121,15 @@ fn show_path(repo: &gix::Repository, revision: &str, path: &str) -> Result<Strin
 
 /// Format a `gix::date::Time` in the style of `git log`.
 ///
-/// chrono handles all calendar arithmetic (leap years, negative timestamps
-/// before 1970, weekday calculation) so we don't need to reinvent it.
+/// jiff handles all calendar arithmetic (leap years, negative timestamps
+/// before 1970, weekday calculation) so we don't need to reinvent it. A bare
+/// [`Timestamp`]'s `strftime` renders in UTC, which is what `git log` shows —
+/// the author's own offset is appended numerically below rather than applied,
+/// so the wall clock stays UTC and every row lines up.
 fn format_date(time: &gix::date::Time) -> String {
-    let dt: DateTime<Utc> = DateTime::from_timestamp(time.seconds, 0).unwrap_or_default();
+    // A commit timestamp outside jiff's representable range is outside anything
+    // a repository holds; the Unix epoch keeps the row printable.
+    let ts = Timestamp::from_second(time.seconds).unwrap_or(Timestamp::UNIX_EPOCH);
     let offset_secs = time.offset;
     let sign = if offset_secs < 0 { '-' } else { '+' };
     let offset_mins_total = offset_secs.unsigned_abs() / 60;
@@ -132,7 +137,7 @@ fn format_date(time: &gix::date::Time) -> String {
     let offset_mins_rem = offset_mins_total % 60;
     format!(
         "{} {}{:02}{:02}",
-        dt.format("%a %b %d %H:%M:%S %Y"),
+        ts.strftime("%a %b %d %H:%M:%S %Y"),
         sign,
         offset_hours,
         offset_mins_rem,

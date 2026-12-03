@@ -353,15 +353,18 @@ pub fn parse_retry_after_secs(value: Option<&str>) -> Option<u64> {
     if let Ok(secs) = value.parse::<u64>() {
         return Some(secs);
     }
-    // HTTP-date: the strict IMF-fixdate form servers are required to send
-    // (chrono's RFC 2822 parser covers it).  The delta is measured against
-    // our own clock; a value in the future beyond the retry budget is
-    // handled by `retry_decision`, and one in the past retries immediately.
-    let when = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    // HTTP-date: the strict IMF-fixdate form servers are required to send,
+    // which is an RFC 2822 message date (jiff's `rfc2822` parser covers it).
+    // The delta is measured against our own clock; a value in the future
+    // beyond the retry budget is handled by `retry_decision`, and one in the
+    // past retries immediately.
+    let when = jiff::fmt::rfc2822::parse(value).ok()?;
+    // `as_secs` truncates toward zero, so a sub-second remainder never rounds
+    // the wait up past what the server asked for.
     let delta = when
-        .with_timezone(&chrono::Utc)
-        .signed_duration_since(chrono::Utc::now())
-        .num_seconds();
+        .timestamp()
+        .duration_since(jiff::Timestamp::now())
+        .as_secs();
     Some(delta.max(0).cast_unsigned())
 }
 

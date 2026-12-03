@@ -11,31 +11,51 @@
 //! multi-byte rendering would misalign the row it labels.
 
 use choreo_proto::TokenUsage;
+use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use std::fmt::Write as _;
+use std::sync::LazyLock;
+
+/// The process's local time zone, resolved once for the whole run.
+///
+/// [`format_timestamp`] is called for every timestamp row drawn, and
+/// `TimeZone::system` re-reads the host's `/etc/localtime` (or the `TZ`
+/// variable) on each call, so resolving it per render would repeat that file
+/// work per row. `TimeZone::system` is infallible: when the system zone cannot
+/// be discovered it falls back to a zone that behaves like UTC. That is the
+/// right degradation for a display formatter — an offset timestamp is far
+/// better than a TUI that cannot draw, and either way the output keeps its
+/// fixed ASCII width.
+static LOCAL_TZ: LazyLock<TimeZone> = LazyLock::new(TimeZone::system);
 
 /// Format a Unix-epoch-milliseconds timestamp as simplified absolute time.
 ///
 /// - today → "14:32" (time only)
 /// - this calendar year → "Mar 5"
 /// - older → "Mar 5 2024"
+///
+/// A non-positive timestamp, and one outside jiff's representable range, render
+/// as "-" so callers keep their reserved width.
 pub(crate) fn format_timestamp(ts_ms: i64) -> String {
-    use chrono::{Datelike, Local, TimeZone};
-
     if ts_ms <= 0 {
         return "-".to_string();
     }
 
-    let chrono::LocalResult::Single(dt) = Local.timestamp_millis_opt(ts_ms) else {
+    // Milliseconds far outside jiff's ±9999-year span are the only failure
+    // here; they are as unrenderable as a zero timestamp.
+    let Ok(ts) = Timestamp::from_millisecond(ts_ms) else {
         return "-".to_string();
     };
 
-    let now = Local::now();
-    if dt.date_naive() == now.date_naive() {
-        dt.format("%H:%M").to_string()
+    // "Today" is decided against the same zone the timestamp is rendered in,
+    // so the two dates are never compared across zones.
+    let dt = ZonedDateTime::new(ts, LOCAL_TZ.clone());
+    let now = ZonedDateTime::new(Timestamp::now(), LOCAL_TZ.clone());
+    if dt.date() == now.date() {
+        dt.strftime("%H:%M").to_string()
     } else if dt.year() == now.year() {
-        dt.format("%b %d").to_string()
+        dt.strftime("%b %d").to_string()
     } else {
-        dt.format("%b %d %Y").to_string()
+        dt.strftime("%b %d %Y").to_string()
     }
 }
 

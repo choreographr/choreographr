@@ -127,9 +127,8 @@ fn format_timestamp_zero_or_negative_is_dash() {
 
 #[test]
 fn format_timestamp_today_shows_time_only() {
-    use chrono::Local;
-    let now = Local::now();
-    let s = format_timestamp(now.timestamp_millis());
+    let now = jiff::Timestamp::now();
+    let s = format_timestamp(now.as_millisecond());
     assert!(
         s.len() == 5 && s.contains(':'),
         "today renders as HH:MM, got {s}"
@@ -138,25 +137,23 @@ fn format_timestamp_today_shows_time_only() {
 
 #[test]
 fn format_timestamp_same_year_shows_month_and_day() {
-    use chrono::{Datelike, Local, TimeZone};
-    let now = Local::now();
+    let tz = jiff::tz::TimeZone::system();
+    let now = jiff::ZonedDateTime::now();
     // A fixed mid-year date is always in the current calendar year; if it
     // happens to be today, nudge to a neighbouring date that still can't be
     // today and is guaranteed to stay in the same year.
-    let mut dt = Local
-        .with_ymd_and_hms(now.year(), 6, 15, 12, 0, 0)
-        .single()
+    let mut dt = tz
+        .to_zoned_datetime(jiff::civil::date(now.year(), 6, 15).at(12, 0, 0, 0))
         .expect("valid date");
-    if dt.date_naive() == now.date_naive() {
-        dt = Local
-            .with_ymd_and_hms(now.year(), 6, 16, 12, 0, 0)
-            .single()
+    if dt.date() == now.date() {
+        dt = tz
+            .to_zoned_datetime(jiff::civil::date(now.year(), 6, 16).at(12, 0, 0, 0))
             .expect("valid date");
     }
-    let s = format_timestamp(dt.timestamp_millis());
+    let s = format_timestamp(dt.timestamp().as_millisecond());
     assert_eq!(
         s,
-        dt.format("%b %d").to_string(),
+        dt.strftime("%b %d").to_string(),
         "same-year date shows month+day"
     );
     assert!(!s.contains(':'), "no time for non-today same-year dates");
@@ -164,16 +161,15 @@ fn format_timestamp_same_year_shows_month_and_day() {
 
 #[test]
 fn format_timestamp_older_year_shows_full_date() {
-    use chrono::{Datelike, Local, TimeZone};
-    let year = Local::now().year() - 2;
-    let dt = Local
-        .with_ymd_and_hms(year, 6, 15, 12, 0, 0)
-        .single()
+    let tz = jiff::tz::TimeZone::system();
+    let year = jiff::ZonedDateTime::now().year() - 2;
+    let dt = tz
+        .to_zoned_datetime(jiff::civil::date(year, 6, 15).at(12, 0, 0, 0))
         .expect("valid date");
-    let s = format_timestamp(dt.timestamp_millis());
+    let s = format_timestamp(dt.timestamp().as_millisecond());
     assert_eq!(
         s,
-        dt.format("%b %d %Y").to_string(),
+        dt.strftime("%b %d %Y").to_string(),
         "older dates include the year"
     );
 }
