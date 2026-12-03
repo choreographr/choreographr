@@ -32,38 +32,51 @@ write_ios_cc_shims() {
 # Translate clang/rust-style target triples to zig's form instead of
 # stripping them: some build scripts (e.g. pdf-inspector) both COMPILE for
 # the Apple target and LINK a dylib for it, so the -target must survive.
-# ALL Apple-iOS invocations — compiles AND the dylib links — keep the macOS
-# rewrite (aarch64-macos): zig ships darwin libc headers and the macOS
-# stub dylibs (libSystem/iconv/framework tbds) only for macOS, so an iOS
-# target cannot link here. This whole shim path is COMPILE-VALIDATION only
-# (the final Apple link happens on the Mac with the native toolchain — the
-# shim is never exported when xcrun is present), so a macOS-flavored link
-# is exactly the right fidelity: it proves the C code links.
+# ALL Apple-iOS invocations — compiles AND the dylib links, DEVICE and
+# SIMULATOR alike — keep the macOS rewrite (<arch>-macos): zig ships darwin
+# libc headers and the macOS stub dylibs (libSystem/iconv/framework tbds) only
+# for macOS, and a simulator binary is an arm64/macOS process in any case.
+# This whole shim path is COMPILE-VALIDATION only (the final Apple link happens
+# on the Mac with the native toolchain — the shim is never exported when xcrun
+# is present), so a macOS-flavored link is exactly the right fidelity: it
+# proves the C code links.
 # Default (no target seen): zig's linux-gnu host target.
+
+# Zig has no iOS operating-system target at all, so every flavour of Apple-iOS
+# triple — <arch>-apple-ios, ...-ios14.0, ...-ios-simulator,
+# ...-ios14.0-simulator — collapses to <arch>-macos. Both call sites below go
+# through this ONE function so they cannot drift, and the pattern must cover
+# the simulator suffixes: they carry a suffix past the version, so a
+# version-anchored pattern leaves them untranslated and zig rejects the triple
+# as an unknown operating system.
+translate() {
+  printf '%s\n' "\$1" | sed \
+      -e 's/^arm64-/aarch64-/' \
+      -e 's/-unknown-/-/' \
+      -e 's/^\(aarch64\|x86_64\)-apple-ios[0-9.]*\(-sim\(ulator\)\{0,1\}\)\{0,1\}\$/\1-macos/'
+}
+
 zig_target=x86_64-linux-gnu
 skip=0
 args=()
 for a in "\$@"; do
   if [ "\$skip" = 1 ]; then
     skip=0
-    t="\$(printf '%s' "\$a" | sed -e 's/^arm64-/aarch64-/' -e 's/-unknown-/-/' \
-        -e 's/^aarch64-apple-ios\([0-9.]*\)\$/aarch64-ios/')"
-    case "\$t" in aarch64-ios*) t=aarch64-macos ;; esac
-    zig_target="\$t"
-    args+=(-target "\$t")
+    zig_target="\$(translate "\$a")"
+    args+=(-target "\$zig_target")
     continue
   fi
   case "\$a" in
     -target)
       skip=1 ;;
     --target=*)
-      t="\$(printf '%s' "\${a#--target=}" | sed -e 's/^arm64-/aarch64-/' -e 's/-unknown-/-/' \
-          -e 's/^aarch64-apple-ios\([0-9.]*\)\$/aarch64-ios/')"
-      case "\$t" in aarch64-ios*) t=aarch64-macos ;; esac
-      zig_target="\$t"
-      args+=(-target "\$t") ;;
-    -miphoneos-version-min*)
-      # clang-only deployment-target flag; zig derives it from -target.
+      zig_target="\$(translate "\${a#--target=}")"
+      args+=(-target "\$zig_target") ;;
+    -miphoneos-version-min*|-mios-version-min*|-mios-simulator-version-min*)
+      # clang-only deployment-target flags; zig derives the deployment target
+      # from -target itself, and passing one alongside the -mmacos-version-min
+      # it defaults to is a hard error ("invalid argument … not allowed
+      # with"). All three shapes must be dropped, not just the device one.
       ;;
     *)
       args+=("\$a") ;;

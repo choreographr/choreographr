@@ -45,7 +45,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
+cd "$REPO_ROOT" || exit 1
 
 status=0           # set to 1 only by stage-1 failure
 reached=0          # deepest successful stage
@@ -67,24 +67,24 @@ for target in aarch64-apple-ios aarch64-apple-ios-sim; do
     fi
 done
 
+use_shims=0
 if command -v xcrun >/dev/null 2>&1; then
     pass "Xcode detected — native Apple toolchain path (shims not installed)"
-    SHIM_ENV=()
 else
     if command -v zig >/dev/null 2>&1; then
         pass "no Xcode; zig $(zig version 2>/dev/null) present — shim path active"
+        use_shims=1
     else
         bail "no Xcode and no zig — install zig (pacman -S zig) for the shim path"
         status=1
     fi
-    SHIM_ENV=shims
 fi
 
 # Shared shim setup with scripts/build-ios.sh (same wrappers, same caveats).
 setup_shims() {
     SHIM_DIR="$REPO_ROOT/target/ios-shims"
 
-# Shared cc/cxx shim generator (see the lib for the triple-translation rationale).
+    # Shared cc/cxx shim generator (see the lib for the triple-translation rationale).
     source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/ios-cc-shims.sh"
 
     mkdir -p "$SHIM_DIR"
@@ -111,10 +111,9 @@ exec "\$real" "\${args[@]+"\${args[@]}"}"
 EOF
 
     # The generator lives in scripts/lib/ios-cc-shims.sh (shared with
-    # build-ios.sh so the two cannot drift again; the second argument is
-    # stamped into the generated header so a stale shim shows where its
-    # current generator lives). The generated files are byte-identical to
-    # the pre-refactor heredoc output.
+    # build-ios.sh so the two cannot drift). The second argument is stamped
+    # into the generated header so a stale shim shows where its current
+    # generator lives.
     write_ios_cc_shims "$SHIM_DIR" "check-ios.sh"
     chmod +x "$SHIM_DIR/rustc"
 
@@ -135,29 +134,46 @@ EOF
     fi
 }
 
+# Install the shims BEFORE stage 1. On a no-Xcode host every C build script in
+# the tree (ring, aws-lc-sys, zlob, pdf-inspector) needs the zig cc wrapper and
+# the `-C target-cpu=native` strip, so leaving them uninstalled does not degrade
+# the run gracefully — it fails every C compile. (The stage-0 detection above
+# only reports; this is the call that acts on it.)
+if [ "$use_shims" = 1 ]; then
+    if ! setup_shims; then
+        bail "shim setup failed — the cc/rustc wrappers are not on PATH"
+        status=1
+    fi
+fi
+
 # ── Stage 1: check (THE gate) ───────────────────────────────────────────────
 stage 1 "cargo check — aarch64-apple-ios (+ sim)"
 for target in aarch64-apple-ios aarch64-apple-ios-sim; do
-    if cargo check -p choreo-gui --lib --target "$target" 2>&1 | tee /tmp/check-ios-$target.log | grep -q "^error"; then
-        bail "cargo check failed for $target — see /tmp/check-ios-$target.log"
-        # Surface the known ring baseline failure verbatim so the reader
-        # doesn't have to open the log to recognize it.
-        grep -m1 "MIN_STATIC_FEATURES" /tmp/check-ios-$target.log \
-            && warn "known ring 0.17.14 baseline issue — upgrade ring (see header)"
-        status=1
-    else
+    # Judge on cargo's own exit status, never on a pattern match inside a
+    # pipeline: `cargo … | tee log | grep -q "^error"` under `set -o pipefail`
+    # yields a FAILED pipeline when grep MATCHES (grep exits early, tee dies of
+    # SIGPIPE, the 141 wins), which inverts the verdict and passes a broken
+    # build. The log is still captured for the reader either way.
+    log_file="/tmp/check-ios-$target.log"
+    if cargo check -p choreo-gui --lib --target "$target" >"$log_file" 2>&1; then
         pass "cargo check $target"
         reached=1
+    else
+        bail "cargo check failed for $target — see $log_file"
+        # Surface the known ring baseline failure verbatim so the reader
+        # doesn't have to open the log to recognize it.
+        grep -m1 "MIN_STATIC_FEATURES" "$log_file" \
+            && warn "known ring 0.17.14 baseline issue — upgrade ring (see header)"
+        status=1
     fi
 done
 
 # ── Stage 2: codegen (rlib) ─────────────────────────────────────────────────
 stage 2 "staticlib codegen — cargo rustc --crate-type staticlib"
 if [ "$reached" -ge 1 ]; then
-    if cargo rustc -p choreo-gui --lib --crate-type staticlib --target aarch64-apple-ios 2>&1 \
-        | tee /tmp/check-ios-codegen.log | grep -q "^error"; then
-        bail "staticlib codegen failed — see /tmp/check-ios-codegen.log (unexpected: archive creation needs no Apple linker)"
-    else
+    # Same exit-status rule as stage 1 (see the comment there).
+    if cargo rustc -p choreo-gui --lib --crate-type staticlib --target aarch64-apple-ios \
+        >/tmp/check-ios-codegen.log 2>&1; then
         alib="target/aarch64-apple-ios/debug/libchoreo_gui.a"
         if [ -e "$alib" ]; then
             pass "staticlib produced: $alib ($(du -h "$alib" | cut -f1), $(file -b "$alib" | cut -d, -f1))"
@@ -165,6 +181,8 @@ if [ "$reached" -ge 1 ]; then
         else
             bail "cargo rustc succeeded but $alib missing"
         fi
+    else
+        bail "staticlib codegen failed — see /tmp/check-ios-codegen.log (unexpected: archive creation needs no Apple linker)"
     fi
 else
     warn "skipped (stage 1 failed)"
