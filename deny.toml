@@ -45,9 +45,35 @@ yanked = "warn"
 # Written in the structured form (id + reason) rather than as a bare id so the
 # justification is repeated in cargo-deny's own output, where a future reader
 # meets the exemption without opening this file.
+# RUSTSEC-2026-0620: an AVX-512-backend scalar multiplication in
+# `curve25519-dalek` can produce wrong results for an attacker-chosen Edwards or
+# Ristretto point. Three facts make it non-actionable here rather than benign:
+#
+#   - No shipped artifact can contain the affected code. The vulnerable path is
+#     compiled only when the crate's own build script sets its `nightly` cfg
+#     (it keys off `rustc --version`), and every release binary is built with
+#     `scripts/build-stable.sh` (`cargo +stable`). On the x86_64 targets that
+#     get the `simd` backend it is AVX2, which the advisory exempts along with
+#     `serial` and `fiat`; the aarch64 targets (Linux arm64, macOS arm64,
+#     Android, iOS) get `serial`. x-only multiplication, i.e. everything
+#     `x25519-dalek` does for the transport handshake, is likewise unaffected.
+#   - It cannot be bumped away. `schnorrkel` 0.11.5 — the latest release, and a
+#     direct dependency of two members for sr25519 — requires `^4.1.3`, and
+#     `sp-core` 44 (also latest) still requires the same `schnorrkel ^0.11.4`
+#     and `ed25519-zebra ^4.0.3`. Both copies of the 4.x line therefore stay in
+#     the graph until schnorrkel moves to `curve25519-dalek` 5.
+#   - What remains is our own nightly development and test runs on a CPU with
+#     avx512ifma+avx512vl (the crate selects the backend at runtime), never a
+#     user binary.
+#
+# DELETE this entry — and the crate at 4.x with it — once `schnorrkel` depends
+# on `curve25519-dalek` 5. Forcing the `serial` backend through
+# `--cfg curve25519_dalek_backend="serial"` would also close the dev-only
+# window, at the cost of the AVX2 backend in every local build and test run.
 ignore = [
     # One line per entry: a TOML inline table cannot span lines.
     { id = "RUSTSEC-2026-0387", reason = "crypto-bigint 0.5.5 is reached only via elliptic-curve 0.13 (sp-core 43 / alloy 2.5, both latest). The affected secp256k1/ECDSA constant-time math never runs here: the workspace signs only sr25519 and makes read-only EVM queries." },
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 is pinned by schnorrkel 0.11.5 (latest) and ed25519-zebra 4.2.0 via sp-core 44 (latest) — no bump exists. The AVX-512 backend it warns about compiles only under the crate's nightly cfg, which a stable release build never sets, and x-only x25519 is unaffected. Residual exposure is nightly dev/test on AVX-512 hardware, never a shipped binary." },
 ]
 
 [bans]
