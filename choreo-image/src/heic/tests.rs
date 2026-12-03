@@ -39,12 +39,12 @@ fn encode(width: u32, height: u32, format: heifer::EncodeFormat) -> Vec<u8> {
             rgba.extend_from_slice(&[(x % 256) as u8, (y % 256) as u8, 200, 255]);
         }
     }
-    let options = heifer::EncodeOptions {
+    // `EncodeOptions` is `#[non_exhaustive]`, so build it through the
+    // constructor + setter rather than a struct literal.
+    let options = heifer::EncodeOptions::new()
         // Every core, so a `grid`'s tiles are encoded in parallel. Each tile is
         // coded independently, so this changes the wall time and not the bytes.
-        max_threads: 0,
-        ..Default::default()
-    };
+        .with_max_threads(0);
     heifer::encode_rgba8_with_format(width, height, &rgba, format, &options).expect("encode a heic")
 }
 

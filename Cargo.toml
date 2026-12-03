@@ -542,30 +542,35 @@ image = { version = "0.25", default-features = false, features = ["bmp", "dds", 
 # code), its HEVC decoder is conformance-tested, it enforces its own `max_pixels`
 # limit inside the decoder against the picture it is about to allocate, and it
 # hands back the container's embedded ICC profile so our colour path can manage
-# ICC-tagged HEIC. One cost to know about: with default features `heifer` links
-# its HEVC *encoder* crate as well as the decoder, so a build compiles a
-# decode-only subset plus an unused encoder; `default-features = false` (the
-# `encoder` feature is opt-in upstream) would trim that for our decode-only use.
+# ICC-tagged HEIC. Features are spelled out rather than taken from the default
+# set: upstream's default is `encoder` + `avif`, and we want only `encoder`
+# (choreo-image's tests encode a HEIC to build their fixtures). The `avif`
+# feature would add upstream's pure-Rust AV1 *decoder* to every build, which
+# nothing here calls — our AVIF support is `image`'s, behind the opt-in `avif`
+# feature.
 # Used by choreo-image (read_image normalisation + display_image), which
 # choreo-daemon and choreo-tui both go through.
-heifer = "0.5"
+heifer = { version = "0.10", default-features = false, features = ["encoder"] }
 # `heifer`'s ISOBMFF container layer, used directly for the header-only HEIC
 # geometry probe: parsing boxes costs microseconds and never decodes pixels, so a
 # caller that needs only the dimensions (and the decompression-bomb check) does
 # not pay for a decode.
-heifer-isobmff = "0.5"
+heifer-isobmff = "0.10"
 # Pure-Rust ICC colour-management engine (colour conversion to sRGB). Used by
 # choreo-image to colour-manage a source's embedded ICC profile on the shared
 # decode path, so Display-P3/AdobeRGB photos reach the model and the terminal as
 # sRGB instead of being reinterpreted as sRGB. C-free — the reason it is used
 # instead of `lcms2` (a C library) is the release build's static-musl,
-# no-C-toolchain stance. `image` 0.25.7+ happens to depend on it too, so today it
-# adds no crate to the tree; declaring the direct dependency is what makes the
-# colour path independent of an `image`-internal detail that could disappear. It
-# is held on the 0.8 line to stay crate-for-crate with `image`'s own `^0.8`
-# requirement (one moxcms in the build); bump to 0.9 in lockstep once `image`
-# adopts it.
-moxcms = "0.8"
+# no-C-toolchain stance. `image` 0.25.7+ happens to depend on it too, so
+# declaring the direct dependency is what makes the colour path independent of an
+# `image`-internal detail that could disappear. The workspace tracks the latest
+# moxcms line (0.9) while `image` 0.25 still requires `^0.8`, so the build
+# currently compiles two moxcms versions side by side — the accepted cost of
+# staying on the newest release of a direct dependency rather than pinning
+# backwards to match a transitive one. The duplicate disappears when `image`
+# adopts 0.9; nothing here depends on the two sharing a version, because the
+# profiles and curves choreo-image hands moxcms are plain data it re-parses.
+moxcms = "0.9"
 rand = "0.10"
 resvg = "0.50"
 serde_json = "1"
@@ -610,7 +615,7 @@ postcard = { version = "1.1", default-features = false, features = ["alloc"] }
 # frames, so the on-disk schema-2 contract is unchanged. Numeric compression
 # levels 1–22 map to C zstd numbering (COMPRESSION_LEVEL=6 keeps the tuned
 # speed/ratio trade-off). Apache-2.0, matching the workspace license.
-structured-zstd = "0.3"
+structured-zstd = "0.4"
 # gzip for outbound LLM request bodies (see choreo-ai-protocols/src/retry/
 # compression.rs). Used to compress the JSON body before upload when a provider
 # opts in via the catalog overlay. Default features select the pure-Rust
@@ -688,11 +693,11 @@ nix = "0.32"
 # notifications (choreo-power-events). Per AGENTS.md a crate used by two or
 # more members lives here; each consumer target-gates it under cfg(windows)
 # and enables only the features its FFI needs.
-windows-sys = "0.61.2"
+windows-sys = "0.101"
 unicode-segmentation = "1.13"
-# Filesystem notification for the user-overlay watcher (S4). 8.2.2 is the
-# latest stable; 9.0.0-rc.x is a pre-release and is deliberately NOT used.
-notify = "8.2.2"
+# Filesystem notification for the user-overlay watcher (S4). 9.0 is the latest
+# stable release.
+notify = "9"
 # Unicode general-category property (consumed by choreo-sanitize, the leaf
 # crate that owns the shared spoofing predicates and output byte budget):
 # generated from the Unicode data tables, so the Cf set used to escape

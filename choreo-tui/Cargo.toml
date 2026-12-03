@@ -16,7 +16,7 @@ name = "choreo-tui"
 path = "src/main.rs"
 
 [dependencies]
-ansi-to-tui = "8.0.1"
+ansi-to-tui = "9"
 anyhow.workspace = true
 base64.workspace = true
 clap.workspace = true

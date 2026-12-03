@@ -96,12 +96,15 @@ fn check_declared_budget(data: &[u8]) -> Result<(), DecodeError> {
 /// this function's bound is `heifer`'s own `max_pixels`, enforced against the
 /// picture it is about to allocate.
 fn decode_heic_with_budget(data: &[u8], max_pixels: u64) -> Result<DynamicImage, DecodeError> {
-    let options = heifer::Options {
-        max_pixels,
+    // Built through the constructor + setters rather than a struct literal:
+    // `heifer::Options` is `#[non_exhaustive]` and has grown a third field
+    // (`fallback_to_coded_color`), which this path leaves at its strict default
+    // because the fallback is handled explicitly below.
+    let options = heifer::Options::new()
+        .with_max_pixels(max_pixels)
         // `0` lets `heifer` use the machine's cores for a `grid` item's tiles,
         // which is what makes a phone photo's tiled decode bearable.
-        max_threads: 0,
-    };
+        .with_max_threads(0);
     // The sRGB entry point: the embedded ICC profile when the container has one,
     // otherwise the `nclx` description (or the HEVC VUI's primaries/transfer).
     // Using the plain decode here would hand back samples still in the source

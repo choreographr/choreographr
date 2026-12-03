@@ -54,7 +54,7 @@ hmac = "0.13"
 image.workspace = true
 rand.workspace = true
 redb.workspace = true
-tiktoken = "4"
+tiktoken = "5"
 ureq.workspace = true
 url.workspace = true
 schemars.workspace = true
@@ -193,7 +193,16 @@ crossbeam-channel.workspace = true
 # stand-in (named pipes) for the daemon's server layer. Target-specific —
 # never built on Unix.
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+# `Win32_Security` is not optional: windows-sys gates `CreateJobObjectW` behind
+# it (its `lpJobAttributes` parameter is a `SECURITY_ATTRIBUTES`), so the Job
+# Object kill-switch in tools/child/platform.rs needs that module compiled even
+# though we always pass a null attribute pointer.
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
 uds_windows.workspace = true
 
 # Workspace-wide lints (see [workspace.lints.clippy] in the root Cargo.toml).
