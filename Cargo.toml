@@ -634,7 +634,7 @@ clap = { version = "4.6", features = ["derive", "string"] }
 # replacement for `recv_timeout` polling when a thread must wait on several
 # channels at once (cancellation alongside tool results / SSE events).
 crossbeam-channel = "0.5"
-snow = "0.10"
+snow = "0.10.3"
 url = "2"
 # Windows Unix domain sockets (std::os::windows::net::UnixStream is still
 # unstable — `windows_unix_domain_sockets`, E0658, rust-lang/rust#150487).
