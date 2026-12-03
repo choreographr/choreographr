@@ -528,7 +528,7 @@ redb = "5"
 #
 # NOTE — the caret here resolves to the latest stable image 0.25.x. The caret is
 # what makes that possible: the Dioxus Native renderer stack (dioxus-native
-# 0.8.0-alpha.3 -> blitz-dom 0.3.0-beta.4, pulled in only by choreo-gui) requires
+# 0.8.0-alpha.4 -> blitz-dom 0.3.0-beta.6, pulled in only by choreo-gui) requires
 # `image = "^0.25.6"` rather than an exact pin, so cargo unifies the whole
 # workspace on one 0.25.x and the shared lock follows the newest one. choreo-gui
 # is not in the release build and is `publish = false`, so its renderer stack

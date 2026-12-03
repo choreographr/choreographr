@@ -42,12 +42,12 @@ zeroize.workspace = true
 # etc.) anywhere in the dependency tree. The platform-agnostic `launch`
 # facade maps to dioxus_native under the `native` cfg, so no per-platform
 # entry code is needed. The GUI tracks the dioxus 0.8 line, which is a
-# pre-release today; dioxus-native 0.8 pins blitz-dom 0.3.0-beta.4, whose
+# pre-release today; dioxus-native 0.8 pins blitz-dom 0.3.0-beta.6, whose
 # `image` requirement is a caret so the workspace lock still resolves the newest
 # stable 0.25.x (see the `image` note in the root Cargo.toml). The GUI is not in
 # the release build and is `publish = false`, so a pre-release here cannot reach
 # a shipped artifact; bump to the 0.8.0 release when it ships.
-dioxus = { version = "0.8.0-alpha.3", features = ["native"] }
+dioxus = { version = "0.8.0-alpha.4", features = ["native"] }
 futures-channel.workspace = true
 futures-util.workspace = true
 humfmt.workspace = true
@@ -79,13 +79,13 @@ choreo-client-core = { workspace = true, features = ["test-support"] }
 # us the `AndroidApp` argument type of the `android_main` symbol the native
 # runtime calls, and blitz-shell (dioxus-native's shell layer) exposes the
 # `set_android_app` slot its event-loop factory reads on Android. Versions
-# match the ones dioxus-native/winit already resolve to (blitz-shell 0.3.0-beta.4,
+# match the ones dioxus-native/winit already resolve to (blitz-shell 0.3.0-beta.6,
 # android-activity 0.6, native-activity flavor), so Cargo unifies them into a
 # single crate — the AndroidApp type identity must be shared for the slot to
 # accept the handle we pass.
 [target.'cfg(target_os = "android")'.dependencies]
 android-activity = { version = "0.6", features = ["native-activity"] }
-blitz-shell = "0.3.0-beta.4"
+blitz-shell = "0.3.0-beta.6"
 
 # iOS-only: the embedded in-process daemon (choreo-daemon::embedded). Target-
 # gated so desktop and Android builds neither link nor compile-reach any of it
