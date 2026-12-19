@@ -8,12 +8,11 @@
 #[cfg(feature = "mimalloc")]
 use mimalloc::MiMalloc;
 
-/// Process-wide allocator (musl tarball builds only): mimalloc's per-thread
-/// heaps replace musl's weaker default malloc. Enabled via the `mimalloc`
-/// feature (set by scripts/release.sh for the static musl tarball); default
-/// builds keep the system allocator. Declared in the root binaries, not the
-/// library crates, so crates.io consumers of the libraries stay
-/// allocator-agnostic.
+/// Opt-in process-wide allocator: mimalloc's per-thread heaps, selected by the
+/// crate's `mimalloc` feature. It is off by default, so default builds and the
+/// release binaries use the system allocator and need no C compiler. Declared
+/// in the root binaries, not the library crates, so crates.io consumers of the
+/// libraries stay allocator-agnostic.
 #[cfg(feature = "mimalloc")]
 #[global_allocator]
 static GLOBAL_ALLOC: MiMalloc = MiMalloc;

@@ -5,9 +5,8 @@
 //! space they are encoded in, so an `AdobeRGB`, `Display-P3` or `ProPhoto` photo
 //! reaches the model and the terminal as if it were sRGB — visibly desaturated
 //! or duller than the file intends. This module remaps those samples to sRGB
-//! with the pure-Rust `moxcms` colour-management engine (C-free, so the
-//! static-musl release build needs no C toolchain — the reason `lcms2` is not
-//! used).
+//! with the pure-Rust `moxcms` colour-management engine (C-free, which is why
+//! `lcms2` is not used).
 //!
 //! # Scope
 //!

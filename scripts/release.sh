@@ -308,8 +308,8 @@ elif [ "$TARGET" = "x86_64-unknown-freebsd" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
     # FreeBSD: a NATIVE stable build via the base-system clang/ld — no glibc
     # (FreeBSD uses its own libc) and no mimalloc (its allocator is fine;
-    # mimalloc was the musl-tarball concern). Generic x86-64 CPU floor: never
-    # target-cpu=native, so the tarball runs on every amd64 FreeBSD host. The
+    # the release tarballs use the system allocator). Generic x86-64 CPU floor:
+    # never target-cpu=native, so the tarball runs on every amd64 FreeBSD host. The
     # C deps (aws-lc-sys, ring, onig_sys, secp256k1-sys, zlob/zig) compile with
     # base clang — validated by `just check-freebsd` and a full link.
     RUSTFLAGS="-C target-cpu=x86-64" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target x86_64-unknown-freebsd --features choreographr/metrics,choreographr/blockchain
