@@ -110,10 +110,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# windows-latest's Git Bash image no longer ships `unzip`, so a zip is
+# extracted with whichever tool is available: `unzip` when present, else
+# Windows' System32 tar.exe (bsdtar — Git Bash's /usr/bin/tar is GNU tar and
+# cannot read zip; the release workflow creates the zip with the same tool).
+extract_zip() {
+    if command -v unzip >/dev/null 2>&1; then
+        unzip -q "$ARCHIVE" -d "$TMP"
+    elif [ -x /c/Windows/System32/tar.exe ]; then
+        /c/Windows/System32/tar.exe -xf "$ARCHIVE" -C "$TMP"
+    else
+        echo "error: no zip extractor available (need unzip or /c/Windows/System32/tar.exe): $ARCHIVE" >&2
+        exit 1
+    fi
+}
+
 echo "==> extracting $ARCHIVE"
 case "$ARCHIVE" in
     *.tar.gz) tar -xzf "$ARCHIVE" -C "$TMP" ;;
-    *.zip)    unzip -q "$ARCHIVE" -d "$TMP" ;;
+    *.zip)    extract_zip ;;
     *) echo "error: unsupported archive type (want .tar.gz or .zip): $ARCHIVE" >&2; exit 1 ;;
 esac
 

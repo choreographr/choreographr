@@ -886,10 +886,11 @@ jobs:
       - name: Build + smoke-test on FreeBSD
         uses: vmactions/freebsd-vm@v1
         with:
-          # 8 GB: the shipped `[profile.dist]` build is fat LTO +
-          # codegen-units = 1, which is memory-hungry at link time; the
-          # action's default VM is 6 GB.
-          mem: 8192
+          # 12 GB: the shipped `[profile.dist]` build is fat LTO +
+          # codegen-units = 1, and rustc linking the `choreographr` binary was
+          # OOM-killed (SIGKILL) at 8 GB in the 0.2.3 release run; 12 GB gives
+          # the link headroom (the action's default VM is 6 GB).
+          mem: 12288
           # Native toolchain inside the VM. `bash` is REQUIRED: release.sh,
           # build-stable.sh and the smoke scripts are bash (arrays, [[ ]]) and
           # FreeBSD base ships only sh/csh. `git` backs release.sh's dirty-tree
