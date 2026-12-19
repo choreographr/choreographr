@@ -41,7 +41,7 @@ correctly once the user loads it, but loading is always the user's action.
 | `com.choreographr.daemon.plist` | launchd agent for **non-Homebrew** macOS installs (logs to `/tmp/choreographr.log`) | inside the release tarball; installed by `scripts/install.sh`. Homebrew installs use the formula's `service do` block instead |
 | `choreographr.rc` | FreeBSD `rc.d` script (runs the daemon as an unprivileged `choreographr` user with `--base-dir /var/db/choreographr`) | inside the release tarball; staged by `scripts/install.sh` for a root system install |
 | `homebrew/choreographr.rb` | Homebrew formula — prebuilt tarball variant, no build toolchain | the `choreographr/homebrew-choreographr` tap |
-| `aur/PKGBUILD` + `aur/.SRCINFO` | Arch package `choreographr-bin` (prebuilt, empty `depends=` — static binaries) | the AUR |
+| `aur/PKGBUILD` + `aur/.SRCINFO` | Arch package `choreographr-bin` (prebuilt; no extra `depends=` because glibc is in Arch's base — the binaries are dynamically linked against glibc >= 2.28) | the AUR |
 | `rpm/choreographr.spec` | RPM spec for the fat package (shipped binaries + systemd unit) | consumed by `scripts/build-rpm.sh`; the resulting `.rpm` ships in the GitHub release |
 
 **Termux `.deb` — no tracked asset.** The Termux package's control file is
@@ -72,13 +72,15 @@ the Termux session.
 into
 `dist/choreographr-<version>-<target>.tar.gz`, with the binaries at the **top
 level** of the archive (no `bin/` prefix) and their exec bits preserved. The
-Linux tarballs are **fully static musl** builds (`x86_64-unknown-linux-musl`
-and `aarch64-unknown-linux-musl`, with mimalloc as the allocator), so each
-serves its arch of general Linux — including the AUR `choreographr-bin`
-package — regardless of the host's glibc version;
+Linux tarballs are **glibc 2.28** builds (`x86_64-unknown-linux-gnu` and
+`aarch64-unknown-linux-gnu`, built with cargo-zigbuild pinned to that floor and
+using glibc's system allocator), so each serves its arch of general Linux —
+including the AUR `choreographr-bin` package — on any host with glibc >= 2.28
+(the RHEL 8 / AlmaLinux 8 / Rocky 8 family and every newer distro); musl-based
+systems such as Alpine are not served by the prebuilt tarball;
 the macOS tarballs are the native `aarch64-apple-darwin` build and a
 cross-built `x86_64-apple-darwin` one; the FreeBSD tarball is the native
-`x86_64-unknown-freebsd` build (base-system clang/ld, no musl). The
+`x86_64-unknown-freebsd` build (base-system clang/ld). The
 tarballs are published to the GitHub release
 (`https://github.com/choreographr/choreographr/releases`) and mirrored at
 `https://choreographr.com/download/<version>/`, where a `SHA256SUMS` file sits
@@ -118,8 +120,10 @@ bump checklist. The manual steps that must stay in lockstep:
 ## Notes
 
 - **Linux ships two arches (x86_64 + aarch64).** Both Linux tarballs are
-  fully static musl builds, and the desktop `.deb`/`.rpm` are built on each
-  arch's own host. `scripts/build-deb.sh`/`build-rpm.sh` detect the host arch
+  glibc 2.28 builds, and the desktop `.deb`/`.rpm` are derived from the same
+  glibc-2.28 build as that arch's tarball rather than a separate host build
+  (each arch is built on its own host). `scripts/build-deb.sh`/`build-rpm.sh`
+  detect the host arch
   (`uname -m`) and tag accordingly: the `.deb` control field uses Debian's
   spelling (`amd64`/`arm64`) while the filename uses the tarball spelling
   (`x86_64`/`aarch64`), and the RPM spec's `Version`/`BuildArch` come from the

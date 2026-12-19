@@ -9,7 +9,7 @@ A release ships three things:
    dependency order) — enables
    `cargo install choreographr choreo-tui` / `cargo binstall`.
 2. **GitHub release `vX.Y.Z`** on `choreographr/choreographr` with prebuilt
-   artifacts (Linux x86_64 + arm64 musl tarballs, macOS arm64 + x86_64
+   artifacts (Linux x86_64 + arm64 glibc tarballs, macOS arm64 + x86_64
    tarballs, the FreeBSD x86_64 tarball, the Windows x86_64 `.zip`, desktop
    `.deb` + `.rpm` in both Linux arches, Termux-native `.deb`, combined
    `SHA256SUMS`) — enables Homebrew, AUR, `cargo binstall`, and the
@@ -62,8 +62,8 @@ the release set (the `ios-build` job only compile-checks it).
 
 | Job | Runner | Artifacts |
 |---|---|---|
-| `linux-x86_64` | ubuntu-latest | static `x86_64-unknown-linux-musl` tarball + `.deb` + `.rpm` (via `scripts/release.sh`; `rpmbuild` is apt-installed in the job, since it is not preinstalled) |
-| `linux-arm64` | ubuntu-24.04-arm | static `aarch64-unknown-linux-musl` tarball + arm64 `.deb` + `.rpm` (via `scripts/release.sh` on a NATIVE arm64 runner, so its smoke tests execute the arm64 binaries on real arm64 hardware) |
+| `linux-x86_64` | ubuntu-latest | glibc 2.28 `x86_64-unknown-linux-gnu` tarball + `.deb` + `.rpm` from the same build (via `scripts/release.sh`; `rpmbuild` is apt-installed in the job, since it is not preinstalled) |
+| `linux-arm64` | ubuntu-24.04-arm | glibc 2.28 `aarch64-unknown-linux-gnu` tarball + arm64 `.deb` + `.rpm` from the same build (via `scripts/release.sh` on a NATIVE arm64 runner, so its smoke tests execute the arm64 binaries on real arm64 hardware) |
 | `macos-arm64` | macos-latest | native `aarch64-apple-darwin` tarball (via `scripts/release.sh --only aarch64-apple-darwin`) |
 | `macos-x86_64` | macos-latest | cross-built `x86_64-apple-darwin` tarball (via `scripts/release.sh --only x86_64-apple-darwin`; the Intel slice is smoke-tested under Rosetta and verified by construction downstream — no free x64 macOS runner exists). One job per darwin triple: the two builds are independent cargo invocations, so splitting them halves the critical path instead of running them back to back |
 | `freebsd-x86_64` | FreeBSD VM (vmactions) | native `x86_64-unknown-freebsd` tarball (via `scripts/release.sh`; there is no hosted FreeBSD runner, so the build runs in a VM and both smoke suites execute natively there) |
@@ -477,7 +477,7 @@ Conductor duties while the workflow runs:
 2. **Verify the release page** once the `release` job completes:
    - the tag on the release matches `vX.Y.Z` and the manifest version
      (the job guards this too — a guard failure means a Phase 1/2 mistake);
-   - all assets are present: six tarballs (Linux musl x86_64 + arm64,
+   - all assets are present: six tarballs (Linux glibc x86_64 + arm64,
      macOS arm64, macOS x86_64, FreeBSD x86_64, Android Termux), the Windows
      x86_64 `.zip`, the desktop `.deb` and `.rpm` for both Linux arches, the
      Termux-native `.deb`, and the combined `SHA256SUMS`;
@@ -553,8 +553,8 @@ When an AUR account is available — `packaging/aur/PKGBUILD`:
 1. Bump `pkgver` to `X.Y.Z`, reset `pkgrel` to `1`.
 2. Update both `source_<arch>` URLs and both `sha256sums_<arch>` digests (from
    the release's `SHA256SUMS` — the tarballs are
-   `choreographr-<V>-x86_64-unknown-linux-musl.tar.gz` and
-   `choreographr-<V>-aarch64-unknown-linux-musl.tar.gz`). The aarch64 digest is
+   `choreographr-<V>-x86_64-unknown-linux-gnu.tar.gz` and
+   `choreographr-<V>-aarch64-unknown-linux-gnu.tar.gz`). The aarch64 digest is
    a placeholder until the arm64 tarball ships — fill it here.
 3. Regenerate `.SRCINFO` and commit **in this repo** (`packaging/aur/` is part
    of `choreographr/choreographr`, not an AUR checkout):
@@ -662,11 +662,13 @@ desktop machines run `scripts/release.sh`, which:
 - builds every artifact at an explicit **CPU floor per target** via
   `RUSTFLAGS="-C target-cpu=…"` (each target's chosen level, and why, is
   documented at the build site in `scripts/release.sh`):
-  x86-64-v2 for the musl tarball, the target default (`apple-a14`) for the
-  macOS arm64 tarball, x86-64-v3 (AVX2/FMA) for the macOS x86_64 tarball —
-  the last Intel-capable macOS fleet is exactly the 2019–2020 Intel Macs,
-  all AVX2-capable — and baseline for the `.deb`/`.rpm` and for the arm64 musl
-  tarball (the generic aarch64 baseline already includes NEON, so no flag) —
+  x86-64-v2 for the x86_64 Linux tarball and the `.deb`/`.rpm` derived from
+  that build, the target default (`apple-a14`) for the macOS arm64 tarball,
+  x86-64-v3 (AVX2/FMA) for the macOS x86_64 tarball — the last Intel-capable
+  macOS fleet is exactly the 2019–2020 Intel Macs, all AVX2-capable — and
+  baseline for the aarch64 Linux tarball and the `.deb`/`.rpm` derived from
+  that build (the generic aarch64 baseline already includes NEON, so no
+  flag) —
   the local
   `-C target-cpu=native` profile
   flags (and the nightly `-Z…` flags) are additionally stripped by
@@ -678,11 +680,12 @@ desktop machines run `scripts/release.sh`, which:
   `--features choreographr/metrics,choreographr/blockchain`,
 - writes the tarball + `SHA256SUMS` (covering everything already in `dist/`
   for this version) into `dist/`,
-- builds `.deb`/`.rpm` best-effort (Linux only, host glibc, no mimalloc),
+- builds `.deb`/`.rpm` best-effort (Linux only, derived from the same glibc 2.28 build as the tarball, glibc system allocator — no mimalloc),
 - prints the `gh release create` command and the post-publish checklist.
 
 The manual flow needs one **Linux box** — x86_64 or arm64, each producing its
-own arch's musl tarball (static, mimalloc) plus that arch's `.deb`/`.rpm`;
+own arch's glibc 2.28 tarball (`-unknown-linux-gnu`, dynamically linked, glibc
+system allocator) plus that arch's `.deb`/`.rpm` from the same build;
 needs `cargo-zigbuild`, optional
 `dpkg-deb`/`rpmbuild` — and one **M1 MacBook** (both darwin tarballs —
 release.sh on a Darwin-arm64 host native-builds the aarch64 tarball AND
@@ -697,14 +700,14 @@ re-pushed tag after `gh release delete` re-triggers it).
 ### Linux box
 
 ```nu
-just release            # dry-run: this arch's musl tarball + SHA256SUMS + .deb + .rpm
+just release            # dry-run: this arch's glibc 2.28 tarball + SHA256SUMS + .deb + .rpm
 just smoke-test         # extract tarball; verify 2 binaries, --version, --help
 ```
 
-Confirm `dist/` contains the musl tarball, `.deb`, `.rpm`, and `SHA256SUMS`.
-Run it on an x86_64 box for the x86_64 set and on an arm64 box for the arm64 set
-(or cross-build the arm64 tarball from x86_64 with the same `--target`
-`scripts/release.sh` uses; the `.deb`/`.rpm` are emitted only for the host arch).
+Confirm `dist/` contains the glibc tarball, `.deb`, `.rpm`, and `SHA256SUMS`.
+Run it on an x86_64 box for the x86_64 set and on an arm64 box for the arm64
+set: `scripts/release.sh` builds only the host arch, and the `.deb`/`.rpm` come
+from that same glibc-2.28 build.
 
 ### M1 MacBook
 
@@ -761,8 +764,8 @@ let NOTES = (mktemp)
 
 # spread the asset paths from a list (no line continuation in nushell)
 let assets = [
-  "dist/choreographr-X.Y.Z-x86_64-unknown-linux-musl.tar.gz"
-  "dist/choreographr-X.Y.Z-aarch64-unknown-linux-musl.tar.gz"
+  "dist/choreographr-X.Y.Z-x86_64-unknown-linux-gnu.tar.gz"
+  "dist/choreographr-X.Y.Z-aarch64-unknown-linux-gnu.tar.gz"
   "dist/choreographr-X.Y.Z-aarch64-apple-darwin.tar.gz"
   "dist/choreographr-X.Y.Z-x86_64-apple-darwin.tar.gz"
   "dist/choreographr-X.Y.Z-x86_64.deb"

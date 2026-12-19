@@ -265,7 +265,13 @@ Alternatives:
 
 Both Linux architectures ship: **x86_64** and **aarch64** (arm64). The
 `.deb`/`.rpm` and the tarball are named for the arch — use the `x86_64` asset
-on an Intel/AMD box and the `aarch64` asset on an arm64 one.
+on an Intel/AMD box and the `aarch64` asset on an arm64 one. All the Linux
+artifacts are dynamically linked against **glibc 2.28** (the tarballs are
+`x86_64-unknown-linux-gnu` / `aarch64-unknown-linux-gnu`, built with
+cargo-zigbuild pinned to that floor), so they run on any Linux with glibc >=
+2.28 — the RHEL 8 / AlmaLinux 8 / Rocky 8 family and every newer distro
+(Debian 11+, Ubuntu 20.04+, Fedora 32+, SLES 15, ...). Musl-based systems such
+as Alpine are not served by the prebuilt tarball.
 
 - **Debian / Ubuntu** — install the `.deb` from the release (use `arm64`'s
   filename tag `aarch64`):
@@ -277,11 +283,13 @@ on an Intel/AMD box and the `aarch64` asset on an arm64 one.
 - **Arch Linux (AUR)** — the prebuilt `choreographr-bin` package is **not yet
   published** (no maintainer account yet; AUR registration is closed). For now
   use the tarball/installer or `cargo install` below.
-- **Any distro** — tarball + installer, or cargo:
-  `curl -fsSL https://choreographr.com/install.sh | sh` ·
-  `cargo binstall choreographr` (prebuilt, no toolchain — fetches the static
-  musl tarball from GitHub Releases; the binstall manifest maps glibc hosts to
-  the musl asset for both x86_64 and arm64, so no `--target` is needed) ·
+- **Any glibc distro** — tarball + installer, or cargo:
+  `curl -fsSL https://choreographr.com/install.sh | sh` (the installer checks
+  the host's GNU libc is >= 2.28 and errors on hosts without GNU libc) ·
+  `cargo binstall choreographr` (prebuilt, no toolchain — fetches the prebuilt
+  tarball from GitHub Releases for the host target; the Linux tarballs are
+  glibc 2.28 builds named for the `-unknown-linux-gnu` target, so no `--target`
+  is needed) ·
   `cargo install choreographr choreo-tui choreo-im choreo-acp` (source build,
   needs Zig — installs the daemon + TUI + bridges; from a local clone, one
   `cargo install --path <crate-dir>` per crate)
@@ -289,7 +297,7 @@ on an Intel/AMD box and the `aarch64` asset on an arm64 one.
 ### FreeBSD (x86_64)
 
 The `x86_64-unknown-freebsd` tarball is a native build against the FreeBSD base
-system (clang/ld, no musl), shipped in the release.
+system (clang/ld), shipped in the release.
 
 - **Tarball + installer** — `curl -fsSL https://choreographr.com/install.sh | sh`.
   The installer puts the binaries in `~/.local/bin` and stages the `rc.d`
@@ -680,8 +688,9 @@ Markdown, query blockchains, post to X, etc.). Tools implement the `Tool` trait
 model (`read_image`) and the client UI (`display_image`): every raster format the
 `image` crate decodes (PNG, JPEG, WebP, GIF, BMP, TIFF, TGA, DDS, ICO, PNM, HDR,
 OpenEXR, Farbfeld, QOI) plus SVG (`resvg`) and HEIC/HEIF (`heifer`, pure Rust).
-AVIF is gated behind the `avif` feature (`image/avif-native`/dav1d, a C library) so
-the default/release build stays C-free — see the static-musl rationale. EXIF
+AVIF is gated behind the `avif` feature (`image/avif-native`/dav1d, a C library
+that must be built; the feature is off by default), so a default/release build
+needs no `libdav1d`. EXIF
 orientation is baked in for raster sources (and applied for HEIC by the `heifer`
 decoder, from the container's own rotate/mirror/crop transforms), so
 phone/camera photos are not rotated. Colour is managed: every source reaches the
@@ -1828,14 +1837,16 @@ scripts/release.sh                 # dry-run: build, tarball, SHA256SUMS, .deb/.
 scripts/release.sh --upload        # also run `gh release create` (never uploads by default)
 scripts/update-homebrew-tap.sh     # dry-run: bump the tap formula (never pushes)
 scripts/update-homebrew-tap.sh --push   # commit + push to choreographr/homebrew-choreographr
-scripts/smoke-test.sh dist/choreographr-<version>-x86_64-unknown-linux-musl.tar.gz
+scripts/smoke-test.sh dist/choreographr-<version>-x86_64-unknown-linux-gnu.tar.gz
 ```
 
 Prebuilt installs (no Rust toolchain needed) use `scripts/install.sh`, which
 pins the version and verifies a SHA-256 checksum before extracting the
 shipped binaries (`choreographr choreo-tui` — `choreo-mcp` is a library-only
 crate and ships no binary; the `choreo-im`/`choreo-acp` bridges are
-feature-gated and source-build only). The systemd unit / launchd agent is
+feature-gated and source-build only). On Linux it also checks the host's GNU
+libc is >= 2.28 and errors on hosts without GNU libc (musl-based systems). The
+systemd unit / launchd agent is
 installed but **never auto-enabled** — the daemon is a user service and
 starting it is an explicit choice (`systemctl --user enable --now
 choreographr`).
