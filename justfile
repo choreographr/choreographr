@@ -231,7 +231,7 @@ check-windows: _require-zig
 # real FreeBSD ELF (see release.sh's native FreeBSD branch).
 #
 # choreo-gui is EXCLUDED: it is not a BSD release target (it is in neither
-# default-members nor any release job), and its dioxus/blitz/wgpu tree pulls
+# default-members nor any release job), and its Slint/Skia tree pulls
 # openssl-sys, which has no FreeBSD sysroot to cross-link against from here.
 check-freebsd: _require-zig
     rustup target add x86_64-unknown-freebsd
@@ -255,7 +255,8 @@ check-cross: check-windows check-macos check-freebsd
 # ── Android ───────────────────────────────────────────────────────────────────
 # Termux is the Android runtime for the four suite binaries: they are pushed
 # into Termux's $PREFIX/bin as plain executables. choreo-gui is different —
-# on Android it is built by `dx` as a cdylib (APK payload), not a suite binary.
+# on Android it is a Slint app packaged by Gradle around a Rust cdylib
+# (libchoreo_gui.so, loaded by android.app.NativeActivity), not a suite binary.
 
 # Cross-build the four suite binaries for aarch64-linux-android via
 # cargo-ndk. Requires an Android NDK (ANDROID_NDK_HOME / sdkmanager layout);
@@ -270,32 +271,34 @@ android-binaries *args="":
 android-check:
     ./scripts/build-android.sh --check
 
-# Build choreo-gui for Android via Dioxus CLI (NOT part of build-android.sh —
-# different toolchain: dx drives the Android Gradle/cdylib packaging itself).
-# `dx` infers the native renderer on Android; requires the NDK for the final
-# link. `--package` scopes the build to the choreo-gui crate (dx reads the
-# workspace root; the Dioxus config lives in the crate).
+# Build choreo-gui for Android: cargo-ndk builds the Rust cdylib into the
+# Gradle project's jniLibs, then Gradle packages it as a NativeActivity app
+# (NOT part of build-android.sh — that script builds the four suite binaries).
 #
-# Self-sufficient: the `android` CLI (cmdline-tools 23+) replaces the old
-# sdkmanager and auto-accepts licenses, so any SDK packages gradle wants
-# (platform, build-tools) are fetched here on first run instead of failing
-# mid-build. Root-requiring setup (the ANDROID_HOME/ndk symlink for the AUR
-# standalone-NDK layout) is NOT attempted here — one-time setup is validated
-# below with exact instructions; everything else runs as the normal user.
+# The recipe's optional argument is the Gradle task to run, defaulting to
+# `assembleDebug` (a debug APK under android/app/build/outputs/apk/debug/).
+# `just gui-android bundleRelease` produces the Android App Bundle Google Play
+# requires (android/app/build/outputs/bundle/release/).
 #
-# JDK note: the dx-generated Gradle build (Gradle 9.1) cannot run on JDK 26+
-# — its Groovy build-script compiler rejects class file major version 70
-# ("Unsupported class file major version 70"). JAVA_HOME is therefore
-# normalized to a supported JDK the same way ANDROID_HOME/ANDROID_NDK_HOME
-# are: only when the caller has not already set it, never overriding an
-# explicit choice. Preference order: JAVA_HOME → JDK 21 (LTS) → JDK 25 →
-# whatever `java` resolves to (with a warning, since a too-new default is
-# exactly the failure mode above).
-gui-android args="":
+# cargo-ndk compiles both ABIs: arm64-v8a for devices and x86_64 for the
+# emulator. Requires an Android NDK (ANDROID_NDK_HOME) and the Android SDK
+# (ANDROID_HOME); the recipe fills in the usual install roots if unset.
+#
+# Prerequisites: cargo-ndk and a system `gradle` on PATH (no wrapper JAR is
+# committed). Android Gradle Plugin 9.5 requires Gradle 9.6.0 or newer and
+# JDK 17 or newer; the recipe prints a clear error if `gradle` is missing.
+#
+# JDK note: JAVA_HOME is normalized to a supported JDK the same way
+# ANDROID_HOME/ANDROID_NDK_HOME are: only when the caller has not already set
+# it, never overriding an explicit choice. Preference order: JAVA_HOME →
+# JDK 21 (LTS) → JDK 25 → whatever `java` resolves to (with a warning, since
+# a too-new default can break Gradle's build-script compiler).
+gui-android args="assembleDebug":
     #!/usr/bin/env bash
     set -euo pipefail
-    # Read-only env normalization (see build-android.sh): dx/gradle only look
-    # for the NDK under ANDROID_HOME/ndk, never via ANDROID_NDK_HOME.
+    # Read-only env normalization (see build-android.sh): Gradle and cargo-ndk
+    # find the NDK through ANDROID_NDK_HOME/ANDROID_HOME, so fill in the
+    # conventional install roots only when the caller left them unset.
     if [ -z "${ANDROID_NDK_HOME:-}" ] && [ -d /opt/android-ndk ]; then
         export ANDROID_NDK_HOME=/opt/android-ndk
     fi
@@ -304,10 +307,10 @@ gui-android args="":
     elif [ -z "${ANDROID_HOME:-}" ] && [ -d /opt/android-sdk ]; then
         export ANDROID_HOME=/opt/android-sdk   # read-only fallback; SDK installs need a writable ANDROID_HOME
     fi
-    # Normalize JAVA_HOME to a Gradle-9.1-compatible JDK (see the comment
-    # above): explicit JAVA_HOME wins, then the known JDK install roots, then
-    # the PATH default with a warning. Exported so gradle (a JVM process dx
-    # spawns) and the dx JVM toolchain resolution both inherit it.
+    # Normalize JAVA_HOME to a JDK AGP 9.5 supports (see the comment above):
+    # explicit JAVA_HOME wins, then the known JDK install roots, then the PATH
+    # default with a warning. Exported so Gradle (a JVM process we spawn) and
+    # any nested tool inherit it.
     if [ -z "${JAVA_HOME:-}" ]; then
         for jdk in /usr/lib/jvm/java-21-openjdk /usr/lib/jvm/java-25-openjdk \
                    /usr/lib/jvm/java-17-openjdk; do
@@ -317,15 +320,15 @@ gui-android args="":
             fi
         done
         if [ -z "${JAVA_HOME:-}" ]; then
-            echo "warning: no JAVA_HOME set and no known JDK found under /usr/lib/jvm; gradle will use the default java (must be JDK ≤ 25 — newer JDKs fail with 'Unsupported class file major version 70')" >&2
+            echo "warning: no JAVA_HOME set and no known JDK found under /usr/lib/jvm; Gradle will use the default java (AGP 9.5 needs JDK 17 or newer)" >&2
         fi
     fi
     [ -n "${ANDROID_HOME:-}" ] || { echo "error: no Android SDK found (set ANDROID_HOME)" >&2; exit 1; }
     [ -n "${ANDROID_NDK_HOME:-}" ] || { echo "error: no Android NDK found (set ANDROID_NDK_HOME)" >&2; exit 1; }
     # Validate (read-only) that the NDK the build will actually use exists.
-    # dx resolves the NDK via ANDROID_NDK_HOME alone (verified empirically) and
-    # does NOT require the ANDROID_HOME/ndk/<version> convention, so requiring
-    # that symlink would wrongly reject valid setups like /opt/android-ndk.
+    # cargo-ndk resolves the NDK via ANDROID_NDK_HOME and does NOT require the
+    # ANDROID_HOME/ndk/<version> convention, so requiring that symlink would
+    # wrongly reject valid setups like /opt/android-ndk.
     [ -e "$ANDROID_NDK_HOME/source.properties" ] || {
         echo "error: $ANDROID_NDK_HOME does not look like an NDK (no source.properties)" >&2
         exit 1
@@ -338,16 +341,24 @@ gui-android args="":
     # entirely; an empty-string override is treated as unset and --config
     # build.rustflags=[] does not reliably win, so exporting RUSTFLAGS is the
     # only dependable suppression. Exported (not per-command) so it also covers
-    # any nested cargo invocation dx makes.
+    # the nested cargo build cargo-ndk runs.
     export RUSTFLAGS="-C target-cpu=generic"
-    # Pre-fetch the SDK packages gradle/dx need if the `android` CLI is
-    # available (best effort — if dx wants a different version it will say so
-    # and the user can `android sdk install` it explicitly).
-    if command -v android >/dev/null 2>&1 && [ -n "${ANDROID_HOME:-}" ]; then
-        android sdk install platforms/android-35 build-tools/35.0.0 || \
-            echo "warning: could not pre-install SDK packages; dx will report exactly what it needs" >&2
-    fi
-    exec dx build --platform android --release --package choreo-gui {{ args }}
+    command -v cargo-ndk >/dev/null 2>&1 || {
+        echo "error: cargo-ndk not found on PATH (cargo install cargo-ndk)" >&2
+        exit 1
+    }
+    # Build the cdylib for both ABIs straight into Gradle's default jniLibs
+    # dir (android/app/src/main/jniLibs/<abi>/libchoreo_gui.so). --lib builds
+    # only the library target, and the release profile matches what the APK
+    # packages (the dev profile's native-CPU rustflags would be wrong anyway).
+    cargo ndk -t arm64-v8a -t x86_64 \
+        -o android/app/src/main/jniLibs \
+        build --release --lib -p choreo-gui
+    command -v gradle >/dev/null 2>&1 || {
+        echo "error: gradle not found on PATH (AGP 9.5 requires Gradle 9.6.0 or newer)" >&2
+        exit 1
+    }
+    exec gradle -p android {{ args }}
 
 # ── testing ───────────────────────────────────────────────────────────────────
 
@@ -414,7 +425,7 @@ test-crate crate: _require-nextest _require-zig
     cargo nextest run {{ CARGO_FLAGS }} -p {{ crate }}
 
 # Unit tests for the GUI crate alone. `test-all` excludes `choreo-gui` because
-# its Blitz/wgpu renderer stack is too heavy to compile on every gate run — the
+# its Slint/Skia renderer stack is too heavy to compile on every gate run — the
 # same rationale that keeps it out of `default-members`. Run this when touching
 # the GUI; its own crate declares no features, so no `--all-features` is needed.
 test-gui: _require-nextest _require-zig

@@ -10,6 +10,12 @@
   to a LAN daemon (the 127.0.0.1 default works without it, but a daemon on
   another host does not). UILaunchScreen dict (empty) opts out of the
   legacy launch-storyboard requirement.
+
+  UIApplicationSceneManifest names Slint's SlintWindowSceneDelegate, the
+  window scene delegate class the winit iOS backend registers during platform
+  init. iOS 27 requires the scene lifecycle, so an app without this manifest
+  fails to launch. CADisableMinimumFrameDurationOnPhone lets the Slint
+  animation run at a ProMotion display's full refresh rate.
 -->
 <plist version="1.0">
 <dict>
@@ -35,6 +41,26 @@
     <string>14.0</string>
     <key>UILaunchScreen</key>
     <dict/>
+    <!-- Slint window scene delegate (see the header comment). -->
+    <key>UIApplicationSceneManifest</key>
+    <dict>
+        <key>UIApplicationSupportsMultipleScenes</key>
+        <false/>
+        <key>UISceneConfigurations</key>
+        <dict>
+            <key>UIWindowSceneSessionRoleApplication</key>
+            <array>
+                <dict>
+                    <key>UISceneConfigurationName</key>
+                    <string>Slint</string>
+                    <key>UISceneDelegateClassName</key>
+                    <string>SlintWindowSceneDelegate</string>
+                </dict>
+            </array>
+        </dict>
+    </dict>
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true/>
     <key>UISupportedInterfaceOrientations</key>
     <array>
         <string>UIInterfaceOrientationPortrait</string>

@@ -171,7 +171,7 @@ STAGE_ROOT="$REPO_ROOT/target/ios"
 build_one() {
     triple="$1"
     # Debug profile here: the script's job on a non-Mac host is compile
-    # validation (fast, no dist-profile fat LTO over the whole Blitz tree).
+    # validation (fast, no dist-profile fat LTO over the whole Slint/Skia tree).
     # A Mac doing a real app build can pass PROFILE=dist (env) to stage the
     # release artifacts instead.
     profile="${PROFILE:-debug}"
@@ -239,7 +239,7 @@ WHAT'S NEXT (on a Mac):
   1. rsync the repo (or at least target/ios/) to the Mac
   2. ./scripts/build-ios.sh            # re-runs with xcrun for the sim slice
   3. brew install xcodegen && cd ios && xcodegen generate
-  4. open Choreographr.xcodeproj       # phase 0b: verify the event-loop wiring
+  4. open Choreographr.xcodeproj       # verify the Slint window boots
 EOF
 fi
 

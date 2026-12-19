@@ -5,6 +5,10 @@
 # scripts/build-ios.sh under target/ios/$(PLATFORM_NAME)/<profile>/
 # (libchoreo_gui.a — std + ring + secp256k1 embedded).
 #
+# The app is Slint on the Skia renderer: winit runs the event loop over
+# UIKit, Skia draws to Metal, and Info.plist names Slint's
+# SlintWindowSceneDelegate for the scene lifecycle.
+#
 # On a Mac:
 #   ./scripts/build-ios.sh            # build + stage (device + simulator)
 #   brew install xcodegen
@@ -16,11 +20,11 @@
 # object formats are INCOMPATIBLE (ld64: "built for 'iOS', but building for
 # 'iOS-simulator'"), hence the $(PLATFORM_NAME) stage split.
 #
-# The host bootstrap (main.m) no longer calls UIApplicationMain: winit 0.30's
+# The host bootstrap (main.m) does not call UIApplicationMain: winit 0.30's
 # EventLoop::run_app does that itself and asserts sharedApplication is still
-# nil, so main.m just hands control to the Rust staticlib (see the header
-# comment in main.m for the full rationale). The link is CI-verified
-# (ios-build job); runtime boot still needs a Mac/device.
+# nil, so main.m hands control to the Rust staticlib, which creates the Slint
+# window (see the header comment in main.m for the full rationale). The link
+# is CI-verified (ios-build job); runtime boot still needs a Mac/device.
 
 name: Choreographr
 options:
@@ -61,9 +65,14 @@ targets:
         # PROFILE=dist to build-ios.sh and point this at `dist` instead.
         LIBRARY_SEARCH_PATHS:
           - "$(SRCROOT)/../target/ios/$(PLATFORM_NAME)/debug"
+        # OTHER_LDFLAGS carries the Skia iOS runtime's link set on top of
+        # the app's frameworks: skia-bindings links c++ (-lc++) and
+        # CoreFoundation, CoreGraphics, CoreText, ImageIO, MobileCoreServices,
+        # UIKit, Metal. The staticlib is Rust, so Xcode is the final linker.
         OTHER_LDFLAGS:
           - -lchoreo_gui
           - -lobjc
+          - -lc++
           - -framework
           - Metal
           - -framework
@@ -80,5 +89,9 @@ targets:
           - UIKit
           - -framework
           - Security
+          - -framework
+          - ImageIO
+          - -framework
+          - MobileCoreServices
         CLANG_ENABLE_MODULES: YES
         SWIFT_VERSION: "5.0"

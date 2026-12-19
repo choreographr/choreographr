@@ -53,8 +53,8 @@
 #   android-termux  scripts/build-android.sh on ubuntu (the runner image's
 #                   preinstalled Android NDK — see the comment in the job) —
 #                   aarch64 Termux executables via cargo-ndk (choreo-gui is
-#                   NOT built: its APK payload is a dx/gradle flow, out of
-#                   scope here),
+#                   NOT built: its APK payload is a cargo-ndk/Gradle flow, out
+#                   of scope here),
 #                   then scripts/build-deb-termux.sh packages the same
 #                   binaries into the Termux-native .deb (no rebuild),
 #                   then EXECUTES them under qemu-user against an unpacked
@@ -710,9 +710,9 @@ jobs:
     # daemon/TUI/bridges are desktop/Termux-only; see choreo-gui/Cargo.toml).
     # This runner IS a Mac with the full Xcode/iOS SDK, so this job does what
     # no Linux host can: the real build (device + simulator slices) AND the
-    # actual app link via the ios/ Xcode scaffold — phase 0b's link-surface
-    # question (does project.yml's library/framework list cover wgpu/Metal +
-    # winit/UIKit?) answered on every push. Deliberately NO artifact upload:
+    # actual app link via the ios/ Xcode scaffold — whether project.yml's
+    # library/framework list covers Slint on Skia/Metal + winit/UIKit is
+    # answered on every push. Deliberately NO artifact upload:
     # choreo-gui is a stub and never ships in a release (the release job only
     # publishes dist/choreographr-* from the four build jobs); a failing link
     # here is diagnosed from the log.
@@ -779,7 +779,7 @@ jobs:
           cd ios && xcodegen generate
 
       - name: Link the app (simulator SDK, Debug)
-        # The phase 0b link: consumes target/ios/$(PLATFORM_NAME)/debug/
+        # The app link: consumes target/ios/$(PLATFORM_NAME)/debug/
         # (project.yml's LIBRARY_SEARCH_PATHS). A failure here is the
         # actionable signal — the undefined symbols name the framework/flag
         # to add to project.yml's OTHER_LDFLAGS.
@@ -823,7 +823,7 @@ jobs:
         # TcpPinned (127.0.0.1:9443), which fails on the runner (no remote
         # daemon) while the UI stays alive showing the error status — either
         # way "UI alive" is the design working. A crash or hang (exit/absent
-        # process) is the phase 0b failure signal.
+        # process) is the launch-wiring failure signal.
         # continue-on-error: the destination/simulator plumbing on CI is
         # itself unproven (headless boot quirks); promote to a hard gate
         # after it has proven stable.
@@ -836,8 +836,8 @@ jobs:
           xcrun simctl bootstatus "$DEST" -b
           xcrun simctl install "$DEST" "$APP"
           # --console-pty mirrors the app's stdout/stderr into this job log:
-          # dioxus-logger's tracing output (including the TCP failure status)
-          # is visible here when diagnosing a hang.
+          # the app's tracing output (including the TCP failure status) is
+          # visible here when diagnosing a hang.
           xcrun simctl launch --console-pty "$DEST" com.choreographr.gui \
             > /tmp/app-console.log 2>&1 &
           LAUNCH_PID=$!
@@ -860,7 +860,7 @@ jobs:
             cat /tmp/app-console.log || true
             xcrun simctl terminate "$DEST" com.choreographr.gui 2>/dev/null || true
           else
-            echo "SMOKE FAIL: app did not stay alive — phase 0b wiring needs a real Mac session to debug" >&2
+            echo "SMOKE FAIL: app did not stay alive — launch wiring needs a real Mac session to debug" >&2
             exit 1
           fi
 

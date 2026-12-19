@@ -195,7 +195,7 @@ BINARIES=(choreographr choreo-tui)
 # (root package `choreographr`) and the TUI (the `choreo-tui` crate) are now
 # SEPARATE packages (binary-split refactor), so a single `-p choreographr` no
 # longer produces the TUI binary — both packages must be selected explicitly.
-# Neither package is choreo-gui (its dioxus/webkit2gtk stack is not shipped
+# Neither package is choreo-gui (its Slint/Skia stack is not shipped
 # and must not be a build requirement of the release machine). The bridge
 # binaries (`choreo-im`, `choreo-acp`) are required-features-gated and
 # therefore skipped by this build. Features use PACKAGE-SCOPED syntax

@@ -9,7 +9,7 @@
 #                      on non-Mac hosts; xcrun detection selects the native
 #                      path instead).
 #   1. check         — `cargo check -p choreo-gui --target aarch64-apple-ios`
-#                      (+ the -sim target): the whole Blitz/wgpu/winit tree
+#                      (+ the -sim target): the whole Slint/Skia/winit tree
 #                      type-checks for iOS. THE gate; everything below is
 #                      extra credit.
 #   2. codegen       — `cargo rustc --crate-type staticlib`: a self-contained
@@ -207,6 +207,6 @@ printf '\n== summary: reached stage %d/3, status %s ==\n' "$reached" \
     "$([ "$status" = 0 ] && echo OK || echo FAILED)"
 if [ "$status" = 0 ] && [ "$reached" -ge 2 ]; then
     log "everything short of Apple's linker validates on this host."
-    log "next: run scripts/build-ios.sh on a Mac (phase 0b) for the final link + boot."
+    log "next: run scripts/build-ios.sh on a Mac for the final link + boot."
 fi
 exit "$status"

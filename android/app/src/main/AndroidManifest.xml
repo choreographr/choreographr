@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Manifest for the Choreographr GUI Android app.
+
+  android:hasCode="false" is correct: the app ships no DEX of its own — the
+  Slint android-activity backend embeds its Java input-method helper DEX in
+  libchoreo_gui.so and loads it itself. android.app.NativeActivity starts the
+  native Rust entry point (android_main in choreo-gui/src/lib.rs) from the
+  library named by android.app.lib_name, without the lib/.so prefix.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- The GUI dials the Choreographr daemon over TCP/Noise-IK (127.0.0.1
+         in the embedded on-device mode, or a host on the local network). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:label="Choreographr"
+        android:hasCode="false">
+        <activity
+            android:name="android.app.NativeActivity"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|keyboardHidden">
+            <meta-data
+                android:name="android.app.lib_name"
+                android:value="choreo_gui" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

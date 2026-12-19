@@ -1,24 +1,22 @@
 /*
  * iOS host bootstrap for the Choreographr GUI.
  *
- * OWNERSHIP OF LAUNCH (the PHASE 0B fix): winit 0.30's iOS event loop
- * *itself* calls UIApplicationMain from EventLoop::run_app, and it asserts
- * at that point that UIApplication::sharedApplication is still nil
- * ("`EventLoop` cannot be `run` after a call to `UIApplicationMain` on
- * iOS"). It deliberately passes None for both the application class and the
- * delegate, so that the embedder can supply a custom delegate via Info.plist
- * if ever needed — no delegate is required for a plain app.
+ * OWNERSHIP OF LAUNCH: winit 0.30's iOS event loop *itself* calls
+ * UIApplicationMain from EventLoop::run_app, and it asserts at that point that
+ * UIApplication::sharedApplication is still nil ("`EventLoop` cannot be `run`
+ * after a call to `UIApplicationMain` on iOS"). It deliberately passes None
+ * for both the application class and the delegate, so the embedder can supply
+ * a custom delegate via Info.plist if needed — no delegate is required for a
+ * plain app.
  *
- * That means this bootstrap must NOT call UIApplicationMain (the previous
- * PHASE 0B design did, from a custom UIApplicationDelegate, and the Rust
- * event loop launched inside application:didFinishLaunchingWithOptions:
- * would hit winit's sharedApplication assert and die at launch). Instead
- * `main()` simply hands control to the Rust staticlib immediately: the
- * Dioxus Native / blitz-shell stack creates the winit event loop on the
- * main thread and run_app starts UIApplicationMain itself. All UI-relevant
- * UIKit init (winit issue #1705) has happened by the time the app's windows
- * are created — blitz-shell does that from ApplicationHandler::resumed,
- * which is the point the docs require window creation to happen at.
+ * That means this bootstrap must NOT call UIApplicationMain: `main()` simply
+ * hands control to the Rust staticlib immediately. The Slint app (winit +
+ * Skia on Metal) creates its event loop on the main thread, run_app starts
+ * UIApplicationMain itself, and the Rust side creates the Slint window. All
+ * UI-relevant UIKit init (winit issue #1705) has happened by the time the
+ * window is created. The scene lifecycle is declared in Info.plist: its
+ * UIApplicationSceneManifest names Slint's SlintWindowSceneDelegate, the
+ * window scene delegate the winit iOS backend registers during platform init.
  *
  * The staticlib is produced by scripts/build-ios.sh from the workspace rlib;
  * link it into this app target via the Xcode project (project.yml).

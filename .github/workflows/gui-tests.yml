@@ -1,7 +1,7 @@
 name: GUI tests
 
 # Runs choreo-gui's unit suite via `just test-gui`. The `test-all` and
-# `coverage` aliases exclude choreo-gui (its Blitz/wgpu stack is too heavy for
+# `coverage` aliases exclude choreo-gui (its Slint/Skia stack is too heavy for
 # every commit-gate run), so without this job no CI run compiles or executes
 # the GUI's tests. Clippy and rustdoc already cover the crate locally through
 # the commit gate; this job is the clean-runner signal that its tests pass.
@@ -52,13 +52,16 @@ jobs:
       - name: Install Rust toolchain
         run: rustup toolchain install nightly --profile minimal --no-self-update
 
-      # Blitz's text stack links the system fontconfig and winit links
-      # libwayland-client at build time (neither is loaded with dlopen), and
-      # openssl-sys is not vendored.
+      # Slint runs on the winit backend with the Skia renderer: winit links
+      # X11/Wayland and xkbcommon at build time (none is loaded with dlopen),
+      # Skia's font handling needs fontconfig, and openssl-sys is not vendored.
       - name: Install system packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq pkg-config libfontconfig1-dev libwayland-dev libssl-dev
+          sudo apt-get install -y -qq pkg-config libfontconfig1-dev libwayland-dev libssl-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev libx11-xcb-dev libxcursor-dev libxi-dev
 
       # The GUI does not build zlob, but the `test-gui` recipe shares the
       # test recipes' `_require-zig` check; the version is pinned for the
