@@ -1,0 +1,381 @@
+// The Choreographr GUI view: toolbar, transcript, composer and the first-run
+// setup dialog. The state and every effect live in `src/ui.rs`; this file is
+// the projection the Rust side drives through `set_*` properties and receives
+// input from through callbacks.
+
+import { Button, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
+
+// One transcript row: `kind` identifies the source (see src/ui.rs's KIND_*
+// constants), `label` is the optional heading shown above the body, and `body`
+// carries either plain text or Slint markdown-styled text.
+export struct TranscriptRow {
+    kind: int,
+    label: string,
+    body: styled-text,
+}
+
+// One keyed account offered by the setup dialog's second step.
+export struct AccountRow {
+    id: string,
+    label: string,
+}
+
+export component MainWindow inherits Window {
+    title: "Choreographr";
+    width: 900px;
+    height: 700px;
+    default-font-size: 14px;
+
+    // ── Transcript ──────────────────────────────────────────────────────
+    in property <[TranscriptRow]> rows;
+
+    // ── Toolbar ─────────────────────────────────────────────────────────
+    in-out property <string> cancel-id;
+    callback ping();
+    callback models();
+    callback open-setup();
+    callback cancel();
+    callback cancel-id-edited(string);
+    // The on-device tools toggle exists only on iOS; the Rust side sets
+    // show-on-device-tools false everywhere else, hiding the button.
+    in property <bool> show-on-device-tools;
+    in property <string> on-device-tools-text;
+    callback toggle-on-device-tools();
+
+    // ── Composer ────────────────────────────────────────────────────────
+    in-out property <string> composer-text;
+    callback composer-edited(string);
+    callback send();
+
+    // ── First-run setup dialog ──────────────────────────────────────────
+    in property <bool> setup-visible;
+    in property <bool> setup-complete;
+    in property <string> step0-label;
+    in property <string> step1-label;
+    in property <string> step2-label;
+    in property <bool> step0-active;
+    in property <bool> step1-active;
+    in property <bool> step2-active;
+    in property <[string]> featured-providers;
+    in-out property <string> setup-provider;
+    in-out property <string> setup-account-name;
+    in-out property <string> setup-api-key;
+    in property <string> setup-form-error;
+    in property <[AccountRow]> keyed-accounts;
+    in property <bool> models-loaded;
+    in-out property <string> setup-model-filter;
+    in property <[string]> shown-models;
+    in property <string> hidden-models-hint;
+    callback setup-close();
+    callback setup-provider-edited(string);
+    callback setup-provider-picked(string);
+    callback setup-account-name-edited(string);
+    callback setup-api-key-edited(string);
+    callback setup-save-key();
+    callback setup-account-picked(string);
+    callback setup-model-filter-edited(string);
+    callback setup-model-picked(string);
+    callback setup-load-models();
+
+    // ── Main shell ──────────────────────────────────────────────────────
+    VerticalLayout {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        padding: 12px;
+        spacing: 12px;
+
+        // Toolbar
+        HorizontalLayout {
+            spacing: 8px;
+            Button {
+                text: "Ping";
+                clicked => { root.ping(); }
+            }
+            Button {
+                text: "Models";
+                clicked => { root.models(); }
+            }
+            // Reopens the first-run setup popup at any time (after it was
+            // closed, or to add another account).
+            Button {
+                text: "Setup";
+                clicked => { root.open-setup(); }
+            }
+            LineEdit {
+                placeholder-text: "Request id";
+                text <=> root.cancel-id;
+                edited(t) => { root.cancel-id-edited(t); }
+            }
+            Button {
+                text: "Cancel";
+                clicked => { root.cancel(); }
+            }
+            if root.show-on-device-tools: Button {
+                text: root.on-device-tools-text;
+                clicked => { root.toggle-on-device-tools(); }
+            }
+        }
+
+        // Transcript
+        Rectangle {
+            background: #0b0d12;
+            border-color: #2f3742;
+            border-width: 1px;
+            border-radius: 8px;
+            vertical-stretch: 1;
+
+            ListView {
+                x: 12px;
+                y: 12px;
+                width: parent.width - 24px;
+                height: parent.height - 24px;
+                // A ListView delegate may be a layout: the layout's preferred
+                // height becomes the row height, so variable-height rows work.
+                for row in root.rows: VerticalLayout {
+                    spacing: 2px;
+                    padding-bottom: 10px;
+                    horizontal-stretch: 1;
+
+                    if row.label != "": Text {
+                        text: row.label;
+                        color: #8b949e;
+                        font-size: 12px;
+                        horizontal-stretch: 1;
+                    }
+                    StyledText {
+                        text: row.body;
+                        horizontal-stretch: 1;
+                    }
+                }
+            }
+        }
+
+        // Composer
+        VerticalLayout {
+            spacing: 8px;
+
+            TextEdit {
+                width: 100%;
+                min-height: 84px;
+                placeholder-text: "Enter a prompt, /image, /ping, /models, /models <model>, or /cancel <id>";
+                text <=> root.composer-text;
+                edited(t) => { root.composer-edited(t); }
+                key-pressed(event) => {
+                    if event.text == "\n" && !event.modifiers.shift {
+                        root.send();
+                        return accept;
+                    }
+                    reject
+                }
+            }
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: "Send";
+                    clicked => { root.send(); }
+                }
+            }
+        }
+    }
+
+    // ── Setup dialog overlay ────────────────────────────────────────────
+    // Last, so it paints over the rest of the shell.
+    if root.setup-visible: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: rgba(1, 4, 9, 0.72);
+
+        Rectangle {
+            width: min(root.width - 32px, 640px);
+            height: min(setup-content.preferred-height, root.height - 32px);
+            x: (root.width - self.width) / 2;
+            y: (root.height - self.height) / 2;
+            background: #11161d;
+            border-color: #2f3742;
+            border-width: 1px;
+            border-radius: 12px;
+
+            setup-content := VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: "Welcome to Choreographr";
+                        color: #79c0ff;
+                        font-size: 18px;
+                        font-weight: 600;
+                        horizontal-stretch: 1;
+                    }
+                    Button {
+                        text: "×";
+                        clicked => { root.setup-close(); }
+                    }
+                }
+
+                if root.setup-complete: VerticalLayout {
+                    spacing: 8px;
+                    Text {
+                        text: "You're all set. Type a message below and press Enter to start.";
+                        color: #7ee787;
+                        horizontal-stretch: 1;
+                    }
+                    HorizontalLayout {
+                        alignment: end;
+                        Button {
+                            text: "Start chatting";
+                            clicked => { root.setup-close(); }
+                        }
+                    }
+                }
+
+                if !root.setup-complete: VerticalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        text: "Before your first message, finish these steps:";
+                        horizontal-stretch: 1;
+                    }
+
+                    // Step 1: add an account and its API key.
+                    Text {
+                        text: root.step0-label;
+                        horizontal-stretch: 1;
+                    }
+                    if root.step0-active: VerticalLayout {
+                        spacing: 6px;
+                        padding-left: 24px;
+
+                        FlexboxLayout {
+                            spacing: 6px;
+                            for slug in root.featured-providers: Button {
+                                text: slug;
+                                clicked => { root.setup-provider-picked(slug); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "Provider"; color: #8b949e; font-size: 12px; }
+                            LineEdit {
+                                placeholder-text: "provider id, e.g. anthropic";
+                                text <=> root.setup-provider;
+                                edited(t) => { root.setup-provider-edited(t); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "Account name"; color: #8b949e; font-size: 12px; }
+                            LineEdit {
+                                placeholder-text: "a name for this account";
+                                text <=> root.setup-account-name;
+                                edited(t) => { root.setup-account-name-edited(t); }
+                            }
+                        }
+                        VerticalLayout {
+                            spacing: 4px;
+                            Text { text: "API key"; color: #8b949e; font-size: 12px; }
+                            LineEdit {
+                                input-type: InputType.password;
+                                placeholder-text: "paste the provider's API key";
+                                text <=> root.setup-api-key;
+                                edited(t) => { root.setup-api-key-edited(t); }
+                            }
+                        }
+                        if root.setup-form-error != "": Text {
+                            text: root.setup-form-error;
+                            color: #f85149;
+                            horizontal-stretch: 1;
+                        }
+                        HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                text: "Save key";
+                                clicked => { root.setup-save-key(); }
+                            }
+                        }
+                    }
+
+                    // Step 2: pick a keyed account.
+                    Text {
+                        text: root.step1-label;
+                        horizontal-stretch: 1;
+                    }
+                    if root.step1-active: VerticalLayout {
+                        spacing: 6px;
+                        padding-left: 24px;
+
+                        FlexboxLayout {
+                            spacing: 6px;
+                            for account in root.keyed-accounts: Button {
+                                text: account.label;
+                                clicked => { root.setup-account-picked(account.id); }
+                            }
+                        }
+                    }
+
+                    // Step 3: pick a model.
+                    Text {
+                        text: root.step2-label;
+                        horizontal-stretch: 1;
+                    }
+                    if root.step2-active: VerticalLayout {
+                        spacing: 6px;
+                        padding-left: 24px;
+
+                        if root.models-loaded: VerticalLayout {
+                            spacing: 6px;
+                            LineEdit {
+                                placeholder-text: "filter models";
+                                text <=> root.setup-model-filter;
+                                edited(t) => { root.setup-model-filter-edited(t); }
+                            }
+                            ScrollView {
+                                height: min(model-chips.preferred-height, 220px);
+                                model-chips := FlexboxLayout {
+                                    spacing: 6px;
+                                    for model in root.shown-models: Button {
+                                        text: model;
+                                        clicked => { root.setup-model-picked(model); }
+                                    }
+                                }
+                            }
+                            if root.hidden-models-hint != "": Text {
+                                text: root.hidden-models-hint;
+                                color: #8b949e;
+                                font-size: 12px;
+                                horizontal-stretch: 1;
+                            }
+                        }
+                        if !root.models-loaded: HorizontalLayout {
+                            alignment: end;
+                            Button {
+                                text: "Load models";
+                                clicked => { root.setup-load-models(); }
+                            }
+                        }
+                    }
+
+                    // Footer: the hint and the way out share one row.
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Text {
+                            text: "Saving a key selects the account and loads its models for you.";
+                            color: #8b949e;
+                            font-size: 12px;
+                            horizontal-stretch: 1;
+                        }
+                        Button {
+                            text: "Later";
+                            clicked => { root.setup-close(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

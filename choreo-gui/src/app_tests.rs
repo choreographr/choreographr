@@ -1,5 +1,5 @@
-use super::*;
-use crate::client::{DaemonHandle, handle_shell_command};
+use crate::client::{DaemonHandle, apply_daemon_message, handle_shell_command};
+use crate::state::AppState;
 use choreo_client_core::{Command, dispatch_daemon_message};
 use choreo_proto::{
     ClientMessageType, DaemonMessage, DaemonMessageType, DisplayedImageRecord, ImageMetadata,

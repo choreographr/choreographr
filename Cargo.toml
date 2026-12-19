@@ -473,7 +473,6 @@ thiserror = "2"
 # feature, and cargo rejects `optional` on workspace.dependencies entries.
 # Each crate therefore declares `mimalloc = { version = "0.1", optional = true }`
 # inline.
-futures-channel = "0.3"
 futures-util = "0.3"
 serde = { version = "1", features = ["derive"] }
 choreo-ai-protocols = { path = "choreo-ai-protocols", version = "0.2" }

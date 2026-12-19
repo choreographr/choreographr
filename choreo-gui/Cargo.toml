@@ -19,12 +19,14 @@ publish = false
 # you want the GUI.
 
 # The cdylib exists solely for the Android gradle/dx scaffold, which loads the
-# crate as a `.so` via `System.loadLibrary` to drive the Dioxus Native app. It
-# is inert on desktop builds (nothing links against the dynamic target there).
-# iOS does NOT use this target: the Xcode scaffold (scripts/build-ios.sh) links
-# the static `lib` (rlib) target via a C bootstrap (ios/main.m) that calls the
-# `choreo_gui_ios_main` trampoline — so no `staticlib` crate-type is added
-# today; revisit only if the Xcode link needs one.
+# crate as a `.so` via `System.loadLibrary` to drive the Slint app (the
+# android-activity backend's `android_main` entry point lives in this crate's
+# `lib.rs`). It is inert on desktop builds (nothing links against the dynamic
+# target there). iOS does NOT use this target: the Xcode scaffold
+# (scripts/build-ios.sh) links the static `lib` (rlib) target via a C bootstrap
+# (ios/main.m) that calls the `choreo_gui_ios_main` trampoline — so no
+# `staticlib` crate-type is added today; revisit only if the Xcode link needs
+# one.
 [lib]
 crate-type = ["lib", "cdylib"]
 [[bin]]
@@ -36,25 +38,24 @@ base64.workspace = true
 clap.workspace = true
 # Wipe the pending unlock key (secret material) when a rejection discards it.
 zeroize.workspace = true
-# Dioxus 0.8 Native renderer (Blitz/wgpu) instead of the desktop/webview
-# renderer: it is ALSO the Android and iOS renderer, so one renderer serves
-# desktop and aarch64-linux-android alike — there is no webview (webkit2gtk,
-# etc.) anywhere in the dependency tree. The platform-agnostic `launch`
-# facade maps to dioxus_native under the `native` cfg, so no per-platform
-# entry code is needed. The GUI tracks the dioxus 0.8 line, which is a
-# pre-release today; dioxus-native 0.8 pins blitz-dom 0.3.0-beta.6, whose
-# `image` requirement is a caret so the workspace lock still resolves the newest
-# stable 0.25.x (see the `image` note in the root Cargo.toml). The GUI is not in
-# the release build and is `publish = false`, so a pre-release here cannot reach
-# a shipped artifact; bump to the 0.8.0 release when it ships.
-dioxus = { version = "0.8.0-alpha.4", features = ["native"] }
-futures-channel.workspace = true
-futures-util.workspace = true
-humfmt.workspace = true
+# Slint 1.19 with the Skia renderer serves desktop, Android and iOS from one
+# renderer stack — there is no webview (webkit2gtk, etc.) anywhere in the
+# dependency tree. `backend-winit` drives the desktop window and iOS's
+# UIApplicationMain-backed event loop; `backend-android-activity-06` is the
+# Android native-activity backend (`slint::android::init` in lib.rs's
+# `android_main`); Skia is the renderer those backends draw with. The binary
+# skia-binaries crate downloads prebuilt Skia libraries at build time.
+slint = { version = "1.19", default-features = false, features = [
+    "std",
+    "compat-1-18",
+    "backend-winit",
+    "backend-android-activity-06",
+    "renderer-skia",
+    "accessibility",
+] }
 choreo-client-core.workspace = true
 choreo-shared.workspace = true
 choreo-keystore.workspace = true
-choreo-markdown.workspace = true
 choreo-proto.workspace = true
 # GUI preference storage (src/settings.rs): serde for the settings struct,
 # toml for the gui-settings.toml file. Unconditional deps (the settings
@@ -65,27 +66,21 @@ toml.workspace = true
 tracing.workspace = true
 # The daemon-connection seam (choreo-client-core's `run_daemon_connection_with_mode`)
 # and the iOS tool bridge both speak crossbeam: the client channel that feeds the
-# connection writer and the boxed reply Sender that travels across the C ABI are
-# crossbeam channel ends, so the dependency is unconditional (it was previously
-# iOS-only, when only the bridge used it).
+# connection writer, the UI-event channel that wakes Slint's event loop, and the
+# boxed reply Sender that travels across the C ABI are all crossbeam channel
+# ends, so the dependency is unconditional (it was previously iOS-only, when only
+# the bridge used it).
 crossbeam-channel.workspace = true
+
+[build-dependencies]
+# Compiles `ui/app.slint` into the Rust module that `slint::include_modules!()`
+# includes in src/ui.rs.
+slint-build = "1.19"
 
 [dev-dependencies]
 tempfile.workspace = true
 # Pulls in the shared test-only config-root fixture from choreo-client-core.
 choreo-client-core = { workspace = true, features = ["test-support"] }
-
-# Android-only entry glue (see android_main in lib.rs): android-activity gives
-# us the `AndroidApp` argument type of the `android_main` symbol the native
-# runtime calls, and blitz-shell (dioxus-native's shell layer) exposes the
-# `set_android_app` slot its event-loop factory reads on Android. Versions
-# match the ones dioxus-native/winit already resolve to (blitz-shell 0.3.0-beta.6,
-# android-activity 0.6, native-activity flavor), so Cargo unifies them into a
-# single crate — the AndroidApp type identity must be shared for the slot to
-# accept the handle we pass.
-[target.'cfg(target_os = "android")'.dependencies]
-android-activity = { version = "0.6", features = ["native-activity"] }
-blitz-shell = "0.3.0-beta.6"
 
 # iOS-only: the embedded in-process daemon (choreo-daemon::embedded). Target-
 # gated so desktop and Android builds neither link nor compile-reach any of it

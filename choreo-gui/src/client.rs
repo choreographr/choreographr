@@ -8,8 +8,6 @@ use choreo_client_core::{
 use choreo_proto::{
     ClientMessage, ClientMessageType, DaemonMessage, DaemonMessageType, SessionEvent, socket_path,
 };
-use dioxus::prelude::*;
-use futures_channel::mpsc::UnboundedSender;
 use std::cell::RefCell;
 use std::rc::Rc;
 use zeroize::Zeroize;
@@ -17,15 +15,15 @@ use zeroize::Zeroize;
 /// The GUI's single outbound handle: the framed-message sender plus the
 /// pending-request table that allocates the per-connection request ids.
 ///
-/// A dioxus `Signal<Option<DaemonHandle>>` holds one of these; every send site
-/// clones the handle out of the signal and calls [`DaemonHandle::send`], which
-/// allocates the id and records the slot so the daemon's reply resolves it by
-/// id (see [`PendingReplies`]). The table is plain single-threaded state shared
-/// through an `Rc<RefCell<..>>` because the handle is cloned into several UI
-/// callbacks — all of which run on the one dioxus UI thread, so a `RefCell`
-/// (never a lock) is the right cell. This is the GUI's only id-allocation path:
-/// the connection writer forwards the already-framed [`ClientMessage`]
-/// unchanged.
+/// The UI's `Ui` struct holds one of these in `daemon: Option<DaemonHandle>`;
+/// every send site clones the handle out and calls [`DaemonHandle::send`],
+/// which allocates the id and records the slot so the daemon's reply resolves
+/// it by id (see [`PendingReplies`]). The table is plain single-threaded state
+/// shared through an `Rc<RefCell<..>>` because the handle is cloned into
+/// several Slint callbacks — all of which run on the one UI thread, so a
+/// `RefCell` (never a lock) is the right cell. This is the GUI's only
+/// id-allocation path: the connection writer forwards the already-framed
+/// [`ClientMessage`] unchanged.
 #[derive(Clone)]
 pub(crate) struct DaemonHandle {
     tx: crossbeam_channel::Sender<ClientMessage>,
@@ -61,31 +59,35 @@ impl DaemonHandle {
 pub(crate) fn run_client(
     mode: ConnectionMode,
     client_rx: crossbeam_channel::Receiver<ClientMessage>,
-    ui_tx: UnboundedSender<UiEvent>,
+    ui_tx: crossbeam_channel::Sender<UiEvent>,
 ) -> Result<(), ClientError> {
     let result = run_daemon_connection_with_mode(
         mode,
         |message| {
-            if let Err(e) = ui_tx.unbounded_send(UiEvent::Daemon(message)) {
+            if let Err(e) = ui_tx.send(UiEvent::Daemon(message)) {
                 tracing::error!("failed to send Daemon UI event: {e}");
             }
+            // Wake the Slint event loop so the queued event is drained on the
+            // UI thread (the reader thread itself blocks in the transport).
+            crate::ui::wake_ui();
         },
         client_rx,
         None,
     );
-    if result.is_ok()
-        && let Err(e) = ui_tx.unbounded_send(UiEvent::ReaderClosed)
-    {
-        tracing::warn!("failed to send ReaderClosed UI event: {e}");
+    if result.is_ok() {
+        if let Err(e) = ui_tx.send(UiEvent::ReaderClosed) {
+            tracing::warn!("failed to send ReaderClosed UI event: {e}");
+        }
+        crate::ui::wake_ui();
     }
     result
 }
 
-pub(crate) fn submit_input(state: &mut Signal<AppState>, daemon_tx: Option<DaemonHandle>) {
-    let line = state.read().input.trim().to_string();
-    state.write().input.clear();
+pub(crate) fn submit_input(state: &mut AppState, daemon_tx: Option<DaemonHandle>) {
+    let line = state.input.trim().to_string();
+    state.input.clear();
     let command = parse_input_line(&line);
-    handle_shell_command(&mut state.write(), daemon_tx, command);
+    handle_shell_command(state, daemon_tx, command);
 }
 
 /// The address string used to key per-daemon unlock keys in `known_servers`:
@@ -228,8 +230,8 @@ pub(crate) fn handle_shell_command(
         },
         // TODO(task 3): the unified command model's local-UI variants
         // (open session manager / accounts / model picker, reasoning
-        // cycle/list, quit) are not yet wired into the GUI event loop; a
-        // later task hooks them into the corresponding Dioxus surfaces.
+        // cycle/list, quit) are not yet wired into the GUI; a later task
+        // hooks them into the corresponding Slint surfaces in `ui.rs`.
         Command::OpenSessions
         | Command::OpenAccounts
         | Command::OpenModelSelector
@@ -441,7 +443,7 @@ pub(crate) fn apply_daemon_message(
         // Authoritative keystore status push. The GUI does not subscribe to
         // the all-activity bus, so this normally only reaches it if it ever
         // opts in; it is handled here for correctness and forward-compat. The
-        // GUI's connect-time bootstrap (hooks.rs) drives the bind today.
+        // GUI's connect-time bootstrap (`ui::run`) drives the bind today.
         DaemonMessageType::Keystore { state: ks } => match ks {
             choreo_proto::KeystoreState::Unbound => {
                 if !state.keystore_auto_bind.attempted() {

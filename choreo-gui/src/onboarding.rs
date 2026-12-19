@@ -19,9 +19,9 @@
 //! for the session, and its `SessionAccountSet` fetches the model list, so a
 //! new user goes from pasting a key to picking a model without another click.
 //!
-//! Rendering lives in `components.rs` (`SetupDialog`); everything here is
-//! plain state plus sends through the [`DaemonHandle`], so it is unit-tested
-//! without a daemon or a renderer.
+//! Rendering lives in `ui/app.slint` (the `MainWindow` component) driven by
+//! `src/ui.rs`; everything here is plain state plus sends through the
+//! [`DaemonHandle`], so it is unit-tested without a daemon or a renderer.
 
 use crate::client::DaemonHandle;
 use crate::state::AppState;

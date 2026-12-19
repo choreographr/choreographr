@@ -1,21 +1,23 @@
 //! Desktop, Android and iOS client for the Choreographr daemon.
 //!
-//! `choreo-gui` renders the chat client with Dioxus components on the Dioxus
-//! Native (Blitz/wgpu) renderer — one renderer for desktop, Android and iOS,
-//! with no webview anywhere. It connects to the daemon over a Unix socket or
-//! Noise-IK-encrypted TCP; on iOS the daemon instead runs in-process (the
-//! embedded-daemon wiring in this module's `embedded_connection_mode`).
+//! `choreo-gui` renders the chat client with Slint on its Skia renderer — one
+//! renderer for desktop, Android and iOS, with no webview anywhere. The view
+//! is defined in `ui/app.slint` (compiled by `build.rs` and included through
+//! `slint::include_modules!()`), and the Rust side in `src/ui.rs` drives it
+//! from the plain `AppState`: Slint callbacks mutate the state and a
+//! `thread_local!`-held UI context drains daemon events scheduled by
+//! `slint::invoke_from_event_loop`. It connects to the daemon over a Unix
+//! socket or Noise-IK-encrypted TCP; on iOS the daemon instead runs in-process
+//! (the embedded-daemon wiring in this module's `embedded_connection_mode`).
 //!
 //! The crate's binary (`src/bin/choreo-gui.rs`) is a thin wrapper around
-//! [`main`], which resolves the connection mode and launches the Dioxus app.
+//! [`main`], which resolves the connection mode and launches the Slint app.
 
 mod client;
-mod components;
-mod hooks;
 mod onboarding;
-mod render;
 mod settings;
 mod state;
+mod ui;
 // iOS-only bridge to the Swift host (ios/IosToolHost.swift) implementing
 // choreo_daemon::tools::ios_bridge::IosToolBridge. Gated on target_os =
 // "ios" because that is also the cfg under which choreo-gui depends on
@@ -26,17 +28,11 @@ mod state;
 #[cfg(target_os = "ios")]
 pub mod ios_bridge;
 
-use crate::client::apply_daemon_message;
-use crate::components::{Composer, HistoryList, SetupDialog, Toolbar};
-use crate::hooks::use_daemon_connection;
-use crate::state::{AppState, UiEvent};
 use choreo_client_core::{ConnectionMode, parse_pubkey_base64};
 use choreo_proto::socket_path;
 use choreo_shared::clap_styles;
 use choreo_shared::logging::{ConsoleSink, LogOptions, Verbosity};
 use clap::Parser;
-use dioxus::prelude::*;
-use futures_util::StreamExt as _;
 use std::sync::OnceLock;
 
 /// Global connection mode, set once at startup from CLI args.
@@ -75,7 +71,7 @@ const IOS_DEFAULT_TCP_ADDR: &str = "127.0.0.1:9443";
 
 /// The kept-alive embedded daemon (iOS only).
 ///
-/// Why a process-lifetime static and not a Drop'd owner: the Dioxus Native
+/// Why a process-lifetime static and not a Drop'd owner: the Slint/winit
 /// lifecycle has no daemon-shutdown hook — the event loop runs until the
 /// process dies, so there is no natural point to call
 /// `choreo_daemon::EmbeddedDaemon::shutdown` (which consumes `self`) and no
@@ -351,61 +347,61 @@ pub fn main() {
         default_connection_mode()
     };
 
-    // Store mode globally so the App component can read it.
+    // Store mode globally so the UI layer can read it.
     let _ = CONNECTION_MODE.set(mode);
 
-    // Platform-agnostic launch facade: under the `native` feature the macro
-    // cfg routes this to the Dioxus Native (Blitz) renderer, which serves
-    // desktop, Android and iOS — no desktop()/mobile() branching anywhere.
-    dioxus::launch(App);
+    // Build the Slint window, connect to the daemon and run the event loop.
+    // `ui::run` logs and returns on a window-creation or event-loop failure —
+    // there is no crash surface here.
+    ui::run();
 }
 
 // ── Android entry glue ────────────────────────────────────────────────────────
 //
 // WHY THIS EXISTS: the Android runtime starts a native-activity app at the C
 // symbol `android_main` (android-activity's native_app_glue C shim calls it
-// from `rust_glue_entry`); nothing in the dioxus-native/blitz dependency tree
-// defines it for us. The `native` cfg's `dioxus::launch` → `dioxus_native::
-// launch_cfg` path handles the rest of the Android wiring itself: blitz-shell's
-// `create_default_event_loop` fetches the JVM `AndroidApp` handle from a global
-// slot and feeds it to winit via `EventLoopBuilderExtAndroid::with_android_app`,
-// so the ONLY missing piece is this no_mangle trampoline: stash the `AndroidApp`
-// in blitz-shell's slot, then run the exact same `main()` the desktop binary
-// uses (the `native` renderer serves desktop and Android with one code path —
-// there is deliberately no mobile/webview entry here). On Android the process
-// is started with no meaningful argv, and every clap arg is optional, so
-// `Cli::parse()` resolves to the Unix-socket default connection mode.
+// from `rust_glue_entry`); Slint's android-activity backend does not define it
+// for us. `slint::android::init` installs the Android platform (the
+// `AndroidApp` handle the winit event loop needs) into Slint's platform slot,
+// and then the exact same `main()` the desktop binary uses runs. On Android
+// the process is started with no meaningful argv, and every clap arg is
+// optional, so `Cli::parse()` resolves to the Unix-socket default connection
+// mode.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)] // edition 2024: no_mangle is an unsafe attribute
-fn android_main(app: android_activity::AndroidApp) {
-    blitz_shell::set_android_app(app);
+fn android_main(app: slint::android::AndroidApp) {
+    // Logging is not initialised yet (that happens inside `main()` after
+    // argument parsing), so report a platform-init failure to stderr and bail.
+    if let Err(error) = slint::android::init(app) {
+        eprintln!("failed to initialise the Slint Android backend: {error}");
+        return;
+    }
     main();
 }
 
 // ── iOS entry glue ───────────────────────────────────────────────────────────
 //
 // WHY THIS EXISTS: unlike Android, iOS does not call a C symbol directly —
-// winit 0.30's iOS backend owns the UIKit launch: its `EventLoop::run_app`
-// calls UIApplicationMain itself (with None for both the application class
-// and the delegate, so no ObjC bootstrap delegate is needed) and asserts
-// that UIApplication::sharedApplication is still nil when it does. The host
-// bootstrap (ios/main.m) therefore just calls this trampoline from main();
-// it must NEVER call UIApplicationMain first, or the assert below fires and
-// the app dies at launch. This trampoline is the crate-side half of that
-// contract: a C-callable no_mangle entry that runs the exact same `main()`
-// the desktop and Android builds use (the `native` renderer serves desktop,
-// Android and iOS with one code path — there is deliberately no
-// per-platform UI entry here). The connection story differs: the iOS
-// sandbox has no usable Unix-socket daemon path, so `main()` resolves to the
-// embedded in-process daemon (see `embedded_connection_mode`), degrading to
-// TcpPinned on construction failure — without any branching beyond the cfg
-// in `default_connection_mode`.
+// winit's iOS backend owns the UIKit launch: its `EventLoop::run_app` calls
+// UIApplicationMain itself (with None for both the application class and the
+// delegate, so no ObjC bootstrap delegate is needed) and asserts that
+// UIApplication::sharedApplication is still nil when it does. The host
+// bootstrap (ios/main.m) therefore just calls this trampoline from main(); it
+// must NEVER call UIApplicationMain first, or the assert fires and the app
+// dies at launch. This trampoline is the crate-side half of that contract: a
+// C-callable no_mangle entry that runs the exact same `main()` the desktop and
+// Android builds use (the Skia-over-winit backend serves desktop, Android and
+// iOS with one code path — there is deliberately no per-platform UI entry
+// here). The connection story differs: the iOS sandbox has no usable
+// Unix-socket daemon path, so `main()` resolves to the embedded in-process
+// daemon (see `embedded_connection_mode`), degrading to TcpPinned on
+// construction failure — without any branching beyond the cfg in
+// `default_connection_mode`.
 //
 // The event loop is constructed on the main thread (main.m calls us from
-// main(), satisfying winit's MainThreadMarker requirement), and blitz-shell
-// creates the app's window from ApplicationHandler::resumed — the point
-// winit's docs require window creation to happen at, after UIApplicationMain
-// has done the UIKit init all UI code needs (rust-windowing/winit#1705).
+// main(), satisfying winit's MainThreadMarker requirement), and Slint creates
+// the app's window once the run loop starts — after UIApplicationMain has done
+// the UIKit init all UI code needs (rust-windowing/winit#1705).
 /// C-callable iOS entry point, invoked from the host bootstrap (`ios/main.m`).
 ///
 /// It runs the exact same [`main`] the desktop and Android builds use; winit's
@@ -416,101 +412,6 @@ fn android_main(app: android_activity::AndroidApp) {
 pub extern "C" fn choreo_gui_ios_main() {
     main();
 }
-
-#[component]
-fn App() -> Element {
-    let (daemon_tx, mut events_rx) = use_daemon_connection();
-    let mut state = use_signal(|| {
-        let display_path = match CONNECTION_MODE.get() {
-            Some(ConnectionMode::UnixSocket(path)) => path.clone(),
-            Some(ConnectionMode::Tcp { addr, .. }) => addr.clone(),
-            // Pinned mode also dials an address — display it exactly like
-            // the explicit-key Tcp variant (the pin itself is not secret).
-            Some(ConnectionMode::TcpPinned(addr)) => addr.clone(),
-            // In-process (embedded daemon, iOS): no dial address; show the
-            // stable user-visible label for the local trust domain (see
-            // client.rs's `connection_addr`, which keys the keystore under
-            // the distinct "embedded" string so an embedded daemon can never
-            // collide with a real unix daemon's binding under socket_path()).
-            Some(ConnectionMode::InProcess { .. }) => "embedded daemon".to_string(),
-            None => socket_path(),
-        };
-        AppState::new(&display_path)
-    });
-
-    // Fetch the account list for the setup popup once the connection is
-    // up. `use_daemon_connection`'s hook has already run, so the handle is
-    // set; the request is quiet (its reply feeds the popup, not the history).
-    use_hook(move || {
-        if let Some(handle) = daemon_tx.read().clone() {
-            onboarding::request_accounts(&mut state.write(), &handle);
-        }
-    });
-
-    let tx = daemon_tx.read().clone();
-
-    use_future({
-        let tx = tx.clone();
-        move || {
-            let tx = tx.clone();
-            async move {
-                loop {
-                    let event = {
-                        let mut guard = events_rx.write();
-                        match guard.as_mut() {
-                            Some(rx) => rx.next().await,
-                            None => break,
-                        }
-                    };
-
-                    let Some(event) = event else {
-                        break;
-                    };
-
-                    match event {
-                        UiEvent::Daemon(message) => {
-                            // The message is fully applied (state + any reply
-                            // send); no failure channel since the apply path
-                            // cannot fail.
-                            {
-                                let mut app_state = state.write();
-                                apply_daemon_message(&mut app_state, message, tx.clone());
-                            };
-                        }
-                        UiEvent::ReaderClosed => {
-                            state
-                                .write()
-                                .status_texts
-                                .push("daemon connection closed".to_string());
-                        }
-                        UiEvent::ReaderFailed(error) => {
-                            state
-                                .write()
-                                .status_texts
-                                .push(format!("[client] connection error: {error}"));
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    rsx! {
-        // Blitz turns the document title into the native window title, which
-        // otherwise falls back to the framework's "Dioxus App" placeholder.
-        document::Title { "Choreographr" }
-        document::Style { {APP_CSS} }
-        div { class: "app-shell",
-            Toolbar { state, tx: daemon_tx }
-            HistoryList { state }
-            Composer { state, tx: daemon_tx }
-            // Last, so it paints over the rest of the shell.
-            SetupDialog { state, tx: daemon_tx }
-        }
-    }
-}
-
-const APP_CSS: &str = include_str!("style.css");
 
 #[cfg(test)]
 mod cli_tests {

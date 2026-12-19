@@ -51,9 +51,9 @@ impl AppState {
             pending_unlock_key: None,
             // No bind sent yet on this connection (see the field docs). The
             // latch lives for the whole `AppState` — it is constructed once
-            // in the root component's `use_signal` (per process, i.e. per
-            // daemon connection) and is not rebuilt if the reader thread
-            // fails; re-connecting means relaunching with fresh state.
+            // when the UI starts (per process, i.e. per daemon connection) and
+            // is not rebuilt if the reader thread fails; re-connecting means
+            // relaunching with fresh state.
             keystore_auto_bind: KeystoreAutoBind::new(),
             setup: SetupState::default(),
         }
