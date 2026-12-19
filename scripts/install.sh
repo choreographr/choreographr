@@ -64,15 +64,17 @@ for arg in "$@"; do
     esac
 done
 
-# Platform detection — match the shipped tarballs. Both Linux tarballs are
-# fully static musl builds (see scripts/release.sh), so each runs on any host
-# of its arch regardless of the host's glibc version: x86_64 and aarch64.
+# Platform detection — match the shipped tarballs. Both Linux tarballs are glibc
+# builds pinned to a 2.28 floor (see scripts/release.sh): glibc is
+# forward-compatible, so each runs on any host with GNU libc >= 2.28 of its
+# arch: x86_64 and aarch64. Musl-based systems (e.g. Alpine) are not supported
+# by the prebuilt tarballs.
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 # FreeBSD reports ARCH=amd64, not x86_64 — match that spelling.
 case "${OS}-${ARCH}" in
-    Linux-x86_64) ASSET="choreographr-${VERSION}-x86_64-unknown-linux-musl.tar.gz" ;;
-    Linux-aarch64) ASSET="choreographr-${VERSION}-aarch64-unknown-linux-musl.tar.gz" ;;
+    Linux-x86_64) ASSET="choreographr-${VERSION}-x86_64-unknown-linux-gnu.tar.gz" ;;
+    Linux-aarch64) ASSET="choreographr-${VERSION}-aarch64-unknown-linux-gnu.tar.gz" ;;
     Darwin-arm64) ASSET="choreographr-${VERSION}-aarch64-apple-darwin.tar.gz" ;;
     Darwin-x86_64) ASSET="choreographr-${VERSION}-x86_64-apple-darwin.tar.gz" ;;
     FreeBSD-amd64) ASSET="choreographr-${VERSION}-x86_64-unknown-freebsd.tar.gz" ;;
@@ -127,6 +129,47 @@ if [ "$UNINSTALL" -eq 1 ]; then
     esac
     echo "==> uninstall complete" >&2
     exit 0
+fi
+
+# Pre-download glibc gate for Linux: the tarballs are built against glibc 2.28
+# (the oldest glibc in a still-maintained distro, the RHEL 8 family), and glibc
+# is forward-compatible. A host without GNU libc (musl systems such as Alpine
+# have no `getconf GNU_LIBC_VERSION` output) or with an older glibc cannot run
+# the prebuilt tarball — fail clearly instead of letting the dynamic loader fail
+# at exec time. POSIX sh only: no arrays or [[ ]], compare major/minor
+# numerically.
+if [ "$OS" = "Linux" ]; then
+    LIBC_RAW="$(getconf GNU_LIBC_VERSION 2>/dev/null || true)"
+    case "$LIBC_RAW" in
+        "glibc "*)
+            LIBC_VER="${LIBC_RAW#glibc }"
+            ;;
+        *)
+            echo "$0: error: this Linux build requires GNU libc >= 2.28 (glibc); musl-based systems are not supported" >&2
+            exit 1
+            ;;
+    esac
+    libc_major="${LIBC_VER%%.*}"
+    case "$LIBC_VER" in
+        *.*) ;;
+        *)
+            echo "$0: error: could not parse GNU libc version from: $LIBC_RAW" >&2
+            exit 1
+            ;;
+    esac
+    libc_rest="${LIBC_VER#*.}"
+    # Strip anything past the minor number (e.g. "36" from "36" or "36.1").
+    libc_minor="${libc_rest%%[!0-9]*}"
+    case "${libc_major}:${libc_minor}" in
+        :*|*:|*[!0-9:]*)
+            echo "$0: error: could not parse GNU libc version from: $LIBC_RAW" >&2
+            exit 1
+            ;;
+    esac
+    if [ "$libc_major" -lt 2 ] || { [ "$libc_major" -eq 2 ] && [ "$libc_minor" -lt 28 ]; }; then
+        echo "$0: error: GNU libc $LIBC_VER is too old — this build requires glibc >= 2.28" >&2
+        exit 1
+    fi
 fi
 
 echo "==> downloading ${ASSET} from ${BASE}/" >&2

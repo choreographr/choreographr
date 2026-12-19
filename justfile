@@ -605,12 +605,12 @@ run crate args="": _require-zig
 VERSION := `sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1`
 
 # Host release target — the same target set scripts/release.sh and
-# scripts/install.sh hardcode (Linux x86_64 + arm64 — both static musl — plus
-# both darwin triples, which release.sh builds in one pass on a Darwin-arm64
-# host; plus FreeBSD x86_64, which builds natively on a FreeBSD-amd64 host;
-# smoke-test defaults to the host triple's tarball). Note FreeBSD's `uname -m`
-# is `amd64`, not `x86_64`.
-TARGET := `case "$(uname -s)-$(uname -m)" in Linux-x86_64) echo x86_64-unknown-linux-musl ;; Linux-aarch64) echo aarch64-unknown-linux-musl ;; FreeBSD-amd64) echo x86_64-unknown-freebsd ;; Darwin-arm64) echo aarch64-apple-darwin ;; *) echo unsupported ;; esac`
+# scripts/install.sh hardcode (Linux x86_64 + arm64 — both glibc 2.28+ builds —
+# plus both darwin triples, which release.sh builds in one pass on a
+# Darwin-arm64 host; plus FreeBSD x86_64, which builds natively on a
+# FreeBSD-amd64 host; smoke-test defaults to the host triple's tarball). Note
+# FreeBSD's `uname -m` is `amd64`, not `x86_64`.
+TARGET := `case "$(uname -s)-$(uname -m)" in Linux-x86_64) echo x86_64-unknown-linux-gnu ;; Linux-aarch64) echo aarch64-unknown-linux-gnu ;; FreeBSD-amd64) echo x86_64-unknown-freebsd ;; Darwin-arm64) echo aarch64-apple-darwin ;; *) echo unsupported ;; esac`
 
 # The tarball `just release` produces — used as the default for
 # `just smoke-test` (built by concatenation: just does not recursively
@@ -648,11 +648,13 @@ release-tap args="":
 smoke-test tarball="":
     ./scripts/smoke-test.sh "{{ if tarball == "" { release-tarball } else { tarball } }}"
 
-# Build the fat .deb from existing target/dist artifacts (Linux only)
+# Build the fat .deb from existing glibc release artifacts (bindir defaults
+# to target/dist; Linux only)
 package-deb:
     ./scripts/build-deb.sh
 
-# Build the fat .rpm from existing target/dist artifacts (Linux only)
+# Build the fat .rpm from existing glibc release artifacts (bindir defaults
+# to target/dist; Linux only)
 package-rpm:
     ./scripts/build-rpm.sh
 

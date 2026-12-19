@@ -3,13 +3,13 @@
 # proves the socket listener actually comes up, hermetically.
 #
 #   Usage: daemon-smoke.sh <archive>
-#     e.g. daemon-smoke.sh dist/choreographr-0.1.0-x86_64-unknown-linux-musl.tar.gz
+#     e.g. daemon-smoke.sh dist/choreographr-0.1.0-x86_64-unknown-linux-gnu.tar.gz
 #          daemon-smoke.sh dist/choreographr-0.1.0-x86_64-pc-windows-msvc.zip
 #
 # Why this exists on top of smoke-test.sh: that script only exercises
-# --version/--help (clap paths that never touch the daemon). A musl/MSVC/darwin
-# build can pass all of that and still die at startup — bad static-linking of
-# the keypair/DB paths, an env-dependent dirs::config_dir() resolution, a
+# --version/--help (clap paths that never touch the daemon). A glibc/MSVC/darwin
+# build can pass all of that and still die at startup — bad linking of the
+# keypair/DB paths, an env-dependent dirs::config_dir() resolution, a
 # missing syscall in the release profile. This script catches exactly that by
 # running the daemon the way a user would, with every piece of mutable state
 # redirected into a scratch dir:
@@ -61,7 +61,7 @@ set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
     echo "usage: $0 <archive>" >&2
-    echo "  e.g. $0 dist/choreographr-0.1.0-x86_64-unknown-linux-musl.tar.gz" >&2
+    echo "  e.g. $0 dist/choreographr-0.1.0-x86_64-unknown-linux-gnu.tar.gz" >&2
     echo "       $0 dist/choreographr-0.1.0-x86_64-pc-windows-msvc.zip" >&2
     exit 1
 fi

@@ -2,9 +2,9 @@
 # binaries plus the systemd user unit.
 #
 # Staging assumption (why): nothing is compiled here. The binaries are prebuilt
-# dist-profile artifacts (target/dist/, from the release pipeline or
-# `cargo build --profile dist --workspace`)
-# and scripts/build-rpm.sh stages them — together with
+# dist-profile artifacts (the glibc 2.28 build at target/<TARGET>/dist from the
+# release pipeline, or `target/dist` from a standalone build) and
+# scripts/build-rpm.sh stages them — together with
 # packaging/choreographr.service — into a staging root, then invokes:
 #     rpmbuild -bb --buildroot <staging> --define __os_install_post <nil> \
 #       packaging/rpm/choreographr.spec
@@ -38,6 +38,9 @@ Summary:        Agentic coding assistant — daemon, TUI, and bridges
 License:        Apache-2.0
 URL:            https://choreographr.com
 BuildArch:      %{pkg_arch}
+# The shipped binaries are dynamically linked against glibc 2.28 (the release
+# tarball's floor), mirroring the .deb's `Depends: libc6 (>= 2.28)`.
+Requires:       glibc >= 2.28
 
 %description
 Choreographr is an agentic coding assistant: a local daemon (choreographr)

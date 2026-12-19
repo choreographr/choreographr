@@ -5,7 +5,10 @@
 #   *.tar.gz  — scripts/release.sh's release tarball: extracts it, checks the
 #               shipped binaries are present and executable, verifies each
 #               binary's `--version` reports the release version, and confirms
-#               each binary's `--help` exits 0.
+#               each binary's `--help` exits 0. For the Linux glibc tarballs
+#               (`*-linux-gnu.tar.gz`) it also verifies each binary is
+#               dynamically linked against libc.so.6 and that its highest
+#               required GLIBC symbol version is at or below the 2.28 floor.
 #   *.deb     — scripts/build-deb-termux.sh's Termux package: STRUCTURAL
 #               validation only IN THIS SCRIPT (control fields, file list,
 #               exec bits) — there is no Termux on the host, so the Android
@@ -26,7 +29,7 @@ set -euo pipefail
 
 if [ "$#" -ne 1 ]; then
     echo "usage: $0 <release-artifact>" >&2
-    echo "  e.g. $0 dist/choreographr-0.1.0-x86_64-unknown-linux-musl.tar.gz" >&2
+    echo "  e.g. $0 dist/choreographr-0.1.0-x86_64-unknown-linux-gnu.tar.gz" >&2
     echo "       $0 dist/choreographr-termux_0.1.0_aarch64.deb" >&2
     exit 1
 fi
@@ -38,6 +41,8 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # assertion meaningful if the script is run outside the repo checkout.
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 VERSION="${VERSION:-0.1.0}"
+# The glibc floor the Linux tarballs are pinned to (scripts/release.sh).
+GLIBC_FLOOR="2.28"
 
 BINARIES=(choreographr choreo-tui)
 FAIL=0
@@ -144,6 +149,45 @@ for b in "${BINARIES[@]}"; do
         FAIL=1
     fi
 done
+
+# Linux glibc tarballs only: verify the binaries are dynamically linked against
+# libc.so.6 and require no GLIBC symbol newer than the floor. macOS/FreeBSD
+# tarballs carry their own libc and are untouched.
+case "$TARBALL" in
+    *-linux-gnu.tar.gz)
+        echo "==> checking the glibc floor and dynamic linkage (Linux binaries)"
+        if ! command -v readelf >/dev/null 2>&1; then
+            echo "  FAIL: readelf not found — needed to inspect the glibc binaries (install binutils)" >&2
+            FAIL=1
+        else
+            for b in "${BINARIES[@]}"; do
+                # A missing binary already failed above; skip it here.
+                [ -x "$TMP/$b" ] || continue
+                NEEDED="$(readelf -d "$TMP/$b" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p')"
+                if [ -z "$NEEDED" ]; then
+                    echo "  FAIL: $b has no NEEDED entries (expected a dynamically linked glibc binary)" >&2
+                    FAIL=1
+                elif ! printf '%s\n' "$NEEDED" | grep -qx 'libc.so.6'; then
+                    echo "  FAIL: $b is not linked against libc.so.6 (NEEDED: $(printf '%s' "$NEEDED" | tr '\n' ' '))" >&2
+                    FAIL=1
+                else
+                    echo "  ok: $b is dynamically linked (libc.so.6)"
+                fi
+                MAX_GLIBC="$(readelf -W --version-info --dyn-syms "$TMP/$b" 2>/dev/null \
+                    | sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\).*/\1/p' | sort -V | tail -n1)"
+                if [ -z "$MAX_GLIBC" ]; then
+                    echo "  FAIL: $b requires no GLIBC symbol versions (expected glibc <= $GLIBC_FLOOR)" >&2
+                    FAIL=1
+                elif [ "$(printf '%s\n%s\n' "$MAX_GLIBC" "$GLIBC_FLOOR" | sort -V | tail -n1)" != "$GLIBC_FLOOR" ]; then
+                    echo "  FAIL: $b requires GLIBC_$MAX_GLIBC (above the $GLIBC_FLOOR floor)" >&2
+                    FAIL=1
+                else
+                    echo "  ok: $b highest required GLIBC symbol is $MAX_GLIBC (<= $GLIBC_FLOOR)"
+                fi
+            done
+        fi
+        ;;
+esac
 
 echo "==> --version must report $VERSION (all shipped binaries)"
 for b in "${BINARIES[@]}"; do

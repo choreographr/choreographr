@@ -8,7 +8,7 @@
 # — left as a future option for now.
 #
 # Bump procedure: bump pkgver, reset pkgrel to 1, update the source URL and
-# sha256sums (the musl tarball's digest from the release's SHA256SUMS), then
+# sha256sums (the tarball's digest from the release's SHA256SUMS), then
 # regenerate packaging/aur/.SRCINFO with: makepkg --printsrcinfo > .SRCINFO
 
 pkgname=choreographr-bin
@@ -21,15 +21,17 @@ pkgdesc="Agentic coding assistant — daemon, TUI, and bridges"
 arch=('x86_64' 'aarch64')
 url="https://choreographr.com"
 license=('Apache-2.0')
-# Empty depends: the release binaries are static — no runtime dependencies.
+# glibc is part of Arch's base system and satisfies this, so no explicit
+# depends entry is needed. The release binaries are dynamically linked against
+# glibc pinned to a 2.28 floor plus libgcc_s.
 depends=()
-# The Linux release tarballs are the fully static musl builds (see
-# scripts/release.sh): one artifact per arch serves general Linux AND the AUR
-# -bin package.
-source_x86_64=("https://github.com/choreographr/choreographr/releases/download/v0.2.1/choreographr-0.2.1-x86_64-unknown-linux-musl.tar.gz")
-source_aarch64=("https://github.com/choreographr/choreographr/releases/download/v0.2.1/choreographr-0.2.1-aarch64-unknown-linux-musl.tar.gz")
+# The Linux release tarballs are glibc builds pinned to a 2.28 floor (see
+# scripts/release.sh): glibc is forward-compatible, so one artifact per arch
+# serves general Linux (glibc >= 2.28) AND the AUR -bin package.
+source_x86_64=("https://github.com/choreographr/choreographr/releases/download/v0.2.1/choreographr-0.2.1-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("https://github.com/choreographr/choreographr/releases/download/v0.2.1/choreographr-0.2.1-aarch64-unknown-linux-gnu.tar.gz")
 # The digests of the exact release tarballs, from the release's SHA256SUMS
-# (choreographr-<V>-<arch>-unknown-linux-musl.tar.gz). Update with pkgver.
+# (choreographr-<V>-<arch>-unknown-linux-gnu.tar.gz). Update with pkgver.
 # NOTE: the aarch64 digest is a placeholder (all-zero) until the arm64 tarball
 # ships in a release; fill it from that release's SHA256SUMS alongside pkgver.
 sha256sums_x86_64=('0d0c96e0cdf9e24063ebf3743ea520ee9e673657e90e6d0f4b191b0bf4a55e93')

@@ -2,10 +2,16 @@
 # build-deb.sh — builds the single "fat" .deb containing the release
 # binaries plus the systemd user unit.
 #
+# Usage: build-deb.sh [bindir]
+#   bindir defaults to $REPO_ROOT/target/dist. scripts/release.sh passes the
+#   glibc-2.28 build's artifact dir (target/<TARGET>/dist) so the .deb carries
+#   the same binaries and glibc floor as the Linux tarball.
+#
 # Prerequisites:
-#   - dist-profile artifacts in target/dist/ — produced by scripts/release.sh
-#     or `./scripts/build-stable.sh build --locked --profile dist --workspace`
-#     (binaries: choreographr choreo-tui)
+#   - dist-profile artifacts in the bindir — produced by scripts/release.sh
+#     (glibc 2.28 build at target/<TARGET>/dist) or, for the standalone
+#     default, `./scripts/build-stable.sh zigbuild --profile dist ...` staging
+#     into target/dist (binaries: choreographr choreo-tui)
 #   - packaging/choreographr.service
 #   - dpkg-deb (install on Arch with: pacman -S dpkg)
 #
@@ -13,6 +19,11 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "$#" -gt 1 ]; then
+    echo "usage: $0 [bindir]" >&2
+    exit 1
+fi
+BINDIR="${1:-$REPO_ROOT/target/dist}"
 # Single source of truth for the version: the workspace manifest.
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 [ -n "$VERSION" ] || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
@@ -40,8 +51,8 @@ command -v dpkg-deb >/dev/null 2>&1 || {
 
 # Fail fast on missing inputs so we never ship a half-built package.
 for b in "${BINARIES[@]}"; do
-    [ -x "$REPO_ROOT/target/dist/$b" ] || {
-        echo "error: missing $REPO_ROOT/target/dist/$b — run the release pipeline first (scripts/release.sh) or: ./scripts/build-stable.sh build --locked --profile dist --workspace" >&2
+    [ -x "$BINDIR/$b" ] || {
+        echo "error: missing $BINDIR/$b — run the release pipeline first (scripts/release.sh) or build the glibc artifacts into that directory" >&2
         exit 1
     }
 done
@@ -55,19 +66,20 @@ STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/systemd/user" "$STAGE/DEBIAN"
 for b in "${BINARIES[@]}"; do
-    install -m 0755 "$REPO_ROOT/target/dist/$b" "$STAGE/usr/bin/$b"
+    install -m 0755 "$BINDIR/$b" "$STAGE/usr/bin/$b"
 done
 install -m 0644 "$REPO_ROOT/packaging/choreographr.service" \
     "$STAGE/usr/lib/systemd/user/choreographr.service"
 
-# Minimal control file: empty Depends (static binaries), no postinst — the
+# The binaries are dynamically linked against glibc 2.28 (the release tarball's
+# floor) and libgcc_s, so declare those runtime dependencies. No postinst — the
 # user starts the daemon themselves (installed, never auto-enabled policy).
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: choreographr
 Version: $VERSION
 Architecture: $DEB_ARCH
 Maintainer: Choreographr Maintainers <maintainers@choreographr.com>
-Depends:
+Depends: libc6 (>= 2.28), libgcc-s1
 Section: utils
 Priority: optional
 Description: Agentic coding assistant — daemon, TUI, and bridges

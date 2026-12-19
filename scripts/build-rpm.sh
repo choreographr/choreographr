@@ -2,9 +2,15 @@
 # build-rpm.sh — builds the single "fat" .rpm containing the release
 # binaries plus the systemd user unit.
 #
+# Usage: build-rpm.sh [bindir]
+#   bindir defaults to $REPO_ROOT/target/dist. scripts/release.sh passes the
+#   glibc-2.28 build's artifact dir (target/<TARGET>/dist) so the .rpm carries
+#   the same binaries and glibc floor as the Linux tarball.
+#
 # Prerequisites:
-#   - dist-profile artifacts in target/dist/ — produced by scripts/release.sh
-#     or `./scripts/build-stable.sh build --locked --profile dist --workspace`
+#   - dist-profile artifacts in the bindir — produced by scripts/release.sh
+#     (glibc 2.28 build at target/<TARGET>/dist) or, for the standalone
+#     default, a glibc build staging into target/dist
 #   - packaging/choreographr.service + packaging/rpm/choreographr.spec
 #   - rpmbuild (install on Arch with: pacman -S rpm-tools)
 #
@@ -19,6 +25,11 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ "$#" -gt 1 ]; then
+    echo "usage: $0 [bindir]" >&2
+    exit 1
+fi
+BINDIR="${1:-$REPO_ROOT/target/dist}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 [ -n "$VERSION" ] || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
 
@@ -43,8 +54,8 @@ command -v rpmbuild >/dev/null 2>&1 || {
 }
 
 for b in "${BINARIES[@]}"; do
-    [ -x "$REPO_ROOT/target/dist/$b" ] || {
-        echo "error: missing $REPO_ROOT/target/dist/$b — run the release pipeline first (scripts/release.sh) or: ./scripts/build-stable.sh build --locked --profile dist --workspace" >&2
+    [ -x "$BINDIR/$b" ] || {
+        echo "error: missing $BINDIR/$b — run the release pipeline first (scripts/release.sh) or build the glibc artifacts into that directory" >&2
         exit 1
     }
 done
@@ -61,7 +72,7 @@ trap 'rm -rf "$STAGE" "$TOPDIR"' EXIT
 mkdir -p "$STAGE/usr/bin" "$STAGE/usr/lib/systemd/user"
 mkdir -p "$TOPDIR"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS,tmp}
 for b in "${BINARIES[@]}"; do
-    install -m 0755 "$REPO_ROOT/target/dist/$b" "$STAGE/usr/bin/$b"
+    install -m 0755 "$BINDIR/$b" "$STAGE/usr/bin/$b"
 done
 install -m 0644 "$REPO_ROOT/packaging/choreographr.service" \
     "$STAGE/usr/lib/systemd/user/choreographr.service"

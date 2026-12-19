@@ -10,7 +10,7 @@
 #   scripts/release.sh --allow-dirty   # skip the dirty-tree guard
 #   scripts/release.sh --only <triple> # build ONE tarball (repeatable)
 #
-# Requires: cargo install cargo-zigbuild (the Linux musl tarball build below —
+# Requires: cargo install cargo-zigbuild (the Linux glibc tarball build below —
 # x86_64 and arm64 — cross-compiles via zig).
 #
 # Dist/release binaries are built on STABLE Rust (reproducible; matches the
@@ -95,6 +95,13 @@ if ! rustup toolchain list 2>/dev/null | grep -q '^stable'; then
     exit 1
 fi
 
+# The glibc floor every Linux tarball is pinned to: 2.28 is the oldest glibc in
+# a still-maintained distro (the RHEL 8 family). glibc is forward-compatible, so
+# a binary linked against 2.28 runs on every newer glibc. cargo-zigbuild pins
+# the floor with a version suffix on its target (see the build branches below);
+# the artifact directory stays the UNVERSIONED triple.
+GLIBC_FLOOR="2.28"
+
 # Version comes from the workspace manifest — the single source of truth that
 # packaging/homebrew/choreographr.rb and packaging/aur/PKGBUILD mirror.
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
@@ -124,20 +131,20 @@ if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git status --porcelain)" ]; then
 fi
 
 # Host-target detection mirrors scripts/install.sh. (Cross-compiling other
-# targets is out of scope for this script.) Both Linux hosts map to the static
-# musl triple — the Linux release tarball is a fully static musl build (see
-# below), on x86_64 AND aarch64. A Darwin-arm64 host builds BOTH darwin
+# targets is out of scope for this script.) Both Linux hosts map to the glibc
+# triple — the Linux release tarball is a glibc build pinned to a 2.28 floor
+# (see below), on x86_64 AND aarch64. A Darwin-arm64 host builds BOTH darwin
 # tarballs in one pass: native aarch64-apple-darwin plus a cross-built
 # x86_64-apple-darwin (Apple's clang targeting x86_64 from an arm64 host is
 # first-class and shares the single Xcode SDK both triples need — no extra SDK
 # install). A FreeBSD amd64 host builds the native x86_64-unknown-freebsd
-# tarball (base-system clang/ld, no musl). Each host builds its own arch's
-# tarball; the CI release workflow pairs an x86_64 runner (this musl path) with
-# an arm64 one (Linux-aarch64) so both Linux tarballs are produced natively.
+# tarball (base-system clang/ld, not glibc). Each host builds its own arch's
+# tarball; the CI release workflow pairs an x86_64 runner with an arm64 one so
+# both Linux tarballs are produced natively.
 # NOTE: FreeBSD's `uname -m` is `amd64`, not `x86_64`.
 case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) TARGET="x86_64-unknown-linux-musl"; HOST_TARGETS=("$TARGET") ;;
-    Linux-aarch64) TARGET="aarch64-unknown-linux-musl"; HOST_TARGETS=("$TARGET") ;;
+    Linux-x86_64) TARGET="x86_64-unknown-linux-gnu"; HOST_TARGETS=("$TARGET") ;;
+    Linux-aarch64) TARGET="aarch64-unknown-linux-gnu"; HOST_TARGETS=("$TARGET") ;;
     FreeBSD-amd64) TARGET="x86_64-unknown-freebsd"; HOST_TARGETS=("$TARGET") ;;
     Darwin-arm64)
         # The host tarball plus the cross-built x86_64 one; see the build branch.
@@ -146,7 +153,7 @@ case "$(uname -s)-$(uname -m)" in
         ;;
     *)
         echo "error: unsupported platform: $(uname -s) $(uname -m)" >&2
-        echo "error: ${VERSION} ships Linux x86_64 + arm64 (static musl), macOS arm64, macOS x86_64, and FreeBSD x86_64" >&2
+        echo "error: ${VERSION} ships Linux x86_64 + arm64 (glibc 2.28+), macOS arm64, macOS x86_64, and FreeBSD x86_64" >&2
         echo "error: the macOS x86_64 tarball is cross-built on the Darwin-arm64 host" >&2
         exit 1
         ;;
@@ -174,8 +181,8 @@ done
 # where .deb/.rpm are not built; used both to gate that block and to name its
 # artifacts.
 case "$TARGET" in
-    x86_64-unknown-linux-musl) PKG_ARCH="x86_64" ;;
-    aarch64-unknown-linux-musl) PKG_ARCH="aarch64" ;;
+    x86_64-unknown-linux-gnu) PKG_ARCH="x86_64" ;;
+    aarch64-unknown-linux-gnu) PKG_ARCH="aarch64" ;;
     *) PKG_ARCH="" ;;
 esac
 
@@ -206,37 +213,46 @@ BINARIES=(choreographr choreo-tui)
 # `--features` lists gain it automatically — no flag needed. It links the
 # `choreo-mcp`/`rmcp`/`reqwest` tree and the sidecar tokio runtime. Measured on
 # a local `cargo build --release -p choreographr` when the default flipped, the
-# shipped daemon grew ~11 MB (50.9 MB → 61.9 MB, ~+21.7%) for that tree. Each package
-# carries its OWN `mimalloc` feature (cargo rejects `optional = true` in
-# [workspace.dependencies]), so the musl build enables it once per package.
+# shipped daemon grew ~11 MB (50.9 MB → 61.9 MB, ~+21.7%) for that tree. The
+# tarball build does NOT enable the `mimalloc` features: their rationale was
+# musl's weaker default allocator, and the glibc build keeps glibc's system
+# allocator (the same allocator the .deb/.rpm use). The features themselves
+# remain available on the packages.
 # The native PDF tools (pdf_classify / pdf_to_markdown) need no feature
 # flag: `pdf-inspector` has been an unconditional dependency since 1.15.0
 # replaced the RUSTSEC-2026-0187-vulnerable lopdf ^0.41 pin.
 
 # ── Tarball build ────────────────────────────────────────────────────────────
-# The Linux tarballs are fully static musl builds — x86_64-unknown-linux-musl
-# (cross-built on the Linux-x86_64 host) and aarch64-unknown-linux-musl (built
-# on the Linux-aarch64 host; each host produces its own arch's tarball, and the
-# CI workflow pairs an x86_64 runner with an arm64 one).
-# A static musl build is viable because the shipped binaries link no C
-# libraries: the desktop-notify tool (notify-rust/libdbus-sys — the last C
-# dependency) was removed from the daemon, so nothing requires glibc anymore.
-# Static musl also replaces the old "build inside an old-glibc container"
-# compatibility dance: a musl binary runs on any Linux kernel regardless of
-# the host's glibc version. The `mimalloc` feature swaps in mimalloc's
-# per-thread allocator, which is markedly better than musl's default malloc
-# (see the `#[global_allocator]` blocks in src/bin/*.rs). The macOS tarballs
-# are built in the SAME pass on the Darwin-arm64 host: native
-# aarch64-apple-darwin plus a cross-built x86_64-apple-darwin (no musl, no
-# mimalloc — Apple builds keep the system allocator).
+# The Linux tarballs are glibc builds pinned to the 2.28 floor —
+# x86_64-unknown-linux-gnu (built on the Linux-x86_64 host) and
+# aarch64-unknown-linux-gnu (built on the Linux-aarch64 host; each host
+# produces its own arch's tarball, and the CI workflow pairs an x86_64 runner
+# with an arm64 one). 2.28 is the oldest glibc in a still-maintained distro
+# (the RHEL 8 family), and glibc's forward compatibility means a binary linked
+# at 2.28 runs on every newer glibc.
 #
-# The cross-build runs through cargo-zigbuild because cc-rs passes the full
-# Rust triple `<arch>-unknown-linux-musl` to the C compiler, and `zig cc`'s
-# target-query grammar rejects the `unknown` vendor slot
-# (`UnknownOperatingSystem`); cargo-zigbuild translates the Rust triple to
-# zig's grammar (`x86_64-linux-musl`) for both cc-rs and the linker, which is
-# the standard solution. zlob is unaffected — its build.rs already maps the
-# triple itself.
+# `cargo-zigbuild` pins the floor with a version suffix on the target
+# (`x86_64-unknown-linux-gnu.2.28` / `aarch64-unknown-linux-gnu.2.28`): zig cc
+# compiles and links the C dependencies and the Rust code against that glibc's
+# headers and stubs. The artifact directory stays the UNVERSIONED triple
+# (`target/x86_64-unknown-linux-gnu/dist`), which is what TARBALL_JOBS and the
+# .deb/.rpm packaging below consume. Running the build through cargo-zigbuild
+# is also what makes cc-rs's full Rust triple (`<arch>-unknown-linux-gnu`) and
+# `zig cc`'s target-query grammar agree — zig rejects the `unknown` vendor slot
+# (`UnknownOperatingSystem`); cargo-zigbuild translates the triple for cc-rs and
+# the linker. zlob is unaffected — its build.rs already maps the triple itself.
+#
+# The glibc floor (`GLIBC_FLOOR` above) is asserted per binary after the build
+# (see `assert_glibc_floor` below): every Linux tarball must require no GLIBC
+# symbol newer than the floor. The tarball build does NOT enable `mimalloc` (its
+# rationale was musl's weaker allocator; glibc's system allocator is used
+# instead). The macOS tarballs are built in the SAME pass on the Darwin-arm64
+# host: native aarch64-apple-darwin plus a cross-built x86_64-apple-darwin
+# (Apple builds keep the system allocator).
+#
+# The .deb/.rpm are derived from the SAME glibc-2.28 build artifacts as the
+# Linux tarball (no separate host build), so the packages carry the same
+# glibc floor instead of the CI runner's glibc.
 # `--locked` on every release build is a supply-chain control: it makes the
 # committed Cargo.lock authoritative, so a silent lockfile regeneration during
 # a release can never pick up a freshly republished (potentially compromised)
@@ -251,7 +267,7 @@ BINARIES=(choreographr choreo-tui)
 # distinct keyed target/<triple>/dist dirs and the staging loop below is
 # uniform across all shipped targets.
 TARBALL_JOBS=()
-if [ "$TARGET" = "x86_64-unknown-linux-musl" ] && wants "$TARGET"; then
+if [ "$TARGET" = "x86_64-unknown-linux-gnu" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
     # CPU floor: x86-64-v2 (SSE3/SSSE3/SSE4.1/SSE4.2/POPCNT/CMPXCHG16B) — the
     # level every AMD64 CPU since Intel Nehalem (2008) / AMD Bulldozer (2011)
@@ -263,8 +279,10 @@ if [ "$TARGET" = "x86_64-unknown-linux-musl" ] && wants "$TARGET"; then
     # a developer's target-cpu=native), so local and CI artifacts are
     # comparable. Future per-CPU-level artifacts (e.g. a v3 tarball) reuse this
     # exact mechanism with a different value.
-    RUSTFLAGS="-C target-cpu=x86-64-v2" ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p choreo-tui --target x86_64-unknown-linux-musl --features choreographr/metrics,choreographr/blockchain,choreographr/mimalloc,choreo-tui/mimalloc
-    TARBALL_JOBS+=("x86_64-unknown-linux-musl target/x86_64-unknown-linux-musl/dist")
+    # The versioned target (`${TARGET}.${GLIBC_FLOOR}`) pins the glibc floor;
+    # the artifacts land in the unversioned `target/${TARGET}/dist`.
+    RUSTFLAGS="-C target-cpu=x86-64-v2" ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p choreo-tui --target "${TARGET}.${GLIBC_FLOOR}" --features choreographr/metrics,choreographr/blockchain
+    TARBALL_JOBS+=("$TARGET target/$TARGET/dist")
     # Expected, benign output of this link (once per binary): "warning: linker
     # stderr: ignoring deprecated linker optimization setting '1'"
     # (#[warn(linker_messages)]). rustc emits `-Wl,-O1` for every optimized
@@ -275,22 +293,22 @@ if [ "$TARGET" = "x86_64-unknown-linux-musl" ] && wants "$TARGET"; then
     # link time (same as the relro args), which is why pinning it down needs a
     # spy-linker. Do NOT silence it with `-A linker_messages`: that hides real
     # linker warnings too.
-elif [ "$TARGET" = "aarch64-unknown-linux-musl" ] && wants "$TARGET"; then
+elif [ "$TARGET" = "aarch64-unknown-linux-gnu" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
-    # aarch64 musl: the SAME fully-static-musl + mimalloc story as x86_64,
-    # cross-built through cargo-zigbuild the same way (zig cc compiles the C
-    # deps — ring, aws-lc-sys, mimalloc — for the aarch64-linux target). NO
-    # target-cpu flag: the generic aarch64 baseline already includes NEON (SIMD
-    # is mandatory in AArch64), so there is no x86-style v1/v2/v3 tier split to
-    # aim at and the target default is the correct, fleet-safe choice — the
-    # same reasoning as the Darwin-arm64 arm below.
-    ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p choreo-tui --target aarch64-unknown-linux-musl --features choreographr/metrics,choreographr/blockchain,choreographr/mimalloc,choreo-tui/mimalloc
-    TARBALL_JOBS+=("aarch64-unknown-linux-musl target/aarch64-unknown-linux-musl/dist")
+    # aarch64 glibc: the SAME 2.28-floor story as x86_64, cross-built through
+    # cargo-zigbuild the same way (zig cc compiles the C deps — ring, aws-lc-sys
+    # — for the aarch64-linux target against glibc 2.28). NO target-cpu flag:
+    # the generic aarch64 baseline already includes NEON (SIMD is mandatory in
+    # AArch64), so there is no x86-style v1/v2/v3 tier split to aim at and the
+    # target default is the correct, fleet-safe choice — the same reasoning as
+    # the Darwin-arm64 arm below.
+    ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p choreo-tui --target "${TARGET}.${GLIBC_FLOOR}" --features choreographr/metrics,choreographr/blockchain
+    TARBALL_JOBS+=("$TARGET target/$TARGET/dist")
 elif [ "$TARGET" = "x86_64-unknown-freebsd" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
-    # FreeBSD: a NATIVE stable build via the base-system clang/ld — no musl
-    # (FreeBSD is not glibc) and no mimalloc (its allocator is fine; mimalloc
-    # is the musl-tarball concern). Generic x86-64 CPU floor: never
+    # FreeBSD: a NATIVE stable build via the base-system clang/ld — no glibc
+    # (FreeBSD uses its own libc) and no mimalloc (its allocator is fine;
+    # mimalloc was the musl-tarball concern). Generic x86-64 CPU floor: never
     # target-cpu=native, so the tarball runs on every amd64 FreeBSD host. The
     # C deps (aws-lc-sys, ring, onig_sys, secp256k1-sys, zlob/zig) compile with
     # base clang — validated by `just check-freebsd` and a full link.
@@ -318,12 +336,12 @@ else
         # Intel-capable macOS (26 Tahoe) supports only 2019–2020 Intel Macs
         # (Coffee/Ice/Comet Lake + mac Pro 2019), every one of which implements
         # AVX2 — so v3 DESCRIBES the fleet rather than betting on it (contrast
-        # the musl build's v2 floor over an open-ended Linux fleet). The fleet
+        # the Linux glibc build's v2 floor over an open-ended Linux fleet). The fleet
         # can only shrink from here (macOS 27 is Apple-Silicon-only), so v3 can
         # never become too aggressive; Rosetta 2 emulates AVX2/FMA, so the
         # binary also stays valid if ever run translated on Apple Silicon. Same
-        # env-RUSTFLAGS-not-profile-rustflags reasoning as the musl branch
-        # above, and the same reason this build is its own cargo invocation:
+        # env-RUSTFLAGS-not-profile-rustflags reasoning as the Linux glibc
+        # branch above, and the same reason this build is its own cargo invocation:
         # rustflags differ per triple within one pass.
         echo "==> cross-building the macOS x86_64 tarball"
         # --toolchain stable is REQUIRED (not the default bare invocation): the
@@ -345,6 +363,39 @@ fi
 # gates and the host detection disagree — a bug in this script, not a bad
 # argument. Failing here keeps it from emitting a SHA256SUMS over nothing.
 [ "${#TARBALL_JOBS[@]}" -gt 0 ] || { echo "error: no tarball selected for this host" >&2; exit 1; }
+
+# Highest GLIBC_<version> symbol version a binary requires (empty when the
+# binary requires none). The `Name: GLIBC_...` lines live in the version-info
+# section; sed captures the numeric version after `GLIBC_`.
+glibc_max_required() {
+    readelf -W --version-info --dyn-syms "$1" \
+        | sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\).*/\1/p' \
+        | sort -V | tail -n1
+}
+
+# Assert a Linux binary's highest required GLIBC symbol version is at or below
+# $GLIBC_FLOOR. `sort -V` compares the version components numerically, so e.g.
+# 2.2.5 sorts below 2.28. Empty output means no GLIBC requirement at all — not a
+# glibc binary, so fail rather than pass it silently.
+assert_glibc_floor() {
+    local bin="$1"
+    command -v readelf >/dev/null 2>&1 || {
+        echo "error: readelf not found — needed to verify the glibc floor of $bin (install binutils)" >&2
+        exit 1
+    }
+    local max
+    max="$(glibc_max_required "$bin")"
+    if [ -z "$max" ]; then
+        echo "error: $bin requires no GLIBC symbols — expected a dynamically linked glibc >= $GLIBC_FLOOR binary" >&2
+        exit 1
+    fi
+    local highest
+    highest="$(printf '%s\n%s\n' "$max" "$GLIBC_FLOOR" | sort -V | tail -n1)"
+    if [ "$highest" != "$GLIBC_FLOOR" ]; then
+        echo "error: $bin requires GLIBC_$max, above the $GLIBC_FLOOR floor" >&2
+        exit 1
+    fi
+}
 
 # Stage each tarball: the shipped binaries plus the service files (systemd
 # unit, launchd agent, FreeBSD rc.d script), all at the top level of the
@@ -370,6 +421,15 @@ for job in "${TARBALL_JOBS[@]}"; do
         }
         install -m 0755 "$bindir/$b" "$STAGE/$b"
     done
+    # Assert the glibc floor on every Linux (glibc) tarball's binaries; darwin
+    # and FreeBSD triples carry their own libc and are not checked.
+    case "$triple" in
+        *-linux-gnu)
+            for b in "${BINARIES[@]}"; do
+                assert_glibc_floor "$STAGE/$b"
+            done
+            ;;
+    esac
     install -m 0644 packaging/choreographr.service "$STAGE/choreographr.service"
     install -m 0644 packaging/com.choreographr.daemon.plist "$STAGE/com.choreographr.daemon.plist"
     install -m 0755 packaging/choreographr.rc "$STAGE/choreographr.rc"
@@ -381,26 +441,17 @@ for job in "${TARBALL_JOBS[@]}"; do
     STAGE=""
 done
 
-# ── .deb/.rpm build (host glibc, no mimalloc) ───────────────────────────────
-# The .deb/.rpm stay native glibc host-target builds WITHOUT the mimalloc
-# feature and WITHOUT the musl target: they target glibc distros
-# (Debian/Fedora/openSUSE), where the system allocator is competitive — static
-# musl + mimalloc is a property of the tarball (which serves general Linux AND
-# the AUR `-bin` package in one artifact), not of the distro packages. They
-# consume `target/dist/` from a plain host build; the musl tarball build
-# above does NOT populate that directory, so build it here. (On macOS this
-# step is skipped — dpkg/rpmbuild are not present.) The block runs on EITHER
-# Linux host: build-deb.sh/build-rpm.sh detect the host arch and name the
-# artifacts accordingly (x86_64 / aarch64), so a native arm64 box produces the
-# arm64 .deb/.rpm the same way.
+# ── .deb/.rpm build (same glibc-2.28 artifacts as the tarball) ───────────────
+# The .deb/.rpm are derived from the SAME glibc-2.28 build artifacts the Linux
+# tarball is staged from (`target/<TARGET>/dist`): no separate host build, so
+# the packages carry the same 2.28 glibc floor instead of the CI runner's glibc
+# (2.39 on ubuntu-24.04). The tarball build does NOT enable `mimalloc`;
+# glibc's system allocator is used (see the tarball-build comment above). (On
+# macOS this step is skipped — dpkg/rpmbuild are not present.) The block runs
+# on EITHER Linux host: build-deb.sh/build-rpm.sh detect the host arch and name
+# the artifacts accordingly (x86_64 / aarch64), so a native arm64 box produces
+# the arm64 .deb/.rpm the same way.
 if [ -n "$PKG_ARCH" ]; then
-    echo "==> building host (glibc) dist binaries for .deb/.rpm"
-    # Deliberately NO target-cpu: the .deb/.rpm serve the full glibc-distro
-    # range, whose baselines are split (Debian/Arch/Fedora = v1, RHEL 10 =
-    # v3), so baseline (2003 SSE2 on x86-64; the generic aarch64 baseline on
-    # arm64) is the only level that covers them all.
-    ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --features choreographr/metrics,choreographr/blockchain
-
     # .deb/.rpm are best-effort: skip with a warning when the toolchain is
     # absent so a Linux release can still proceed without dpkg/rpmbuild
     # installed. The whole block is gated on the Linux package arch because
@@ -408,12 +459,12 @@ if [ -n "$PKG_ARCH" ]; then
     # would otherwise print irrelevant "dpkg-deb/rpmbuild not found" warnings
     # (seen for real in the 2026-08-31 workflow_dispatch macOS job).
     if command -v dpkg-deb >/dev/null 2>&1; then
-        "$REPO_ROOT/scripts/build-deb.sh"
+        "$REPO_ROOT/scripts/build-deb.sh" "$REPO_ROOT/target/$TARGET/dist"
     else
         echo "warning: dpkg-deb not found — skipping .deb (install with: pacman -S dpkg)" >&2
     fi
     if command -v rpmbuild >/dev/null 2>&1; then
-        "$REPO_ROOT/scripts/build-rpm.sh"
+        "$REPO_ROOT/scripts/build-rpm.sh" "$REPO_ROOT/target/$TARGET/dist"
     else
         echo "warning: rpmbuild not found — skipping .rpm (install with: pacman -S rpm-tools)" >&2
     fi

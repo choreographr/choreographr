@@ -17,17 +17,20 @@
 #     the release job's guards are iterated out on demand.
 #
 # What each job builds (mirroring the manual SOP's conventions):
-#   linux-x86_64    scripts/release.sh on an x86_64 ubuntu — static
-#                   x86_64-unknown-linux-musl tarball (cargo-zigbuild cross-build,
-#                   mimalloc) plus best-effort .deb and .rpm: dpkg-deb is
+#   linux-x86_64    scripts/release.sh on an x86_64 ubuntu — glibc x86_64 tarball
+#                   (x86_64-unknown-linux-gnu pinned to a glibc 2.28 floor via
+#                   cargo-zigbuild, x86-64-v2 CPU floor) plus best-effort .deb
+#                   and .rpm derived from the same glibc artifacts: dpkg-deb is
 #                   preinstalled on the runner and rpmbuild is apt-installed below,
 #                   so release.sh's best-effort step builds both.
-#   linux-arm64     scripts/release.sh on a NATIVE arm64 ubuntu runner — static
-#                   aarch64-unknown-linux-musl tarball plus the arm64 .deb/.rpm.
-#                   release.sh detects Linux-aarch64 and takes the aarch64 musl
-#                   branch (same cargo-zigbuild path, no target-cpu flag). Because
-#                   the runner is arm64, its smoke tests execute the binaries
-#                   NATIVELY (no qemu) — the strongest coverage of the arm64 slice.
+#   linux-arm64     scripts/release.sh on a NATIVE arm64 ubuntu runner — glibc
+#                   aarch64 tarball (aarch64-unknown-linux-gnu pinned to a glibc
+#                   2.28 floor via cargo-zigbuild) plus the arm64 .deb/.rpm from
+#                   the same artifacts. release.sh detects Linux-aarch64 and takes
+#                   the aarch64 glibc branch (same cargo-zigbuild path, no
+#                   target-cpu flag). Because the runner is arm64, its smoke tests
+#                   execute the binaries NATIVELY (no qemu) — the strongest
+#                   coverage of the arm64 slice.
 #   macos-arm64     scripts/release.sh --only aarch64-apple-darwin on the arm64
 #                   macOS runner — the native aarch64-apple-darwin tarball
 #                   (.deb/.rpm skipped as on the MacBook; zig is still required
@@ -119,7 +122,7 @@ defaults:
 
 jobs:
   linux-x86_64:
-    name: linux x86_64 (static musl)
+    name: linux x86_64 (glibc)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -133,11 +136,12 @@ jobs:
           # goes through scripts/build-stable.sh (`cargo +stable`), so only
           # stable must be present — rustup will NOT download nightly.
           rustup toolchain install stable --profile minimal --no-self-update
-          rustup target add --toolchain stable x86_64-unknown-linux-musl
+          rustup target add --toolchain stable x86_64-unknown-linux-gnu
 
-      # The musl cross-build runs through cargo-zigbuild (see release.sh:
-      # cc-rs passes the full Rust triple, which zig's target grammar
-      # rejects; cargo-zigbuild translates it for cc-rs and the linker).
+      # The glibc-floor build runs through cargo-zigbuild (see release.sh:
+      # zig cc compiles and links against the 2.28 glibc via the versioned
+      # target, and cargo-zigbuild translates our Rust triple into zig's
+      # target-query grammar, which rejects the `unknown` vendor slot).
       # cargo-zigbuild comes from taiki-e's prebuilt binaries (no cargo
       # install compile time); zig itself from the official setup action.
       - uses: taiki-e/install-action@v2
@@ -156,7 +160,8 @@ jobs:
           # not. release.sh treats both as best-effort (skips with a warning
           # when absent), so installing rpm here is what turns the .rpm from
           # a manual-SOP artifact into a CI one. build-rpm.sh consumes the
-          # same host target/dist/ build the .deb uses.
+          # same glibc-2.28 target/<TARGET>/dist/ build the .deb and tarball
+          # use.
           # SCOPE the update to Ubuntu's own sources: the runner image also
           # carries a Google Chrome apt repo, and dl.google.com's index can
           # hash-sum-flake when Google republishes mid-day (observed for real:
@@ -170,7 +175,7 @@ jobs:
             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y -qq rpm
 
-      - name: Build (static musl tarball + .deb/.rpm)
+      - name: Build (glibc tarball + .deb/.rpm)
         run: |
           # Diagnostic: show what the dirty-tree guard would see (tooling in
           # the setup steps — e.g. the rust-cache restore — can leave the tree
@@ -188,7 +193,7 @@ jobs:
       - name: Smoke-test the tarball
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          ./scripts/smoke-test.sh "dist/choreographr-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          ./scripts/smoke-test.sh "dist/choreographr-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 
       - name: Daemon smoke-test the tarball
         run: |
@@ -196,11 +201,11 @@ jobs:
           # see scripts/daemon-smoke.sh's header) — smoke-test.sh above only
           # exercises --version/--help, which never touches the listener.
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          ./scripts/daemon-smoke.sh "dist/choreographr-${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          ./scripts/daemon-smoke.sh "dist/choreographr-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: linux-x86_64-musl
+          name: linux-x86_64-gnu
           # Glob (not the literal name) so a future release.sh .rpm would be
           # picked up without touching this file. Per-job SHA256SUMS files are
           # deliberately NOT uploaded — the release job recomputes one
@@ -209,7 +214,7 @@ jobs:
           if-no-files-found: error
 
   linux-arm64:
-    name: linux aarch64 (static musl)
+    name: linux aarch64 (glibc)
     # Native arm64 Linux: GitHub's free public arm64 runners. Running natively
     # (rather than cross-compiling arm64 on the x86_64 job) means the smoke
     # tests EXECUTE the arm64 binaries on real arm64 hardware — no qemu — so
@@ -223,14 +228,15 @@ jobs:
         run: |
           # Same release policy as the x86_64 job: stable only, never the
           # toml-pinned nightly. release.sh detects Linux-aarch64 and takes the
-          # aarch64 musl branch, so the target here is the arm64 musl one.
+          # aarch64 glibc branch, so the target here is the arm64 glibc one.
           rustup toolchain install stable --profile minimal --no-self-update
-          rustup target add --toolchain stable aarch64-unknown-linux-musl
+          rustup target add --toolchain stable aarch64-unknown-linux-gnu
 
       # Same cargo-zigbuild + zig setup as the x86_64 job (release.sh's aarch64
-      # branch runs through `build-stable.sh zigbuild` too: cc-rs passes the
-      # full Rust triple, which zig's target grammar rejects; cargo-zigbuild
-      # translates it for cc-rs and the linker).
+      # branch runs through `build-stable.sh zigbuild` too: zig cc links against
+      # the 2.28 glibc via the versioned target and cargo-zigbuild translates our
+      # Rust triple into zig's target-query grammar, which rejects the `unknown`
+      # vendor slot).
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-zigbuild
@@ -253,29 +259,29 @@ jobs:
             -o APT::Get::List-Cleanup="0"
           sudo apt-get install -y -qq rpm
 
-      - name: Build (static musl tarball + .deb/.rpm)
+      - name: Build (glibc tarball + .deb/.rpm)
         run: |
           git status --porcelain || true
           # Same --allow-dirty rationale as the x86_64 job: a CI checkout IS the
           # pushed commit. On this arm64 runner release.sh builds the
-          # aarch64-unknown-linux-musl tarball and the arm64 .deb/.rpm.
+          # aarch64-unknown-linux-gnu tarball and the arm64 .deb/.rpm.
           ./scripts/release.sh --allow-dirty
 
       - name: Smoke-test the tarball
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          ./scripts/smoke-test.sh "dist/choreographr-${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+          ./scripts/smoke-test.sh "dist/choreographr-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
 
       - name: Daemon smoke-test the tarball
         run: |
           # Boots the shipped arm64 daemon hermetically — native execution on
           # this arm64 runner, the same bring-up check the x86_64 job runs.
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          ./scripts/daemon-smoke.sh "dist/choreographr-${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+          ./scripts/daemon-smoke.sh "dist/choreographr-${VERSION}-aarch64-unknown-linux-gnu.tar.gz"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: linux-aarch64-musl
+          name: linux-aarch64-gnu
           path: dist/choreographr-*
           if-no-files-found: error
 
@@ -315,9 +321,9 @@ jobs:
         run: |
           # --only narrows release.sh's Darwin-arm64 pass (which builds both
           # darwin tarballs by default) to this job's one triple; the sibling
-          # macos-x86_64 job builds the other. No musl/mimalloc, .deb/.rpm
-          # skipped. Same --allow-dirty rationale as the linux job: a CI
-          # checkout IS the pushed commit, so the guard's uncommitted-edits
+          # macos-x86_64 job builds the other. No Linux glibc target/mimalloc,
+          # .deb/.rpm skipped. Same --allow-dirty rationale as the linux job: a
+          # CI checkout IS the pushed commit, so the guard's uncommitted-edits
           # threat model cannot apply, and --allow-dirty is its documented
           # CI-style escape hatch.
           ./scripts/release.sh --allow-dirty --only aarch64-apple-darwin
@@ -449,18 +455,18 @@ jobs:
           # Same build line as release.sh's macOS/host path: stable, --locked,
           # --profile dist (the workspace's shipped-artifact profile — matches
           # what release.sh/build-android.sh pass; output lands in target/dist),
-          # metrics + blockchain features, system allocator (mimalloc is a
-          # static-musl-only property of the tarball build). The daemon and the
-          # TUI live in two SEPARATE packages (binary-split refactor), so both
-          # are selected explicitly and features use package-scoped syntax
-          # (`pkg/feature` — see release.sh's rationale comment). Package-scoped
-          # syntax is identical to the musl build minus the mimalloc bits.
+          # metrics + blockchain features, system allocator (the Linux glibc
+          # tarball also uses the system allocator; mimalloc is not enabled in
+          # release builds). The daemon and the TUI live in two SEPARATE
+          # packages (binary-split refactor), so both are selected explicitly and
+          # features use package-scoped syntax (`pkg/feature` — see release.sh's
+          # rationale comment).
           # build-stable.sh strips the nightly-only profile-rustflags bits that
           # hard-block stable Cargo — it is plain bash + sed, so it runs fine
           # under Git Bash on the Windows runner.
           #
-          # CPU floor: x86-64-v2 — same reasoning as release.sh's musl build
-          # (see the comment there): env rustflags, not profile rustflags
+          # CPU floor: x86-64-v2 — same reasoning as release.sh's Linux glibc
+          # build (see the comment there): env rustflags, not profile rustflags
           # (target-blind + nightly-only), so a developer's ~/.cargo
           # target-cpu=native can never leak into shipped Windows binaries, and
           # a future per-CPU-level Windows artifact reuses this mechanism with
@@ -944,7 +950,7 @@ jobs:
             export LIBCLANG_PATH
             echo "LIBCLANG_PATH=$LIBCLANG_PATH"
             # release.sh detects FreeBSD-amd64 and takes the native freebsd
-            # branch (no musl, no mimalloc), then writes the FreeBSD tarball.
+            # branch (no glibc, no mimalloc), then writes the FreeBSD tarball.
             ./scripts/release.sh --allow-dirty
             VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
             ./scripts/smoke-test.sh "dist/choreographr-${VERSION}-x86_64-unknown-freebsd.tar.gz"
@@ -991,7 +997,7 @@ jobs:
       # x86_64, Windows (the .exe zip), and Android/Termux (tarball + .deb).
       - uses: actions/download-artifact@v8
         with:
-          pattern: "{linux-x86_64-musl,linux-aarch64-musl,macos-aarch64,macos-x86_64,freebsd-x86_64,windows-x86_64-msvc,android-aarch64-termux}"
+          pattern: "{linux-x86_64-gnu,linux-aarch64-gnu,macos-aarch64,macos-x86_64,freebsd-x86_64,windows-x86_64-msvc,android-aarch64-termux}"
           merge-multiple: true
           path: dist
 
