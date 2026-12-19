@@ -69,17 +69,15 @@ nix = { workspace = true, features = ["signal", "fs"] }
 mio = { version = "1.2", features = ["os-ext"] }
 
 [features]
-# mimalloc — process-wide allocator for the `choreo-tui` BINARY, enabled ONLY
-# by the static musl tarball build in the release pipeline (musl's default
-# malloc is weaker; mimalloc's per-thread heaps replace it). Off by default so
-# crates.io / `cargo install` builds stay on the system allocator and need no
-# C compiler.
+# mimalloc — opt-in process-wide allocator for the `choreo-tui` BINARY. Off by
+# default so crates.io / `cargo install` builds stay on the system allocator
+# and need no C compiler (the release tarball does not enable it).
 mimalloc = ["dep:mimalloc"]
 # Opt-in AVIF decode via `image/avif-native` (dav1d, a C library). Off by
-# default so the default/release build stays C-free (see the release.sh
-# static-musl rationale and the workspace `image` comment). Forwarded from the
-# root `avif` feature so `--features avif` turns it on for the client display
-# decode path too (image_worker.rs must be able to decode AVIF it receives).
+# default so the default/release build stays C-free (see the workspace `image`
+# comment). Forwarded from the root `avif` feature so `--features avif` turns it
+# on for the client display decode path too (image_worker.rs must be able to
+# decode AVIF it receives).
 avif = ["image/avif-native"]
 
 # cargo-binstall metadata — IDENTICAL to the root package's block. The
@@ -95,14 +93,11 @@ pkg-url = "https://github.com/choreographr/choreographr/releases/download/v{ ver
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
-# Same glibc mapping as the root package: glibc hosts get no native Linux
-# asset, so binstall is pointed at the static musl tarball — both x86_64 and
-# arm64 host targets.
-[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
-pkg-url = "https://github.com/choreographr/choreographr/releases/download/v{ version }/choreographr-{ version }-x86_64-unknown-linux-musl{ archive-suffix }"
-
-[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
-pkg-url = "https://github.com/choreographr/choreographr/releases/download/v{ version }/choreographr-{ version }-aarch64-unknown-linux-musl{ archive-suffix }"
+# Same as the root package: the default `{ target }` template resolves the
+# host's tarball — on a glibc Linux host that is
+# `choreographr-<version>-x86_64-unknown-linux-gnu.tar.gz` (or `aarch64-...`).
+# A musl Linux host (Alpine) has no prebuilt asset because the Linux tarballs
+# are glibc builds.
 
 [dev-dependencies]
 tempfile.workspace = true

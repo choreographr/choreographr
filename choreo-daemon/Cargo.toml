@@ -161,11 +161,10 @@ content = ["dep:choreo-content"]
 # `default-features = false`.
 mcp = ["dep:choreo-mcp"]
 # Opt-in AVIF decode via `image/avif-native` (dav1d, a C library). OFF by
-# default so the default/release build stays C-free (see the release.sh
-# static-musl rationale and the workspace `image` comment). A source build with
-# `--features avif` needs a built `libdav1d` (system pkg-config or a compiled
-# static lib) — see the dav1d crate's README for per-OS provisioning
-# (Linux pkg-config, brew on macOS, vcpkg on Windows).
+# default so the default/release build stays C-free (see the workspace `image`
+# comment). A source build with `--features avif` needs a built `libdav1d`
+# (system pkg-config or a compiled static lib) — see the dav1d crate's README
+# for per-OS provisioning (Linux pkg-config, brew on macOS, vcpkg on Windows).
 avif = ["image/avif-native"]
 # Test-only: exposes the bounded-shutdown seam (`join_session_shutdown_with_grace_for_test`)
 # used by tests/it/session_shutdown.rs.  Enabled for test builds via the self
