@@ -43,8 +43,8 @@ The layering is one-directional and shallow: the leaf crates
 workspace dependencies; `choreo-proto` sits above `choreo-shared`; the
 protocol, transport, keystore, and MCP crates sit above those; `choreo-daemon`
 sits above almost all of them; and the root package depends on `choreo-daemon`
-alone. The clients depend on `choreo-client-core` (with
-`choreo-image`/`choreo-markdown` for the renderers), never on the daemon —
+alone. The clients depend on `choreo-client-core` (the TUI's renderers also
+use `choreo-image`/`choreo-markdown`), never on the daemon —
 except `choreo-gui`, which also depends on `choreo-daemon` because it hosts an
 embedded in-process daemon on iOS. The manifests are the authority for the
 exact edges.
@@ -899,9 +899,9 @@ AGENTS.md with its rationale on its own type docs.
    a proxy, or a silent provider wedge an inference worker.
 
 5. **Markdown as the intermediate format** — all text (tool output, assistant
-   text, error messages) is treated as markdown and rendered as HTML (desktop)
-   or shaped to terminal output (`choreo-tui`), so one rendering layer serves
-   every client.
+   text, error messages) is treated as markdown and rendered as markdown
+   styling in the GUI or shaped to terminal output (`choreo-tui`), so one
+   rendering layer serves every client.
 
 6. **One canonical message history, many wire shapes** — both OpenAI Chat
    Completions and the Responses API are first-class, resolved per model

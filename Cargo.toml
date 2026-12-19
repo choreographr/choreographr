@@ -123,7 +123,7 @@ resolver = "3"
 # TUI — exactly the two binaries a plain build produced before the split —
 # while the bridges stay opt-in via `-p choreo-im` / `-p choreo-acp` (and
 # `--workspace` still covers everything). choreo-gui is deliberately
-# EXCLUDED: its Blitz/wgpu renderer stack is far too heavy to drag into every
+# EXCLUDED: its Slint/Skia renderer stack is far too heavy to drag into every
 # casual root build (it was already skipped by the old required-features
 # gating shape and by release tooling).
 default-members = [".", "choreo-tui"]
@@ -519,14 +519,13 @@ redb = "5"
 # `avif` feature on each consumer, so the default/release build stays C-free.
 #
 # NOTE — the caret here resolves to the latest stable image 0.25.x. The caret is
-# what makes that possible: the Dioxus Native renderer stack (dioxus-native
-# 0.8.0-alpha.4 -> blitz-dom 0.3.0-beta.6, pulled in only by choreo-gui) requires
-# `image = "^0.25.6"` rather than an exact pin, so cargo unifies the whole
-# workspace on one 0.25.x and the shared lock follows the newest one. choreo-gui
-# is not in the release build and is `publish = false`, so its renderer stack
-# cannot reach a shipped artifact. Keep the `image` surface conservative (e.g.
-# prefer `ColorType::has_alpha()` via `.color()` over `DynamicImage::has_alpha`)
-# so an exact pin from any backend can be absorbed without a source change.
+# what makes that possible: it lets cargo unify the whole workspace on one
+# stable 0.25.x and follow the newest of that line in the shared lock.
+# choreo-gui is not in the release build and is `publish = false`, so a renderer
+# stack's `image` requirement cannot reach a shipped artifact. Keep the `image`
+# surface conservative (e.g. prefer `ColorType::has_alpha()` via `.color()` over
+# `DynamicImage::has_alpha`) so an exact pin from any backend can be absorbed
+# without a source change.
 image = { version = "0.25", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp", "rayon"] }
 # Pure-Rust HEIC/HEIF still-image codec (ISOBMFF container + HEVC). Built in
 # unconditionally: no C dependencies. Chosen because it is pure Rust (the

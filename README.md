@@ -45,7 +45,7 @@ Currently the primary client is **`choreo-tui`** - a fullscreen terminal UI.
 
 Other clients being developed: 
 
-- **`choreo-gui`** — Desktop/Android/iOS GUI built with [Dioxus](https://dioxuslabs.com/) on the Dioxus Native (Blitz) renderer — one renderer for desktop, Android and iOS, no webview. Built as a lib+cdylib so dx/gradle can package it as an APK; iOS builds via `scripts/build-ios.sh` + the `ios/` Xcode scaffold. On iOS the GUI runs an **embedded in-process daemon** (Mobile tool policy, sandbox-safe) and can register the **on-device tools** — `clipboard_write`, `clipboard_read`, `open_url`, and `notify` — over a C-ABI bridge to the Swift host (`ios/IosToolHost.swift`), all Direct-only (not callable by the LLM) and permission-free. A toolbar toggle, **On-device tools**, controls whether the bridge is handed to the embedded daemon; it persists to `gui-settings.toml` in the app's config and, because tool registration happens at daemon construction, a change **takes effect on the next app start**. Caveats: running the app still needs a Mac or a device (the Rust event loop boots at runtime, which a compile-check host cannot exercise); clipboard and open_url work in the iOS simulator, while local-notification behavior differs (the simulator suppresses some presentations and the notification permission prompt timing varies); desktop and Android builds are unchanged — the setting, the bridge, and the tool group do not exist there.
+- **`choreo-gui`** — Desktop/Android/iOS GUI built with [Slint](https://slint.dev) 1.19 on the Skia renderer — one renderer for desktop, Android and iOS, no webview. Desktop runs through the winit backend; Android is a NativeActivity packaged by Gradle + [cargo-ndk](https://github.com/bbqsrc/cargo-ndk) from the `android/` project (`just gui-android` builds a debug APK, `just gui-android bundleRelease` the AAB Google Play needs); iOS builds via `scripts/build-ios.sh` + the `ios/` Xcode scaffold (Rust staticlib, `ios/main.m`, the Swift host). On iOS the GUI runs an **embedded in-process daemon** (Mobile tool policy, sandbox-safe) and can register the **on-device tools** — `clipboard_write`, `clipboard_read`, `open_url`, and `notify` — over a C-ABI bridge to the Swift host (`ios/IosToolHost.swift`), all Direct-only (not callable by the LLM) and permission-free. A toolbar toggle, **On-device tools**, controls whether the bridge is handed to the embedded daemon; it persists to `gui-settings.toml` in the app's config and, because tool registration happens at daemon construction, a change **takes effect on the next app start**. Caveats: running the app still needs a Mac or a device (the Rust event loop boots at runtime, which a compile-check host cannot exercise); clipboard and open_url work in the iOS simulator, while local-notification behavior differs (the simulator suppresses some presentations and the notification permission prompt timing varies); desktop and Android builds are unchanged — the setting, the bridge, and the tool group do not exist there.
 - **`choreo-im`** — instant-messaging bridge (Telegram, more platforms coming) - chat with your agent on the go! Its own crate (build with `cargo build -p choreo-im`); not part of the prebuilt release binaries.
 - **`choreo-acp`** — ACP bridge so ACP-compatible editors (Claude Code, Cline, …) can drive Choreographr sessions over JSON-RPC. Its own crate (build with `cargo build -p choreo-acp`); not part of the prebuilt release binaries.
 - **`choreographr`** — Choreographr servers will be able to connect to other servers to deploy work elsewhere.
@@ -654,7 +654,7 @@ data model.
 | `choreo-mcp` | MCP (Model Context Protocol) client built on the official `rmcp` SDK — connects over a stdio subprocess or a remote Streamable HTTP endpoint, negotiates the protocol era (`server/discover` with an `initialize` fallback), lists paginated tools, and dispatches cancellable, deadline-bounded, concurrency-capped calls behind a blocking facade (one dispatcher thread per server). Streams server progress notifications as live output, drives the MRTR `input_required` retry loop, exposes a server's resources (list/read) as wrapper tools when the capability is declared, and opens a `subscriptions/listen` stream so a server that changes its tool or resource list refreshes the daemon's catalogue live (no restart). Tool names are sanitized to the provider-safe alphabet and capped at 64 chars (with a stable hash suffix on collision), a server config can set a `cwd`, a `disabledTools` list, and a per-server log file (`mcp-<slug>.log`), and a server that requires authorization fails with an actionable message naming the static-token and OAuth paths. The stdio read path is capped (a single oversized frame drops the connection instead of allocating without limit), and each server's in-flight calls are bounded by `maxConcurrentCalls` (default 4). Linked via the daemon's `mcp` feature, which is on by default (an embedder opts out with `default-features = false`); ships no binary (its only `[[bin]]` is a test fixture server) |
 | `choreo-acp` | ACP (Agent Communication Protocol) bridge — translates JSON-RPC 2.0 over stdin/stdout into `choreo-proto` messages so ACP-compatible editors can drive sessions |
 | `choreo-tui` | Full-screen terminal UI client (ratatui + crossterm) |
-| `choreo-gui` | Desktop/Android GUI client (Dioxus Native / Blitz renderer — no webview) |
+| `choreo-gui` | Desktop/Android/iOS GUI client (Slint 1.19 on the Skia renderer — no webview) |
 | `choreo-im` | Instant messaging bridge (Telegram) |
 | `choreo-client-core` | Shared parsing, markdown, image assembly, and daemon-message dispatch for UI clients |
 | `choreo-markdown` | Markdown parser, HTML renderer (pulldown-cmark + ammonia), and a LaTeX-math → Unicode pretty-printer (`render_math_pretty`); a `$…$` / `$$…$$` span is only treated as math when it *looks* like math (it carries a variable or TeX command, or a math operator with no natural-language word), so prose and figures containing `$` stay literal text |
@@ -1596,7 +1596,7 @@ The nextest profile lives in `.config/nextest.toml`: `fail-fast = false` (run
 the whole suite even after a failure) and a 120s `slow-timeout` that aborts any
 hung test. On a 16-core machine a warm `cargo test-all` clears the entire suite
 (~4,100 tests, unit + integration) in ~10s wall. `test-all` excludes
-`choreo-gui` (its Blitz/wgpu stack is too heavy for every gate run, matching its
+`choreo-gui` (its Slint/Skia stack is too heavy for every gate run, matching its
 `default-members` exclusion); run its tests with `just test-gui`. Nextest wins on
 two fronts: it
 parallelizes across test binaries (libtest runs them one at a time) and runs
@@ -1717,9 +1717,9 @@ rustup target add aarch64-linux-android x86_64-linux-android
 # 2. cargo-ndk — drives the NDK toolchain for the suite binaries:
 cargo install cargo-ndk
 
-# 3. Packages (Arch/AUR). dx comes from its own installer
-#    (https://dioxuslabs.com):
-paru -S android-ndk android-sdk-cmdline-tools-latest android-tools dx
+# 3. Packages (Arch/AUR): gradle drives the GUI's Android build (see the
+#    note below); the rest are the NDK, the SDK cmdline-tools, and adb:
+paru -S android-ndk android-sdk-cmdline-tools-latest android-tools gradle
 
 # 4. A JDK for the gradle APK build (see note below) — JDK 17/21/25 all work;
 #    JDK 26+ does NOT (gradle's Groovy rejects class file major version 70):
@@ -1734,16 +1734,16 @@ export ANDROID_HOME="$HOME/Android/Sdk"   # persist in your shell config
 
 # 6. SDK components (unprivileged; the `android` CLI replaces sdkmanager and
 #    handles licenses automatically):
-android sdk install platforms/android-35 build-tools/35.0.0
+android sdk install platforms/android-35 build-tools/36.0.0
 ```
 
-> **JDK version note.** `just gui-android` runs gradle (via the dx-generated
-> build, currently Gradle 9.1), which fails under JDK 26+ with `BUG!
-> exception in phase 'semantic analysis' … Unsupported class file major
-> version 70`. The recipe therefore auto-selects a compatible JDK when
-> `JAVA_HOME` is unset — preferring JDK 21 (LTS), then 25, then 17 under
-> `/usr/lib/jvm` — and falls back to the default `java` with a warning. Set
-> `JAVA_HOME` yourself if your JDK lives elsewhere (Nix, sdkman, …).
+> **JDK version note.** `just gui-android` runs gradle
+> (`android/build.gradle.kts`, AGP 9.5.3, which needs Gradle 9.6.0 or newer),
+> which fails under JDK 26+ with `BUG! exception in phase 'semantic analysis' …
+> Unsupported class file major version 70`. The recipe therefore auto-selects a
+> compatible JDK when `JAVA_HOME` is unset — preferring JDK 21 (LTS), then 25,
+> then 17 under `/usr/lib/jvm` — and falls back to the default `java` with a
+> warning. Set `JAVA_HOME` yourself if your JDK lives elsewhere (Nix, sdkman, …).
 
 If you set `ANDROID_HOME` in your shell config, the build scripts pick
 everything up automatically; there is no privileged step anywhere in the
@@ -1756,7 +1756,8 @@ just android-check                        # dry run: verify prerequisites, print
 just android-binaries                     # build aarch64 (arm64-v8a)
 just android-binaries -- --emulator       # also build x86_64 for the emulator
 just package-deb-termux                   # package target/android/arm64-v8a into the Termux .deb (no rebuild)
-just gui-android                          # choreo-gui via `dx build --platform android` (cdylib, NOT part of build-android.sh)
+just gui-android                          # cargo-ndk builds the choreo-gui cdylib into android/app/src/main/jniLibs, then Gradle packages a debug APK
+just gui-android bundleRelease            # the same, ending in the release AAB Google Play needs (the argument is the Gradle task)
 ```
 
 Deploying the suite binaries to a Termux device:
@@ -1867,3 +1868,8 @@ choreographr`).
 ## License
 
 [Apache License 2.0](LICENSE)
+
+The GUI is built with [Slint](https://slint.dev), used under the Slint
+Royalty-free Desktop, Mobile, and Web Applications License.
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)
