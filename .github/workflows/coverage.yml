@@ -87,7 +87,20 @@ jobs:
         with:
           tool: just,cargo-nextest,cargo-llvm-cov
 
+      # Rust-cache keys on the job name, rustc version and the manifests — not
+      # the runner's CPU model. The workspace's [profile.dev] compiles with
+      # `-C target-cpu=native`, so a cached target artifact saved on another
+      # CPU generation can carry instructions this runner lacks and SIGILL when
+      # a build script runs (observed: num-traits's build script). Fold a hash
+      # of the CPU model into the cache key so a restored target dir always
+      # matches this runner's ISA.
+      - name: CPU model (rust-cache key)
+        id: cpu
+        run: echo "key=$(grep -m1 '^model name' /proc/cpuinfo | tr -d ' ' | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ steps.cpu.outputs.key }}
 
       - name: Measure coverage
         run: just coverage-lcov target/coverage/lcov.info
