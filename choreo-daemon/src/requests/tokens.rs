@@ -16,6 +16,11 @@ use tracing::warn;
 /// tiktoken.  Returns a (encoding, `estimated_tokens`) pair so the caller
 /// can reuse the encoding for output-token counting during streaming.
 ///
+/// The encoding's lookup tables are built via [`tiktoken::CoreBpe::prepare`]
+/// before the first count: the call is `OnceLock`-backed and idempotent, so
+/// the one-time table construction is paid once per encoding up front rather
+/// than lazily inside the first texts that need it. Token ids are unchanged.
+///
 /// The estimate counts the `messages` slice as-is, which is the FULL visible
 /// conversation. For a chained request (`previous_response_id` set) that is
 /// deliberate: the adapter trims only the *wire* payload to the chain tail,
@@ -35,6 +40,13 @@ pub(crate) fn estimate_prompt_tokens(
     let encoding =
         tiktoken::encoding_for_model(model).or_else(|| tiktoken::get_encoding("cl100k_base"));
     let estimated = if let Some(enc) = &encoding {
+        // Materialize the encoding's lookup tables before counting anything.
+        // `prepare` is `OnceLock`-backed and idempotent and does not change
+        // token ids; calling it here gathers the one-time build (tens of ms
+        // for the larger vocabularies) into one place instead of letting it
+        // surface lazily inside the first texts each encoding counts.
+        enc.prepare();
+
         // Reasoning artifacts are NOT excluded: since phase 4b the builder
         // attaches them to assistant messages under echo policies
         // (ToolLoop/AllTurns/Signature), and providers bill replayed
