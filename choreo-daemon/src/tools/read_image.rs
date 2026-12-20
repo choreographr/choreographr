@@ -141,6 +141,7 @@ fn resolve_and_normalize(
     args: &ReadImageArgs,
     working_dir: Option<&Path>,
     region: Option<CropRegion>,
+    control: Option<&choreo_image::DecodeControl>,
 ) -> Result<(std::path::PathBuf, image_prep::PreparedVisionImage), ToolExecError> {
     if args.path.trim().is_empty() {
         return Err(ToolExecError(
@@ -148,7 +149,7 @@ fn resolve_and_normalize(
         ));
     }
     let resolved = super::resolve_path(&args.path, working_dir);
-    match image_prep::load_and_normalize(&resolved, region) {
+    match image_prep::load_and_normalize_with_control(&resolved, region, control) {
         Ok(prep) => {
             debug!(
                 path = %resolved.display(),
@@ -158,7 +159,11 @@ fn resolve_and_normalize(
         }
         Err(e) => {
             warn!(path = %resolved.display(), error = %e, "read_image: failed to read image");
-            Err(ToolExecError(format!("failed to read image: {e}")))
+            Err(super::decode_control::image_io_error(
+                &e,
+                "image read cancelled",
+                |e| format!("failed to read image: {e}"),
+            ))
         }
     }
 }
@@ -193,7 +198,7 @@ impl super::Tool for ReadImage {
         args: Self::Args,
         _x_credentials: Option<&ServiceCredential>,
         working_dir: Option<&Path>,
-        _ctx: Option<&super::context::ToolContext>,
+        ctx: Option<&super::context::ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         // Validate the crop before touching disk so a bad region fails fast.
         let region = args
@@ -201,7 +206,8 @@ impl super::Tool for ReadImage {
             .as_ref()
             .map(|r| r.validate(&args.path))
             .transpose()?;
-        let (resolved, prep) = resolve_and_normalize(&args, working_dir, region)?;
+        let control = super::decode_control::decode_control_for(ctx);
+        let (resolved, prep) = resolve_and_normalize(&args, working_dir, region, control.as_ref())?;
         // Capture the byte length before moving `prep.data` into the reference
         // (the text handle and log below still need it).
         let byte_len = prep.data.len();
@@ -368,6 +374,31 @@ mod tests {
         file.write_all(b"just text, not an image").unwrap();
         let err = run(&file.path().display().to_string()).unwrap_err();
         assert!(err.to_string().contains("failed to read image"), "{err}");
+    }
+
+    #[test]
+    fn cancelled_read_image_reports_cancellation() {
+        // A pre-cancelled call must fail with the cancellation wording, not a
+        // generic decode error: the HEIC decode control is pre-cancelled from
+        // the context's cooperative flag.
+        let (mut ctx, _tx) = crate::tools::admin::tests::test_context();
+        ctx.cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(include_bytes!("fixtures/heic-16x16.heic"))
+            .unwrap();
+        let tool = ReadImage::new();
+        let err = tool
+            .execute(
+                ReadImageArgs {
+                    path: file.path().display().to_string(),
+                    region: None,
+                },
+                None,
+                None,
+                Some(&ctx),
+            )
+            .unwrap_err();
+        assert_eq!(err.0, "image read cancelled");
     }
 
     #[test]

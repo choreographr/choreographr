@@ -10,10 +10,13 @@
 //!   ([`probe_dimensions`]), both under one decompression-bomb guard whose
 //!   authoritative bound is a total-pixel budget checked against the declared
 //!   size before any buffer is allocated.
-//! - [`heic`] — the pure-Rust `heifer` HEIC/HEIF decode ([`decode_heic`]) and its
-//!   header-only geometry probe ([`probe_heic_dimensions`]). `heifer` enforces
-//!   the same pixel budget itself, against the picture it is about to allocate,
-//!   and rejects picture-less or unsupported files rather than guessing.
+//! - [`heic`] — the pure-Rust `heifer` HEIC/HEIF decode ([`decode_heic`],
+//!   [`decode_heic_with_control`], the region decodes [`decode_heic_region`] and
+//!   [`decode_heic_region_with_control`]) and its header-only geometry probes
+//!   ([`probe_heic_dimensions`], [`heic::probe_heic_display_dimensions`]).
+//!   `heifer` enforces the pixel and byte budgets itself, against the picture it
+//!   is about to allocate, and rejects picture-less or unsupported files rather
+//!   than guessing.
 //! - [`svg`] — the `usvg`/`resvg` parse-and-rasterize path ([`svg::parse`],
 //!   [`svg::render`]), where the parse policy (a nesting depth cap bound to
 //!   untrusted input, one process-wide font database) and the straight-alpha
@@ -45,7 +48,9 @@
 //!
 //! [`MAX_DECODE_PIXELS`] is the memory guard for both paths, and it is a *total*
 //! budget rather than a per-side one, so a tall screenshot or a wide panorama is
-//! admitted while a decompression bomb of any shape is rejected.
+//! admitted while a decompression bomb of any shape is rejected. The HEIC path
+//! also sets [`MAX_HEIC_MEMORY_BYTES`] as a byte-level cap on `heifer`'s output
+//! and derived-image buffers.
 
 use tracing::warn;
 
@@ -54,7 +59,10 @@ pub mod heic;
 pub mod raster;
 pub mod svg;
 
-pub use heic::{decode_heic, probe_heic_dimensions};
+pub use heic::{
+    DecodeControl, Region, decode_heic, decode_heic_region, decode_heic_region_with_control,
+    decode_heic_with_control, probe_heic_dimensions,
+};
 pub use raster::{decode_raster_oriented, probe_dimensions};
 
 /// Primary decompression-bomb guard: the total decoded-pixel budget (px).
@@ -81,6 +89,22 @@ pub const MAX_DECODE_PIXELS: u64 = 8192 * 8192;
 /// the raster peak for an image at this ceiling is about twice the budget, not
 /// the budget itself — and only for a source that carries a non-sRGB profile.
 pub const MAX_DECODE_ALLOC: u64 = MAX_DECODE_PIXELS * 4;
+
+/// Byte-level memory cap passed to `heifer` for every HEIC decode (bytes).
+///
+/// Derived from [`MAX_DECODE_PIXELS`] using `heifer`'s documented 8-bit
+/// accounting: when [`heifer::Options::with_max_memory_bytes`] is non-zero,
+/// `heifer` derives a pixel cap of `max_memory_bytes / (4 * size_of::<S>() * 3)`
+/// — 12 bytes per 8-bit pixel, because it budgets the output buffer plus the
+/// derived-image (`grid`/`iovl`) buffers together. Multiplying the pixel budget
+/// by 12 therefore keeps the existing [`MAX_DECODE_PIXELS`] allowance for
+/// ordinary 8-bit images while still imposing a hard byte bound, and gives
+/// 16-bit entry points a stricter effective pixel cap (24 bytes per pixel).
+///
+/// Do **not** pass [`MAX_DECODE_ALLOC`] here instead: that is four bytes per
+/// pixel, so `heifer`'s 12-bytes-per-pixel divisor would shrink the effective
+/// 8-bit decoded-pixel allowance to one third of [`MAX_DECODE_PIXELS`].
+pub const MAX_HEIC_MEMORY_BYTES: u64 = MAX_DECODE_PIXELS * 12;
 
 /// Generous sanity cap on a single declared raster side (px).
 ///
@@ -120,6 +144,14 @@ pub enum DecodeError {
     /// The HEIC/HEIF decoder rejected the file.
     #[error("failed to decode heic: {0}")]
     Heic(#[source] heifer::Error),
+    /// The HEIC decode was cancelled through a [`DecodeControl`].
+    ///
+    /// `heifer` reports cancellation separately from a decode failure, so a
+    /// caller can tell an aborted decode from a malformed file. Every other
+    /// failure keeps its own variant ([`DecodeError::Heic`],
+    /// [`DecodeError::OverBudget`], …).
+    #[error("heic decode was cancelled")]
+    Cancelled,
     /// The HEIC container does not declare a geometry that can be trusted.
     #[error("the heic container cannot be measured: {0}")]
     HeicGeometry(String),

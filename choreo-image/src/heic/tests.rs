@@ -274,6 +274,109 @@ fn decode_heic_enforces_the_decoders_own_pixel_limit() {
 }
 
 #[test]
+fn decode_heic_enforces_the_decoders_own_byte_cap() {
+    // The fixture is only 16x16 (256 px), well within the pixel budget, so a
+    // deliberately small byte cap must trip `heifer`'s derived pixel limit:
+    // for 8-bit samples it allows `max_memory_bytes / 12` pixels, so 120 bytes
+    // admits 10 pixels and rejects the 256-pixel fixture with its limit error.
+    let error = decode_with_limits(FIXTURE, None, MAX_DECODE_PIXELS, 120, None).unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DecodeError::Heic(heifer::Error::Invalid(_) | heifer::Error::Hevc(_))
+        ),
+        "expected the decoder's byte-limit rejection, got: {error}"
+    );
+}
+
+#[test]
+fn decode_heic_region_matches_full_decode_crop() {
+    // A tiled fixture decodes only its intersecting tiles via the region path;
+    // the result must be pixel-for-pixel the crop of the full decode.
+    let full = decode_heic(FIXTURE_TILED).expect("the tiled fixture decodes");
+    let region = Region::new(10, 20, 120, 40);
+    let cropped = decode_heic_region(FIXTURE_TILED, region).expect("the region decodes");
+    assert_eq!(cropped.dimensions(), (120, 40));
+    assert_eq!(cropped.color(), full.color());
+    let expected = full.crop_imm(region.x, region.y, region.width, region.height);
+    assert_eq!(cropped.to_rgba8(), expected.to_rgba8());
+
+    // A non-grid picture goes through heifer's full-decode-then-crop fallback;
+    // the result must still match the full decode cropped to the same region.
+    let region = Region::new(4, 4, 8, 8);
+    let full = decode_heic(FIXTURE).expect("the plain fixture decodes");
+    let cropped = decode_heic_region(FIXTURE, region).expect("the plain region decodes");
+    assert_eq!(cropped.dimensions(), (8, 8));
+    assert_eq!(cropped.color(), full.color());
+    let expected = full.crop_imm(region.x, region.y, region.width, region.height);
+    assert_eq!(cropped.to_rgba8(), expected.to_rgba8());
+}
+
+#[test]
+fn decode_heic_region_rejects_a_zero_sized_region() {
+    // Callers resolve non-empty regions from fractional crops, but the public
+    // API must reject a zero-width or zero-height request rather than panic or
+    // hand back an unexpected empty buffer.
+    for region in [Region::new(0, 0, 0, 4), Region::new(0, 0, 4, 0)] {
+        let error = decode_heic_region(FIXTURE, region).unwrap_err();
+        assert!(
+            matches!(error, DecodeError::Heic(heifer::Error::Invalid(_))),
+            "expected a zero-region rejection, got: {error}"
+        );
+    }
+}
+
+#[test]
+fn decode_heic_with_control_reports_cancellation() {
+    let control = DecodeControl::new();
+    control.cancel();
+    assert!(
+        matches!(
+            decode_heic_with_control(FIXTURE, Some(&control)).unwrap_err(),
+            DecodeError::Cancelled
+        ),
+        "a pre-cancelled full decode must report Cancelled"
+    );
+    assert!(
+        matches!(
+            decode_heic_region_with_control(FIXTURE_TILED, Region::new(0, 0, 8, 8), Some(&control))
+                .unwrap_err(),
+            DecodeError::Cancelled
+        ),
+        "a pre-cancelled region decode must report Cancelled"
+    );
+}
+
+#[test]
+fn probe_heic_display_dimensions_has_no_budget_gate() {
+    // The region-caller helper reports the display extent for the ordinary
+    // fixtures and deliberately skips the declared-canvas budget check that
+    // `probe_heic_dimensions` applies.
+    assert_eq!(probe_heic_display_dimensions(FIXTURE).unwrap(), (16, 16));
+    assert_eq!(
+        probe_heic_display_dimensions(FIXTURE_CROPPED).unwrap(),
+        (65, 41)
+    );
+    assert_eq!(
+        probe_heic_display_dimensions(FIXTURE_TILED).unwrap(),
+        (520, 100)
+    );
+
+    let bomb = patch_ispe_extent(FIXTURE, 60_000, 60_000);
+    assert!(
+        matches!(
+            probe_heic_dimensions(&bomb).unwrap_err(),
+            DecodeError::OverBudget { .. }
+        ),
+        "the full-image probe must keep rejecting an over-budget declared extent"
+    );
+    assert!(
+        probe_heic_display_dimensions(&bomb).is_ok(),
+        "the region-only display helper must not apply the full-canvas budget gate"
+    );
+}
+
+#[test]
 fn probe_dimensions_agree_with_the_decode() {
     // The probe reports `heifer`'s own header-read extent, so it must predict
     // exactly what that same decoder produces for a cropped and a tiled picture.

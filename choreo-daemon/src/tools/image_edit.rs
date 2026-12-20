@@ -248,6 +248,10 @@ impl super::Tool for EditImage {
             )
         })?;
 
+        // Bridge this call's cancellation into the HEIC decode control used by
+        // every normalization below (session image, path input, and mask).
+        let control = super::decode_control::decode_control_for(Some(ctx));
+
         let handle = resolve_image_provider(ctx)?;
 
         // Model resolution: explicit arg > catalog-priority pick. The
@@ -343,12 +347,16 @@ impl super::Tool for EditImage {
                             ))
                         })?
                         .map_err(|e| ToolExecError(format!("edit_image: {e}")))?;
-                    let normalized = crate::image_prep::normalize_bytes(&resolved.data, None)
-                        .map_err(|e| {
-                            ToolExecError(format!(
-                                "edit_image: failed to normalize session image `{entry}`: {e}"
-                            ))
-                        })?;
+                    let normalized = crate::image_prep::normalize_bytes_with_control(
+                        &resolved.data,
+                        None,
+                        control.as_ref(),
+                    )
+                    .map_err(|e| {
+                        super::decode_control::image_io_error(&e, "image edit cancelled", |e| {
+                            format!("edit_image: failed to normalize session image `{entry}`: {e}")
+                        })
+                    })?;
                     inputs.push(ImageInput {
                         filename: filename.clone(),
                         mime_type: normalized.mime_type.to_string(),
@@ -357,12 +365,16 @@ impl super::Tool for EditImage {
                 }
                 ParsedInput::Path => {
                     let resolved = super::resolve_path(entry, working_dir);
-                    let prepared =
-                        crate::image_prep::load_and_normalize(&resolved, None).map_err(|e| {
-                            ToolExecError(format!(
-                                "edit_image: failed to load input image `{entry}`: {e}"
-                            ))
-                        })?;
+                    let prepared = crate::image_prep::load_and_normalize_with_control(
+                        &resolved,
+                        None,
+                        control.as_ref(),
+                    )
+                    .map_err(|e| {
+                        super::decode_control::image_io_error(&e, "image edit cancelled", |e| {
+                            format!("edit_image: failed to load input image `{entry}`: {e}")
+                        })
+                    })?;
                     let filename = resolved
                         .file_name()
                         .map_or_else(|| "image".to_string(), |n| n.to_string_lossy().into_owned());
@@ -385,10 +397,15 @@ impl super::Tool for EditImage {
         let mask = match &args.mask {
             Some(path) => {
                 let resolved = super::resolve_path(path, working_dir);
-                let prepared =
-                    crate::image_prep::load_and_normalize_mask(&resolved).map_err(|e| {
-                        ToolExecError(format!("edit_image: failed to load mask `{path}`: {e}"))
-                    })?;
+                let prepared = crate::image_prep::load_and_normalize_mask_with_control(
+                    &resolved,
+                    control.as_ref(),
+                )
+                .map_err(|e| {
+                    super::decode_control::image_io_error(&e, "image edit cancelled", |e| {
+                        format!("edit_image: failed to load mask `{path}`: {e}")
+                    })
+                })?;
                 let filename = resolved.file_name().map_or_else(
                     || "mask.png".to_string(),
                     |n| n.to_string_lossy().into_owned(),

@@ -620,15 +620,21 @@ impl super::Tool for CoordImage {
         args: Self::Args,
         _x_credentials: Option<&ServiceCredential>,
         _working_dir: Option<&Path>,
-        _ctx: Option<&super::context::ToolContext>,
+        ctx: Option<&super::context::ToolContext>,
     ) -> Result<Self::Return, Self::Error> {
         let img =
             choreo_content::orchestrate::item_image(&args.item_id, args.revision_id, args.level)
                 .map_err(|e| ToolExecError(e.to_string()))?;
         // Normalize the fetched bytes the same way `read_image` does so the
         // reference carries a known-good MIME and bounded dimensions.
-        let prep = crate::image_prep::normalize_bytes(&img.data, None)
-            .map_err(|e| ToolExecError(format!("failed to normalize fetched image: {e}")))?;
+        let control = super::decode_control::decode_control_for(ctx);
+        let prep =
+            crate::image_prep::normalize_bytes_with_control(&img.data, None, control.as_ref())
+                .map_err(|e| {
+                    super::decode_control::image_io_error(&e, "image fetch cancelled", |e| {
+                        format!("failed to normalize fetched image: {e}")
+                    })
+                })?;
         let byte_len = prep.data.len();
         let text = truncate_tool_output(&format!(
             "fetched image: item {} level {} ({}) {}x{}, {}",

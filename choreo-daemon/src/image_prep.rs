@@ -43,13 +43,22 @@
 //! wire bytes are always in a provider-allowlisted format.
 //!
 //! Optional crop: both [`load_and_normalize`] and [`normalize_bytes`] accept a
-//! [`CropRegion`] expressed as fractions of the displayed extent. Raster and
-//! HEIC sources are cropped from the decoded pixels (after EXIF orientation is
-//! baked); SVG sources pass the region into the rasterizer so only that
+//! [`CropRegion`] expressed as fractions of the displayed extent. Raster sources
+//! are cropped from the decoded pixels (after EXIF orientation is baked), HEIC
+//! sources resolve the fractions against the header-only display extent and use
+//! `heifer`'s region decode so a tiled image decodes only the intersecting
+//! tiles, and SVG sources pass the region into the rasterizer so only that
 //! rectangle of the vector tree is drawn — so a crop keeps full source detail
 //! instead of downscaling the whole image first. With no region the pipeline is
 //! byte-for-byte unchanged, and the crop lands *before* `finalize`, so a
 //! region smaller than [`MAX_IMAGE_DIMENSION`] bypasses the downscale entirely.
+//!
+//! Cancellation: the `*_with_control` variants accept a
+//! [`choreo_image::DecodeControl`] threaded to the HEIC decoders, where `heifer`
+//! checks it at tile/sequence boundaries. A cancelled HEIC decode is surfaced as
+//! a [`std::io::ErrorKind::Interrupted`] error so a tool can map it to its own
+//! cancellation wording; every other decode failure keeps its existing
+//! `InvalidData` mapping.
 //!
 //! Inpainting masks: [`load_and_normalize_mask`] runs the same pipeline but
 //! forces the output to PNG (never JPEG). A mask's transparent region is the
@@ -60,6 +69,7 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 
 use choreo_image::svg::tiny_skia;
+use choreo_image::{DecodeControl, DecodeError};
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use tracing::{debug, warn};
 
@@ -193,7 +203,24 @@ pub fn load_and_normalize(
     path: &Path,
     region: Option<CropRegion>,
 ) -> std::io::Result<PreparedVisionImage> {
-    load_and_normalize_with(path, region, Encode::Auto)
+    load_and_normalize_with(path, region, Encode::Auto, None)
+}
+
+/// [`load_and_normalize`] with an optional [`DecodeControl`] for cancellation
+/// and progress reporting, threaded to the HEIC decode.
+///
+/// A cancelled HEIC decode returns a [`std::io::ErrorKind::Interrupted`] error
+/// (see [`normalize_bytes_with_control`]).
+///
+/// # Errors
+///
+/// Same as [`load_and_normalize`], plus an `Interrupted` error on cancellation.
+pub fn load_and_normalize_with_control(
+    path: &Path,
+    region: Option<CropRegion>,
+    control: Option<&DecodeControl>,
+) -> std::io::Result<PreparedVisionImage> {
+    load_and_normalize_with(path, region, Encode::Auto, control)
 }
 
 /// Read `path` as an inpainting **mask** and normalize it, forcing a PNG
@@ -212,18 +239,34 @@ pub fn load_and_normalize(
 /// Returns Err if the file cannot be read (missing, unreadable, or over
 /// [`MAX_SOURCE_BYTES`]) or normalization fails (see [`normalize_bytes`]).
 pub fn load_and_normalize_mask(path: &Path) -> std::io::Result<PreparedVisionImage> {
-    load_and_normalize_with(path, None, Encode::Png)
+    load_and_normalize_with(path, None, Encode::Png, None)
 }
 
-/// The shared body of [`load_and_normalize`] and [`load_and_normalize_mask`]:
-/// read under the size bound, then normalize with the chosen re-encode policy.
+/// [`load_and_normalize_mask`] with an optional [`DecodeControl`] for
+/// cancellation and progress reporting, threaded to the HEIC decode.
+///
+/// # Errors
+///
+/// Same as [`load_and_normalize_mask`], plus an `Interrupted` error on
+/// cancellation.
+pub fn load_and_normalize_mask_with_control(
+    path: &Path,
+    control: Option<&DecodeControl>,
+) -> std::io::Result<PreparedVisionImage> {
+    load_and_normalize_with(path, None, Encode::Png, control)
+}
+
+/// The shared body of the `load_and_normalize*` helpers and
+/// `load_and_normalize_mask*`: read under the size bound, then normalize with
+/// the chosen re-encode policy and optional decode control.
 fn load_and_normalize_with(
     path: &Path,
     region: Option<CropRegion>,
     encode: Encode,
+    control: Option<&DecodeControl>,
 ) -> std::io::Result<PreparedVisionImage> {
     let bytes = read_bounded(path)?;
-    normalize_bytes_with(&bytes, region, encode)
+    normalize_bytes_with(&bytes, region, encode, control)
 }
 
 /// Read a file with a hard [`MAX_SOURCE_BYTES`] bound, guarding against a
@@ -264,7 +307,25 @@ pub fn normalize_bytes(
     bytes: &[u8],
     region: Option<CropRegion>,
 ) -> std::io::Result<PreparedVisionImage> {
-    normalize_bytes_with(bytes, region, Encode::Auto)
+    normalize_bytes_with(bytes, region, Encode::Auto, None)
+}
+
+/// [`normalize_bytes`] with an optional [`DecodeControl`] for cancellation and
+/// progress reporting, threaded to the HEIC decode.
+///
+/// A cancelled HEIC decode returns a [`std::io::ErrorKind::Interrupted`] error
+/// with a clear message; all other decode errors keep their existing
+/// `InvalidData` mapping.
+///
+/// # Errors
+///
+/// Same as [`normalize_bytes`], plus an `Interrupted` error on cancellation.
+pub fn normalize_bytes_with_control(
+    bytes: &[u8],
+    region: Option<CropRegion>,
+    control: Option<&DecodeControl>,
+) -> std::io::Result<PreparedVisionImage> {
+    normalize_bytes_with(bytes, region, Encode::Auto, control)
 }
 
 /// How a normalized image is re-encoded at the end of the pipeline.
@@ -281,14 +342,15 @@ enum Encode {
 }
 
 /// Sniff the format and dispatch to the matching normalizer, threading the
-/// re-encode policy down to [`finalize`].
+/// re-encode policy and decode control down to [`finalize`] / the HEIC decode.
 fn normalize_bytes_with(
     bytes: &[u8],
     region: Option<CropRegion>,
     encode: Encode,
+    control: Option<&DecodeControl>,
 ) -> std::io::Result<PreparedVisionImage> {
     if is_heic(bytes) {
-        normalize_heic(bytes, region, encode)
+        normalize_heic(bytes, region, encode, control)
     } else if is_svg(bytes) {
         normalize_svg(bytes, region, encode)
     } else {
@@ -348,21 +410,71 @@ fn normalize_raster(
 
 /// Normalize a HEIC/HEIF image via the shared pure-Rust `heifer` decoder.
 ///
-/// [`choreo_image::decode_heic`] applies a pre-decode allocation guard (the
-/// container's declared geometry) and then hands the ceiling to `heifer`, which
-/// enforces it again against the picture it is about to allocate — so a hostile
-/// HEIC cannot drive a huge allocation either way. It applies the container's
-/// own orientation transforms and delivers display-ready sRGB: `heifer` converts
-/// the container's embedded ICC profile, or its `nclx` description when there is
-/// no profile.
+/// The full decode applies a pre-decode allocation guard (the container's
+/// declared geometry) and then hands the ceiling (pixels and bytes) to
+/// `heifer`, which enforces it again against the picture it is about to allocate
+/// — so a hostile HEIC cannot drive a huge allocation either way. It applies the
+/// container's own orientation transforms and delivers display-ready sRGB:
+/// `heifer` converts the container's embedded ICC profile, or its `nclx`
+/// description when there is no profile.
+///
+/// With a `region`, the crop is resolved against the header-only **display**
+/// extent (fractions are of the displayed image, and `heifer` region coordinates
+/// are post-transform display pixels) and decoded with `heifer`'s region API:
+/// tiled grids decode only the intersecting tiles, while non-grid images fall
+/// back to a full decode + crop inside `heifer`. If the header-only display probe
+/// cannot measure the container, the full decode path runs instead so the
+/// original [`DecodeError::Heic`] surfaces; an empty resolved region is rejected
+/// with the same `"crop region does not overlap the image"` error the post-decode
+/// crop produces.
 fn normalize_heic(
     bytes: &[u8],
     region: Option<CropRegion>,
     encode: Encode,
+    control: Option<&DecodeControl>,
 ) -> std::io::Result<PreparedVisionImage> {
-    let img = choreo_image::decode_heic(bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    finalize_region(img, "heic", region, encode)
+    let Some(region) = region else {
+        let img =
+            choreo_image::decode_heic_with_control(bytes, control).map_err(decode_error_to_io)?;
+        return finalize(img, "heic", encode);
+    };
+
+    // Resolve fractional crop edges against the displayed extent. The
+    // header-only probe is the region-only helper (no declared-canvas budget
+    // gate): a small crop of a large declared canvas is a legitimate request.
+    let Ok((display_width, display_height)) =
+        choreo_image::heic::probe_heic_display_dimensions(bytes)
+    else {
+        // The header cannot size the image, so fall back to the full decode
+        // path: it produces the original DecodeError::Heic (or OverBudget) and
+        // then crops the decoded pixels, preserving the previous error surface.
+        let img =
+            choreo_image::decode_heic_with_control(bytes, control).map_err(decode_error_to_io)?;
+        return finalize_region(img, "heic", Some(region), encode);
+    };
+    let Some(rect) = region.to_pixels(display_width, display_height) else {
+        return Err(no_overlap_error());
+    };
+    let pixel_region = choreo_image::Region::new(rect.x, rect.y, rect.width, rect.height);
+    let img = choreo_image::decode_heic_region_with_control(bytes, pixel_region, control)
+        .map_err(decode_error_to_io)?;
+    // The region decode already produced the crop, so finalize directly rather
+    // than cropping a second time.
+    finalize(img, "heic", encode)
+}
+
+/// Map a `choreo_image` decode failure onto the daemon's `io::Error` shape.
+///
+/// A cancelled decode is `Interrupted` so a tool call site can map it to its own
+/// cancellation wording; every other failure keeps the existing `InvalidData`
+/// mapping with the decode error as the message source.
+fn decode_error_to_io(error: DecodeError) -> std::io::Error {
+    match error {
+        DecodeError::Cancelled => {
+            std::io::Error::new(std::io::ErrorKind::Interrupted, "image decode cancelled")
+        }
+        other => std::io::Error::new(std::io::ErrorKind::InvalidData, other),
+    }
 }
 
 /// Normalize an SVG by rasterizing it to an RGBA bitmap via `resvg`.
@@ -377,6 +489,16 @@ fn normalize_svg(
     finalize(img, "svg", encode)
 }
 
+/// The empty-region rejection shared by the pixel-crop paths: a region that
+/// resolves to no pixels of the image is an error, never a silent whole-image
+/// pass-through.
+fn no_overlap_error() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "crop region does not overlap the image",
+    )
+}
+
 /// Crop a decoded image to `region`, returning the sub-image.
 ///
 /// Returns `Err` when the region resolves to no pixels of this image, so a
@@ -384,10 +506,7 @@ fn normalize_svg(
 fn crop_decoded(img: &DynamicImage, region: CropRegion) -> std::io::Result<DynamicImage> {
     let (width, height) = img.dimensions();
     let Some(rect) = region.to_pixels(width, height) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "crop region does not overlap the image",
-        ));
+        return Err(no_overlap_error());
     };
     Ok(img.crop_imm(rect.x, rect.y, rect.width, rect.height))
 }
@@ -633,6 +752,13 @@ mod tests {
     use super::*;
     use image::{ImageBuffer, Rgb, Rgba};
 
+    /// A 520x100 tiled HEIC (`grid` item): the region decode path decodes only
+    /// the tiles intersecting the requested rectangle.
+    const HEIC_TILED: &[u8] =
+        include_bytes!("../../choreo-image/tests/fixtures/heic-520x100-grid.heic");
+    /// A plain 16x16 HEIC (no grid, no alpha).
+    const HEIC_SMALL: &[u8] = include_bytes!("tools/fixtures/heic-16x16.heic");
+
     /// A tiny opaque image (3×2) to exercise the JPEG re-encode path.
     fn opaque_rgb() -> DynamicImage {
         let buf: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(3, 2, |x, y| {
@@ -848,6 +974,113 @@ mod tests {
             !err.to_string().contains("unsupported image format"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn heic_region_decode_matches_full_decode_and_crop() {
+        // Pick a region that crosses the tiled fixture's 512-px tile boundary
+        // (x 468..520, y 10..40), so the grid region path exercises decoding
+        // intersecting tiles rather than a single tile or the full image.
+        let region = CropRegion {
+            x: 0.9,
+            y: 0.1,
+            width: 0.1,
+            height: 0.3,
+        };
+        let full = choreo_image::decode_heic(HEIC_TILED).expect("the tiled heic decodes");
+        let rect = region
+            .to_pixels(full.width(), full.height())
+            .expect("the region resolves");
+        let expected = finalize(
+            full.crop_imm(rect.x, rect.y, rect.width, rect.height),
+            "heic",
+            Encode::Auto,
+        )
+        .expect("finalize the cropped full decode");
+        let actual = normalize_bytes(HEIC_TILED, Some(region)).expect("the region normalizes");
+        assert_eq!((actual.width, actual.height), (rect.width, rect.height));
+        assert_eq!(
+            (actual.width, actual.height),
+            (expected.width, expected.height)
+        );
+        assert_eq!(
+            actual.data, expected.data,
+            "the region decode must produce the same pixels as full decode + crop"
+        );
+
+        // The non-grid fixture takes heifer's full-decode-then-crop fallback;
+        // its region still matches the full decode cropped to the same pixels.
+        let region = CropRegion {
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+        };
+        let full = choreo_image::decode_heic(HEIC_SMALL).expect("the small heic decodes");
+        let rect = region
+            .to_pixels(full.width(), full.height())
+            .expect("the region resolves");
+        let expected = finalize(
+            full.crop_imm(rect.x, rect.y, rect.width, rect.height),
+            "heic",
+            Encode::Auto,
+        )
+        .expect("finalize the cropped full decode");
+        let actual = normalize_bytes(HEIC_SMALL, Some(region)).expect("the region normalizes");
+        assert_eq!((actual.width, actual.height), (8, 8));
+        assert_eq!(actual.data, expected.data);
+    }
+
+    #[test]
+    fn heic_empty_or_outside_region_is_rejected_unchanged() {
+        let cases = [
+            // Zero height: empty after clamping.
+            CropRegion {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 0.0,
+            },
+            // Left edge at 1.0: entirely outside the image.
+            CropRegion {
+                x: 1.0,
+                y: 0.0,
+                width: 0.5,
+                height: 0.5,
+            },
+        ];
+        for region in cases {
+            let err = normalize_bytes(HEIC_TILED, Some(region)).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(err.to_string(), "crop region does not overlap the image");
+        }
+    }
+
+    #[test]
+    fn cancelled_heic_decode_maps_to_interrupted() {
+        let control = DecodeControl::new();
+        control.cancel();
+        let region = CropRegion {
+            x: 0.0,
+            y: 0.0,
+            width: 0.5,
+            height: 0.5,
+        };
+        for requested in [None, Some(region)] {
+            let err = normalize_bytes_with_control(HEIC_TILED, requested, Some(&control))
+                .expect_err("a cancelled decode must fail");
+            assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+            assert!(err.to_string().contains("cancelled"), "{err}");
+        }
+
+        // The path-reading helpers thread the same control to the decoder.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiled.heic");
+        std::fs::write(&path, HEIC_TILED).unwrap();
+        let err = load_and_normalize_with_control(&path, None, Some(&control)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        let err = load_and_normalize_mask_with_control(&path, Some(&control)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
     }
 
     #[test]

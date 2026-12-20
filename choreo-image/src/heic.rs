@@ -1,5 +1,5 @@
-//! The HEIC/HEIF path on the pure-Rust `heifer` codec: the decode and the
-//! header-only geometry probe.
+//! The HEIC/HEIF path on the pure-Rust `heifer` codec: full and region decodes
+//! and the header-only geometry probes.
 //!
 //! `heifer` owns the container parsing, the HEVC decode and the container's own
 //! orientation transforms (rotate/mirror/crop), so nothing here re-applies an Exif
@@ -8,15 +8,37 @@
 //!
 //! # Colour
 //!
-//! [`decode_heic`] decodes through `heifer`'s sRGB entry point, which converts
-//! from the container's embedded ICC profile when it has one and otherwise from
-//! its `nclx` colour description (tone-mapping PQ/HLG HDR to SDR). That is why
-//! the buffer this module returns is already sRGB and is deliberately **not**
-//! passed through `crate::colour`: a second conversion would double-apply the
-//! source space. A file whose colour `heifer` cannot convert (a non-RGB input
-//! profile, or a transfer characteristic it does not map) still decodes — the
-//! coded samples are kept and logged, because a colour tag must never fail an
-//! otherwise good photograph.
+//! [`decode_heic`] (and every variant here) decodes through `heifer`'s sRGB entry
+//! point, which converts from the container's embedded ICC profile when it has
+//! one and otherwise from its `nclx` colour description (tone-mapping PQ/HLG HDR
+//! to SDR). That is why the buffer this module returns is already sRGB and is
+//! deliberately **not** passed through `crate::colour`: a second conversion would
+//! double-apply the source space. A file whose colour `heifer` cannot convert
+//! (a non-RGB input profile, or a transfer characteristic it does not map) still
+//! decodes — the coded samples are kept and logged, because a colour tag must
+//! never fail an otherwise good photograph.
+//!
+//! # Regions
+//!
+//! [`decode_heic_region`] / [`decode_heic_region_with_control`] decode only a
+//! [`Region`] in **post-transform display coordinates** (the coordinate space
+//! [`probe_heic_display_dimensions`] reports). `heifer` owns the per-request
+//! bound: for a tiled `grid` item it decodes only the tiles intersecting the
+//! region and checks the requested ROI against `max_pixels` / the memory cap,
+//! while a non-grid or alpha-attached image falls back to a full decode + crop
+//! inside `heifer` (which enforces the full-image limits there). The region
+//! path deliberately does **not** run the declared-canvas pre-check: a tiny
+//! region of a container whose declared canvas is large is exactly what a
+//! region decode is for, and `heifer`'s per-request limits are the bound.
+//!
+//! # Cancellation
+//!
+//! The `*_with_control` variants take an optional [`DecodeControl`]. `heifer`
+//! checks it at tile/sequence boundaries and invokes its progress callback per
+//! completed tile/sequence unit, so cancellation is best-effort at that
+//! granularity (a single large non-grid decode checks at its start). A cancelled
+//! decode maps to [`DecodeError::Cancelled`]; every other failure keeps its own
+//! variant.
 //!
 //! # Budgets
 //!
@@ -32,24 +54,28 @@
 //!   below bounds it).
 //! - `heifer` enforces the same ceiling itself, at the allocation site, against
 //!   the picture it is about to produce — including a `grid` item's tile
-//!   amplification. That is the bound that holds when a container's declaration
-//!   and its coded picture disagree, which is exactly why the pre-check is
-//!   defence in depth rather than the load-bearing guard.
+//!   amplification. Every decode also sets [`MAX_HEIC_MEMORY_BYTES`] as a
+//!   byte-level cap, so the derived-image buffers are bounded by bytes as well
+//!   as pixels. That is the bound that holds when a container's declaration and
+//!   its coded picture disagree, which is exactly why the pre-check is defence in
+//!   depth rather than the load-bearing guard.
 
-use crate::{DecodeError, MAX_DECODE_PIXELS};
+use crate::{DecodeError, MAX_DECODE_PIXELS, MAX_HEIC_MEMORY_BYTES};
 use image::{DynamicImage, RgbImage, RgbaImage};
 use tracing::warn;
+
+pub use heifer::{DecodeControl, Region};
 
 /// Decode a HEIC/HEIF image to sRGB [`DynamicImage`].
 ///
 /// The decode runs under the decompression-bomb guard: the container's
 /// *measurable* declared geometry is checked first (see `check_declared_budget`),
-/// and the decoder enforces [`MAX_DECODE_PIXELS`] itself against the picture it is
-/// about to allocate — so a hostile file is rejected from its header and a
-/// maliciously-amplified grid cannot allocate past the budget either. A container
-/// whose geometry cannot be measured is still decoded: `heifer`'s own limit holds
-/// the allocation, so a file the size-only [`probe_heic_dimensions`] would refuse
-/// as unmeasurable is not lost here.
+/// and the decoder enforces [`MAX_DECODE_PIXELS`] and [`MAX_HEIC_MEMORY_BYTES`]
+/// itself against the picture it is about to allocate — so a hostile file is
+/// rejected from its header and a maliciously-amplified grid cannot allocate past
+/// the budget either. A container whose geometry cannot be measured is still
+/// decoded: `heifer`'s own limit holds the allocation, so a file the size-only
+/// [`probe_heic_dimensions`] would refuse as unmeasurable is not lost here.
 ///
 /// The returned image is `Rgb8` when the container carries no alpha plane and
 /// `Rgba8` when it does. Preserving that distinction matters downstream: the
@@ -59,15 +85,92 @@ use tracing::warn;
 /// # Errors
 ///
 /// Returns [`DecodeError::OverBudget`] when the declared geometry exceeds the
-/// decompression-bomb guard, and [`DecodeError::Heic`] when the container or the
-/// HEVC bitstream does not decode.
+/// decompression-bomb guard, [`DecodeError::Heic`] when the container or the
+/// HEVC bitstream does not decode, and [`DecodeError::Cancelled`] when a
+/// [`DecodeControl`] was cancelled.
 pub fn decode_heic(data: &[u8]) -> Result<DynamicImage, DecodeError> {
+    decode_heic_with_control(data, None)
+}
+
+/// [`decode_heic`] with an optional [`DecodeControl`] for cancellation and
+/// progress reporting.
+///
+/// The control is checked at `heifer`'s tile/sequence boundaries (see the module
+/// docs), and a cancelled decode returns [`DecodeError::Cancelled`].
+///
+/// # Errors
+///
+/// Same as [`decode_heic`], plus [`DecodeError::Cancelled`].
+pub fn decode_heic_with_control(
+    data: &[u8],
+    control: Option<&DecodeControl>,
+) -> Result<DynamicImage, DecodeError> {
     // Defence in depth: reject a hostile *measurable* declared geometry from the
     // header, before the decoder does any work. `heifer` enforces the same budget
     // at the allocation site; this pre-check just fails faster, with a clearer
     // message. An unmeasurable geometry is not a rejection — see the helper.
     check_declared_budget(data)?;
-    decode_heic_with_budget(data, MAX_DECODE_PIXELS)
+    decode_with_limits(
+        data,
+        None,
+        MAX_DECODE_PIXELS,
+        MAX_HEIC_MEMORY_BYTES,
+        control,
+    )
+}
+
+/// Decode a rectangular [`Region`] of a HEIC/HEIF image to sRGB [`DynamicImage`].
+///
+/// `region` is in **post-transform display coordinates** (the space
+/// [`probe_heic_display_dimensions`] reports), matching `heifer`'s `Region`
+/// contract. The output contract matches [`decode_heic`]: sRGB, `Rgb8` when the
+/// container has no alpha plane, `Rgba8` when it does.
+///
+/// Unlike [`decode_heic`], this does **not** run the declared-canvas pre-check:
+/// a small region of a large declared canvas is a legitimate request, and
+/// `heifer` applies its per-request `max_pixels` / memory bound. For a tiled
+/// `grid` item it decodes only the tiles intersecting the region; a non-grid or
+/// alpha-attached image falls back to a full decode + crop inside `heifer`,
+/// which applies the full-image limits.
+///
+/// A region with a zero width or height is rejected — callers resolve non-empty
+/// pixel regions via their own crop helper, but this public API must not panic.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::Heic`] when the container does not decode or the
+/// requested region is oversized, and [`DecodeError::Cancelled`] when a
+/// [`DecodeControl`] was cancelled.
+pub fn decode_heic_region(data: &[u8], region: Region) -> Result<DynamicImage, DecodeError> {
+    decode_heic_region_with_control(data, region, None)
+}
+
+/// [`decode_heic_region`] with an optional [`DecodeControl`] for cancellation
+/// and progress reporting.
+///
+/// # Errors
+///
+/// Same as [`decode_heic_region`].
+pub fn decode_heic_region_with_control(
+    data: &[u8],
+    region: Region,
+    control: Option<&DecodeControl>,
+) -> Result<DynamicImage, DecodeError> {
+    // `heifer`'s grid region path returns an empty 0x0 image for a zero-size
+    // ROI and its non-grid crop yields an empty buffer; reject it here so a
+    // zero-sized request is a clean error rather than a surprise buffer.
+    if region.width == 0 || region.height == 0 {
+        return Err(DecodeError::Heic(heifer::Error::Invalid(
+            "requested region has a zero width or height",
+        )));
+    }
+    decode_with_limits(
+        data,
+        Some(region),
+        MAX_DECODE_PIXELS,
+        MAX_HEIC_MEMORY_BYTES,
+        control,
+    )
 }
 
 /// Reject a *measurable* declared geometry that is over the decode budget,
@@ -93,20 +196,41 @@ fn check_declared_budget(data: &[u8]) -> Result<(), DecodeError> {
     }
 }
 
-/// [`decode_heic`]'s pixel decode, with the budget supplied by the caller.
-///
-/// The budget is a parameter rather than the constant so the in-decoder limit
-/// can be exercised by a test with a small value; `decode_heic` passes
-/// [`MAX_DECODE_PIXELS`]. The declared-geometry pre-check lives in the caller:
-/// this function's bound is `heifer`'s own `max_pixels`, enforced against the
-/// picture it is about to allocate.
+/// [`decode_heic`]'s pixel decode with only the pixel budget supplied by the
+/// caller (the byte cap stays at [`MAX_HEIC_MEMORY_BYTES`]): the in-decoder
+/// pixel limit can be exercised by a test with a small value without also
+/// tripping the byte cap.
+#[cfg(test)]
 fn decode_heic_with_budget(data: &[u8], max_pixels: u64) -> Result<DynamicImage, DecodeError> {
+    decode_with_limits(data, None, max_pixels, MAX_HEIC_MEMORY_BYTES, None)
+}
+
+/// The pixel decode shared by the full and region entry points, with the limits
+/// supplied by the caller.
+///
+/// The limits are parameters rather than constants so a test can exercise the
+/// decoder's own `max_pixels` / `max_memory_bytes` rejection with a small value;
+/// the public entry points pass [`MAX_DECODE_PIXELS`] and
+/// [`MAX_HEIC_MEMORY_BYTES`]. The declared-geometry pre-check lives in the full
+/// decode's caller.
+fn decode_with_limits(
+    data: &[u8],
+    region: Option<Region>,
+    max_pixels: u64,
+    max_memory_bytes: u64,
+    control: Option<&DecodeControl>,
+) -> Result<DynamicImage, DecodeError> {
     // Built through the constructor + setters rather than a struct literal:
     // `heifer::Options` is `#[non_exhaustive]` and has grown a third field
     // (`fallback_to_coded_color`), which this path leaves at its strict default
     // because the fallback is handled explicitly below.
     let options = heifer::Options::new()
         .with_max_pixels(max_pixels)
+        // heifer's byte budget is the hard bound on output + derived-image
+        // buffers; for 8-bit samples it derives a pixel cap of
+        // `max_memory_bytes / 12`, so `MAX_HEIC_MEMORY_BYTES` keeps the
+        // `MAX_DECODE_PIXELS` allowance while bounding the byte total.
+        .with_max_memory_bytes(max_memory_bytes)
         // `0` lets `heifer` use the machine's cores for a `grid` item's tiles,
         // which is what makes a phone photo's tiled decode bearable.
         .with_max_threads(0);
@@ -114,7 +238,15 @@ fn decode_heic_with_budget(data: &[u8], max_pixels: u64) -> Result<DynamicImage,
     // otherwise the `nclx` description (or the HEVC VUI's primaries/transfer).
     // Using the plain decode here would hand back samples still in the source
     // space — a Display-P3 or BT.2020 photo read as sRGB, visibly desaturated.
-    let decoded = match heifer::decode_srgb_rgba8(data, &options) {
+    let decoded = match (region, control) {
+        (None, None) => heifer::decode_srgb_rgba8(data, &options),
+        (None, Some(control)) => heifer::decode_srgb_rgba8_with_control(data, &options, control),
+        (Some(region), None) => heifer::decode_region_srgb_rgba8(data, region, &options),
+        (Some(region), Some(control)) => {
+            heifer::decode_region_srgb_rgba8_with_control(data, region, &options, control)
+        }
+    };
+    let decoded = match decoded {
         Ok(decoded) => decoded,
         // `Unsupported` is broader than colour: `heifer` also reports an
         // unsupported item type, an uncompressed item, or an undersized alpha
@@ -129,9 +261,17 @@ fn decode_heic_with_budget(data: &[u8], max_pixels: u64) -> Result<DynamicImage,
                 "heifer declined the file (unconvertible colour or an unsupported feature); \
                  retrying without colour management"
             );
-            heifer::decode_rgba8(data, &options).map_err(DecodeError::Heic)?
+            let fallback = match (region, control) {
+                (None, None) => heifer::decode_rgba8(data, &options),
+                (None, Some(control)) => heifer::decode_rgba8_with_control(data, &options, control),
+                (Some(region), None) => heifer::decode_region_rgba8(data, region, &options),
+                (Some(region), Some(control)) => {
+                    heifer::decode_region_rgba8_with_control(data, region, &options, control)
+                }
+            };
+            fallback.map_err(map_heifer_error)?
         }
-        Err(error) => return Err(DecodeError::Heic(error)),
+        Err(error) => return Err(map_heifer_error(error)),
     };
     let (width, height, has_alpha) = (decoded.width, decoded.height, decoded.has_alpha);
     // `into_rgb8` drops the (fully opaque) alpha plane in place, so an alpha-less
@@ -142,6 +282,18 @@ fn decode_heic_with_budget(data: &[u8], max_pixels: u64) -> Result<DynamicImage,
         RgbImage::from_raw(width, height, decoded.into_rgb8()).map(DynamicImage::ImageRgb8)
     };
     img.ok_or(DecodeError::BufferSize { width, height })
+}
+
+/// Map a `heifer` decode failure onto the crate's decode error.
+///
+/// `Cancelled` gets its own variant so a caller can distinguish an aborted
+/// decode from a malformed file; every other failure stays
+/// [`DecodeError::Heic`] with its original display text.
+fn map_heifer_error(error: heifer::Error) -> DecodeError {
+    match error {
+        heifer::Error::Cancelled => DecodeError::Cancelled,
+        other => DecodeError::Heic(other),
+    }
 }
 
 /// Report a HEIC/HEIF image's dimensions as the decode will produce them,
@@ -170,27 +322,60 @@ fn decode_heic_with_budget(data: &[u8], max_pixels: u64) -> Result<DynamicImage,
 /// size over the decode budget. (The decode itself tolerates an unmeasurable
 /// geometry; see [`decode_heic`].)
 pub fn probe_heic_dimensions(data: &[u8]) -> Result<(u32, u32), DecodeError> {
-    let file = heifer_isobmff::HeifFile::parse(data)
-        .map_err(|e| DecodeError::HeicGeometry(format!("the container does not parse: {e}")))?;
-    let id = file.primary_id;
-    // The displayed extent comes from `heifer`, not from a replay of its
-    // arithmetic. `item_info` is header-only and resolves every primary-item
-    // shape the decoder handles, so it also sizes a derived image (`iovl`,
-    // `iden`) whose extent lives in its payload or its source rather than in an
-    // `ispe` of its own.
-    let info = heifer::item_info(&file, id).map_err(|e| {
-        DecodeError::HeicGeometry(format!("it declares no size for its primary image: {e}"))
-    })?;
-    let display = (info.width, info.height);
+    let file = parse_container(data)?;
+    let display = display_dimensions(&file)?;
     // The budget keys on the extent the *decoder* allocates, which is the
     // container's own canvas rather than the cropped picture it hands back: an
     // `ispe` of 60000x60000 that a `clap` crops to 16x16 still makes the decoder
     // allocate 3.6e9 pixels. A derived image declares no separate canvas, so its
     // displayed extent is the only measurable one and is what the budget gets
     // checked against.
-    let canvas = declared_canvas(&file, id).unwrap_or(display);
+    let canvas = declared_canvas(&file, file.primary_id).unwrap_or(display);
     crate::check_pixel_budget(canvas.0, canvas.1)?;
     Ok(display)
+}
+
+/// Report a HEIC/HEIF image's **display** dimensions (post-transform, in pixels)
+/// without decoding pixels and **without the declared-canvas budget check**.
+///
+/// This exists for region decoding: a fractional crop must be resolved against
+/// the displayed extent (the coordinate space of [`Region`]) before calling
+/// [`decode_heic_region`], and a legitimate small crop of a large-declared-canvas
+/// container must not be refused by the full-image probe's budget gate.
+///
+/// **Only region decodes should call this.** Full-image and size-only callers
+/// must keep using [`probe_heic_dimensions`], whose budget-rejecting contract
+/// (never report a size over [`MAX_DECODE_PIXELS`]) must not change — this
+/// helper deliberately has no budget check and would let an over-budget
+/// declared extent through.
+///
+/// # Errors
+///
+/// Returns [`DecodeError::HeicGeometry`] when the container does not parse or has
+/// no size for its primary item.
+pub fn probe_heic_display_dimensions(data: &[u8]) -> Result<(u32, u32), DecodeError> {
+    let file = parse_container(data)?;
+    display_dimensions(&file)
+}
+
+/// Parse the container, mapping a parse failure to [`DecodeError::HeicGeometry`].
+fn parse_container(data: &[u8]) -> Result<heifer_isobmff::HeifFile<'_>, DecodeError> {
+    heifer_isobmff::HeifFile::parse(data)
+        .map_err(|e| DecodeError::HeicGeometry(format!("the container does not parse: {e}")))
+}
+
+/// The primary item's display extent from `heifer`'s header reader, after its
+/// `clap`/`irot`/`imir` transforms. Header-only, no budget check.
+fn display_dimensions(file: &heifer_isobmff::HeifFile<'_>) -> Result<(u32, u32), DecodeError> {
+    // The displayed extent comes from `heifer`, not from a replay of its
+    // arithmetic. `item_info` is header-only and resolves every primary-item
+    // shape the decoder handles, so it also sizes a derived image (`iovl`,
+    // `iden`) whose extent lives in its payload or its source rather than in an
+    // `ispe` of its own.
+    let info = heifer::item_info(file, file.primary_id).map_err(|e| {
+        DecodeError::HeicGeometry(format!("it declares no size for its primary image: {e}"))
+    })?;
+    Ok((info.width, info.height))
 }
 
 /// The container-declared allocation extent of a HEIC's primary item.

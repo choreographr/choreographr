@@ -337,6 +337,9 @@ pub mod test_support {
 /// The session-level [`ToolContext`](context::ToolContext) and configuration
 /// threaded through tool execution.
 pub mod context;
+/// Bridge a tool call's cancellation state into a `heifer` `DecodeControl` for
+/// HEIC decode cancellation.
+pub(crate) mod decode_control;
 // Choreographr Coordination Platform tools (blockchain content registry + IPFS
 // + indexer) — behind the `content` feature (off by default). The
 // implementations live in the `choreo-content` crate; these are thin `Tool`
