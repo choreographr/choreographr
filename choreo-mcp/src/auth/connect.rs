@@ -10,7 +10,8 @@
 
 use choreo_shared::{OAuthKind, ServiceCredential};
 use rmcp::transport::auth::{
-    AuthorizationManager, AuthorizationMetadata, OAuthHttpClient, default_oauth_http_client,
+    AuthError, AuthorizationManager, AuthorizationMetadata, OAuthHttpClient,
+    default_oauth_http_client,
 };
 use std::sync::{Arc, OnceLock};
 
@@ -80,11 +81,18 @@ fn prefer_cached<T: Clone>(cached: Option<&T>, built: T) -> T {
 /// start (no stored credential) leaves the client unconfigured; the connection
 /// then fails with an actionable authorization error so the user can sign in.
 ///
+/// When the server configures an explicit `authorizationServer`, that URL is
+/// pinned as the manager's expected issuer before any metadata is resolved or
+/// set, so every later discovery/configuration step rejects metadata naming a
+/// different (or no) issuer instead of silently trusting it.
+///
 /// # Errors
 ///
-/// Returns [`McpError::InitializeFailed`](crate::error::McpError::InitializeFailed)
-/// when discovery, credential loading,
-/// or client configuration fails.
+/// Returns [`McpError::AuthRequired`](crate::error::McpError::AuthRequired)
+/// when the configured or discovered authorization-server issuer does not match
+/// the expected issuer, and
+/// [`McpError::InitializeFailed`](crate::error::McpError::InitializeFailed)
+/// when discovery, credential loading, or client configuration fails.
 pub(crate) async fn build_auth_client(
     config: &McpServerConfig,
     url: &str,
@@ -92,23 +100,6 @@ pub(crate) async fn build_auth_client(
     client: reqwest::Client,
 ) -> Result<rmcp::transport::auth::AuthClient<reqwest::Client>, crate::error::McpError> {
     use rmcp::transport::auth::{AuthClient, OAuthClientConfig};
-
-    let mut manager =
-        AuthorizationManager::new_with_oauth_http_client(url, shared_oauth_http_client()?)
-            .await
-            .map_err(|e| {
-                crate::error::McpError::InitializeFailed(format!(
-                    "OAuth discovery init failed: {e}"
-                ))
-            })?;
-
-    let backend = wiring.backend.clone();
-    let loaded = tokio::task::spawn_blocking(move || backend.load())
-        .await
-        .map_err(|e| {
-            crate::error::McpError::InitializeFailed(format!("credential load task failed: {e}"))
-        })?
-        .map_err(crate::error::McpError::InitializeFailed)?;
 
     // A configured `authorizationServer` overrides discovery at connect exactly
     // as it does at sign-in: the server names its authorization server explicitly
@@ -121,13 +112,43 @@ pub(crate) async fn build_auth_client(
         McpTransport::Stdio { .. } => None,
     };
 
+    let mut manager =
+        AuthorizationManager::new_with_oauth_http_client(url, shared_oauth_http_client()?)
+            .await
+            .map_err(|e| {
+                crate::error::McpError::InitializeFailed(format!(
+                    "OAuth discovery init failed: {e}"
+                ))
+            })?;
+    if let Some(as_url) = explicit_as.as_deref() {
+        // Pin the main manager to the configured authorization server before
+        // any metadata is resolved or set (rmcp refuses the setter once metadata
+        // exists). This applies whether or not a stored grant is present, so
+        // every later discovery and `configure_client` validates against it.
+        manager.set_expected_issuer(as_url).map_err(|e| {
+            map_auth_error(
+                &config.slug,
+                "OAuth expected issuer configuration failed",
+                e,
+            )
+        })?;
+    }
+
+    let backend = wiring.backend.clone();
+    let loaded = tokio::task::spawn_blocking(move || backend.load())
+        .await
+        .map_err(|e| {
+            crate::error::McpError::InitializeFailed(format!("credential load task failed: {e}"))
+        })?
+        .map_err(crate::error::McpError::InitializeFailed)?;
+
     if let Some(view) = loaded.as_ref().and_then(ServiceCredential::as_oauth)
         && view.kind == OAuthKind::Mcp
     {
         let client_id = view.client_id.map(str::to_string);
         let client_secret = view.client_secret.map(str::to_string);
         let granted_scopes = view.granted_scopes.to_vec();
-        let metadata = resolve_metadata(&manager, explicit_as.as_deref()).await?;
+        let metadata = resolve_metadata(&config.slug, &manager, explicit_as.as_deref()).await?;
         // Arm the adapter to withhold the stored grant when its issuer no longer
         // matches the one discovered here (a re-pointed server), so the token is
         // never sent; the connect then surfaces a re-login.
@@ -151,11 +172,9 @@ pub(crate) async fn build_auth_client(
         if let Some(secret) = client_secret {
             oauth_config = oauth_config.with_client_secret(secret);
         }
-        manager.configure_client(oauth_config).map_err(|e| {
-            crate::error::McpError::InitializeFailed(format!(
-                "OAuth client configuration failed: {e}"
-            ))
-        })?;
+        manager
+            .configure_client(oauth_config)
+            .map_err(|e| map_auth_error(&config.slug, "OAuth client configuration failed", e))?;
     } else {
         // No usable stored grant: install the adapter anyway so a later
         // connect-time `save` (a fresh interactive grant) is persisted.
@@ -172,21 +191,26 @@ pub(crate) async fn build_auth_client(
 ///
 /// With no `authorizationServer` override, rmcp discovers the authorization
 /// server from the resource URL (RFC 9728 protected-resource metadata, the
-/// `WWW-Authenticate` challenge, then the RFC 8414 / OIDC well-known paths).
-/// rmcp's `AuthorizationManager` has no explicit-issuer setter, so a configured
-/// `authorizationServer` — the case where the AS is not reachable through the
-/// resource at all — is resolved by running rmcp's own discovery against the
+/// `WWW-Authenticate` challenge, then the RFC 8414 / OIDC well-known paths);
+/// the main manager's expected issuer is unset, so discovery keeps choosing
+/// whichever authorization server the resource names.
+///
+/// With an override, the authorization server may not be reachable through the
+/// resource at all, so a separate resolver runs rmcp's discovery against the
 /// override URL (its candidate set includes the `OpenID` Connect appended form)
-/// and seeding the result back onto this manager. The manager's base URL stays
-/// the resource, so the RFC 8707 `resource` parameter the refresh sends remains
-/// the MCP endpoint rather than the authorization server.
+/// and the result is seeded back onto the main manager. The resolver is pinned
+/// to the override URL as its expected issuer before resolving, so metadata
+/// fetched from that URL must name that issuer. The main manager's base URL
+/// stays the resource, so the RFC 8707 `resource` parameter the refresh sends
+/// remains the MCP endpoint rather than the authorization server.
 async fn resolve_metadata(
+    slug: &str,
     manager: &AuthorizationManager,
     explicit_as: Option<&str>,
 ) -> Result<AuthorizationMetadata, crate::error::McpError> {
     let resolution = match explicit_as {
         Some(as_url) => {
-            let resolver = AuthorizationManager::new_with_oauth_http_client(
+            let mut resolver = AuthorizationManager::new_with_oauth_http_client(
                 as_url,
                 shared_oauth_http_client()?,
             )
@@ -196,19 +220,58 @@ async fn resolve_metadata(
                     "OAuth discovery init failed: {e}"
                 ))
             })?;
+            // The operator configured this URL as the authorization server, so
+            // the metadata it serves must name that same issuer.
+            resolver.set_expected_issuer(as_url).map_err(|e| {
+                map_auth_error(slug, "OAuth expected issuer configuration failed", e)
+            })?;
             resolver.resolve_metadata().await
         }
         None => manager.resolve_metadata().await,
     }
-    .map_err(|e| {
-        crate::error::McpError::InitializeFailed(format!("OAuth metadata discovery failed: {e}"))
-    })?;
+    .map_err(|e| map_auth_error(slug, "OAuth metadata discovery failed", e))?;
     Ok(resolution.metadata)
+}
+
+/// Map an `rmcp` auth error onto this crate's error type.
+///
+/// An authorization-server issuer mismatch (or a missing issuer) is an
+/// operator-fixable configuration failure, so it surfaces as an actionable
+/// [`McpError::AuthRequired`](crate::error::McpError::AuthRequired) naming the
+/// server and telling the operator which issuer was expected; every other
+/// failure keeps its existing `InitializeFailed` context.
+fn map_auth_error(slug: &str, context: &str, error: AuthError) -> crate::error::McpError {
+    use crate::error::McpError;
+    match error {
+        AuthError::AuthorizationServerMismatch {
+            expected_issuer,
+            received_issuer,
+        } => McpError::AuthRequired {
+            server: slug.to_string(),
+            hint: format!(
+                "the authorization-server issuer did not match: expected {expected_issuer}, \
+                 discovered {received_issuer}; check this server's \"oauth\" \
+                 \"authorizationServer\" (or the server's advertised metadata) and sign in \
+                 again with `mcp login <slug>`"
+            ),
+        },
+        AuthError::AuthorizationServerMissingIssuer { expected_issuer } => McpError::AuthRequired {
+            server: slug.to_string(),
+            hint: format!(
+                "the authorization-server metadata did not name its issuer (expected \
+                 {expected_issuer}); check this server's \"oauth\" \"authorizationServer\" \
+                 and sign in again with `mcp login <slug>`"
+            ),
+        },
+        other => McpError::InitializeFailed(format!("{context}: {other}")),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::prefer_cached;
+    use super::{map_auth_error, prefer_cached};
+    use crate::error::McpError;
+    use rmcp::transport::auth::AuthError;
 
     /// The stored client wins over a freshly built one, and a missing cache
     /// entry takes the fresh build. Resolving the race this way is what keeps
@@ -217,5 +280,55 @@ mod tests {
     fn prefer_cached_keeps_the_stored_value() {
         assert_eq!(prefer_cached(Some(&1u8), 2), 1, "the stored value wins");
         assert_eq!(prefer_cached(None, 2), 2, "nothing stored takes the build");
+    }
+
+    #[test]
+    fn issuer_errors_map_to_actionable_auth_required() {
+        let mismatch = map_auth_error(
+            "docs",
+            "OAuth metadata discovery failed",
+            AuthError::AuthorizationServerMismatch {
+                expected_issuer: "https://a.example".into(),
+                received_issuer: "https://b.example".into(),
+            },
+        );
+        match mismatch {
+            McpError::AuthRequired { server, hint } => {
+                assert_eq!(server, "docs");
+                assert!(hint.contains("https://a.example"), "{hint}");
+                assert!(hint.contains("https://b.example"), "{hint}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let missing = map_auth_error(
+            "docs",
+            "OAuth metadata discovery failed",
+            AuthError::AuthorizationServerMissingIssuer {
+                expected_issuer: "https://a.example".into(),
+            },
+        );
+        match missing {
+            McpError::AuthRequired { server, hint } => {
+                assert_eq!(server, "docs");
+                assert!(hint.contains("https://a.example"), "{hint}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn other_auth_errors_keep_their_initialize_failed_context() {
+        let err = map_auth_error(
+            "docs",
+            "OAuth metadata discovery failed",
+            AuthError::AuthorizationRequired,
+        );
+        match err {
+            McpError::InitializeFailed(msg) => {
+                assert!(msg.contains("OAuth metadata discovery failed"), "{msg}");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

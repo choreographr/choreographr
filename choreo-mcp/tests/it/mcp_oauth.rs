@@ -155,6 +155,17 @@ enum TokenMode {
     InvalidGrant,
 }
 
+/// How the mock `/as` override metadata names its issuer.
+#[derive(Clone, Copy)]
+enum OverrideIssuer {
+    /// Advertise the override URL's own issuer (the matching case).
+    Match,
+    /// Advertise a different issuer than the override URL.
+    Different,
+    /// Omit the `issuer` field entirely.
+    Missing,
+}
+
 /// Shared state a mock server connection handler reads.
 struct MockState {
     issuer: String,
@@ -162,6 +173,8 @@ struct MockState {
     token_mode: TokenMode,
     /// The MCP endpoint demands a scope the client never holds (403).
     require_scope: bool,
+    /// How the `/as` override metadata names its issuer.
+    override_issuer: OverrideIssuer,
     token_hits: AtomicUsize,
     /// The `Authorization` header of each POST to the MCP endpoint, in order.
     mcp_auth_headers: Mutex<Vec<String>>,
@@ -178,6 +191,14 @@ struct MockAuthServer {
 
 impl MockAuthServer {
     fn start(token_mode: TokenMode, require_scope: bool) -> Self {
+        Self::start_with_override_issuer(token_mode, require_scope, OverrideIssuer::Match)
+    }
+
+    fn start_with_override_issuer(
+        token_mode: TokenMode,
+        require_scope: bool,
+        override_issuer: OverrideIssuer,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
         let addr = listener.local_addr().expect("mock addr");
         let issuer = format!("http://{addr}");
@@ -186,6 +207,7 @@ impl MockAuthServer {
             valid_token: "at-1".to_string(),
             token_mode,
             require_scope,
+            override_issuer,
             token_hits: AtomicUsize::new(0),
             mcp_auth_headers: Mutex::new(Vec::new()),
         });
@@ -306,14 +328,22 @@ fn handle_connection(mut stream: TcpStream, state: &MockState) {
         // the resource's paths leads here, so a connect can reach it only through
         // the override.
         ("GET", "/as/.well-known/openid-configuration") => {
-            let body = serde_json::json!({
-                "issuer": format!("{}/as", state.issuer),
+            let issuer = match state.override_issuer {
+                OverrideIssuer::Match => Some(format!("{}/as", state.issuer)),
+                OverrideIssuer::Different => Some(format!("{}/other", state.issuer)),
+                // Omit `issuer` entirely: the metadata names no issuer at all.
+                OverrideIssuer::Missing => None,
+            };
+            let mut body = serde_json::json!({
                 "authorization_endpoint": format!("{}/as/authorize", state.issuer),
                 "token_endpoint": format!("{}/as/token", state.issuer),
                 "registration_endpoint": format!("{}/as/register", state.issuer),
                 "scopes_supported": ["openid"],
-            })
-            .to_string();
+            });
+            if let (Some(issuer), Some(object)) = (issuer, body.as_object_mut()) {
+                object.insert("issuer".to_string(), serde_json::json!(issuer));
+            }
+            let body = body.to_string();
             write_response(&mut stream, "200 OK", "application/json", "", &body);
         }
         // Any other GET (the protected-resource probes, the OIDC candidates,
@@ -553,6 +583,98 @@ fn connect_honors_the_authorization_server_override() {
         stored.as_oauth().expect("oauth credential").refresh_token,
         Some("rt-rotated"),
         "the refresh completed and rotated the durable grant"
+    );
+}
+
+/// A configured `authorizationServer` whose metadata names a DIFFERENT issuer
+/// must fail closed: rmcp rejects the mismatch before any token request, so the
+/// token endpoint is never hit and no bearer is sent.
+#[test]
+#[ignore = "integration: binds a local mock authorization server"]
+fn configured_authorization_server_rejects_a_mismatched_issuer() {
+    watchdog();
+    let mock = MockAuthServer::start_with_override_issuer(
+        TokenMode::Rotate,
+        false,
+        OverrideIssuer::Different,
+    );
+    let as_url = format!("{}/as", mock.issuer);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credential.json");
+    seed_mcp_grant(&path, &as_url, &mock.mcp_url);
+    let backend = FileBackend::new(path);
+
+    let mut config = http_config("docs", &mock.mcp_url);
+    if let McpTransport::Http { oauth, .. } = &mut config.transport {
+        *oauth = Some(McpOAuthConfig {
+            authorization_server: Some(as_url),
+            ..McpOAuthConfig::default()
+        });
+    }
+    let wiring = McpAuthWiring {
+        key: credential_key_for(&config).expect("key"),
+        backend,
+    };
+
+    let err = McpServer::connect_with_auth(&config, None, Some(wiring))
+        .err()
+        .expect("a mismatched authorization-server issuer must fail closed");
+    assert!(
+        matches!(err, McpError::AuthRequired { .. }),
+        "expected AuthRequired, got: {err:?}"
+    );
+    assert_eq!(mock.token_hits(), 0, "no token request may be made");
+    assert!(
+        mock.mcp_auth_headers().iter().all(|h| h != "Bearer at-1"),
+        "no bearer may reach the endpoint: {:?}",
+        mock.mcp_auth_headers()
+    );
+}
+
+/// A configured `authorizationServer` whose metadata OMITS the issuer must also
+/// fail closed: with an expected issuer pinned, metadata naming none is refused
+/// before any token request.
+#[test]
+#[ignore = "integration: binds a local mock authorization server"]
+fn configured_authorization_server_rejects_metadata_missing_its_issuer() {
+    watchdog();
+    let mock = MockAuthServer::start_with_override_issuer(
+        TokenMode::Rotate,
+        false,
+        OverrideIssuer::Missing,
+    );
+    let as_url = format!("{}/as", mock.issuer);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("credential.json");
+    seed_mcp_grant(&path, &as_url, &mock.mcp_url);
+    let backend = FileBackend::new(path);
+
+    let mut config = http_config("docs", &mock.mcp_url);
+    if let McpTransport::Http { oauth, .. } = &mut config.transport {
+        *oauth = Some(McpOAuthConfig {
+            authorization_server: Some(as_url),
+            ..McpOAuthConfig::default()
+        });
+    }
+    let wiring = McpAuthWiring {
+        key: credential_key_for(&config).expect("key"),
+        backend,
+    };
+
+    let err = McpServer::connect_with_auth(&config, None, Some(wiring))
+        .err()
+        .expect("metadata missing its issuer must fail closed");
+    assert!(
+        matches!(err, McpError::AuthRequired { .. }),
+        "expected AuthRequired, got: {err:?}"
+    );
+    assert_eq!(mock.token_hits(), 0, "no token request may be made");
+    assert!(
+        mock.mcp_auth_headers().iter().all(|h| h != "Bearer at-1"),
+        "no bearer may reach the endpoint: {:?}",
+        mock.mcp_auth_headers()
     );
 }
 
