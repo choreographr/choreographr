@@ -351,7 +351,11 @@ gui-android args="assembleDebug":
     # dir (android/app/src/main/jniLibs/<abi>/libchoreo_gui.so). --lib builds
     # only the library target, and the release profile matches what the APK
     # packages (the dev profile's native-CPU rustflags would be wrong anyway).
-    cargo ndk -t arm64-v8a -t x86_64 \
+    # cargo-ndk's default platform is API 21 and it exports ANDROID_PLATFORM
+    # with that value; Slint's android-build reads ANDROID_PLATFORM and looks
+    # for platforms/android-<value>/android.jar. The SDK installs the compileSdk
+    # platform (35) and 34, not 21 — so pass the API level Gradle compiles against.
+    cargo ndk -P 35 -t arm64-v8a -t x86_64 \
         -o android/app/src/main/jniLibs \
         build --release --lib -p choreo-gui
     command -v gradle >/dev/null 2>&1 || {
