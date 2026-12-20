@@ -800,9 +800,10 @@ D1 plus the async/streaming shape of the transport:
    `alloy` (choreo-blockchain's RPC stack). Declaring it directly — rather than
    only through rmcp's feature — makes choreo-mcp, rmcp, and alloy share one
    compiled reqwest 0.13.5. A ureq transport here would have put two HTTP
-   clients on the MCP path. (The lock's *other* reqwest major, 0.12.28, comes
-   from `blitz-net` → `dioxus-native` → `choreo-gui` and predates MCP;
-   `deny.toml` keeps `multiple-versions = "warn"`.)
+   clients on the MCP path. (At the time of writing the lock's *other* reqwest
+   major, 0.12.28, came from `blitz-net` → `dioxus-native` → `choreo-gui` and
+   predated MCP; the GUI's move to Slint/Skia dropped it, so the lock now
+   carries one reqwest. `deny.toml` keeps `multiple-versions = "warn"`.)
 4. **We build the client for policy, not plumbing.** `choreo-mcp` constructs
    the `reqwest::Client` itself to set `connect_timeout` (the server's request
    timeout), disable idle pooling and redirects (matching rmcp's defaults; a
@@ -1494,7 +1495,7 @@ The feature-row flip (D9) still waits on the default-on change.
 |---|---|
 | Dependency weight is paid by default builds (tokio/reqwest/rustls via rmcp, D9) | `rmcp` stays `default-features = false` with only the needed transports; the named feature remains the opt-out (`--no-default-features`; iOS keeps `default-features = false`). The cost is measured, not assumed: ~+11 MB (~+21.7%, 50.9 → 61.9 MB) on a local release build, recorded in `scripts/release.sh`. P1 scoped rmcp to `client` + `transport-child-process`; P2 added `transport-streamable-http-client-reqwest` and `reqwest` 0.13 (shared with rmcp and alloy — D11). |
 | Tool-list refresh needs the shared `Arc<ToolRegistry>` replaced | `DaemonState::tool_registry` is a process-wide `Arc<ArcSwap<ToolRegistry>>` shared into every session and request worker; the daemon command loop is its single writer, rebuilds it (`build_tool_registry`: core tools + platform bridge + `McpManager::register_all`) on an `McpListChanged` event, and stores it once atomically. Readers load lock-free, so in-flight holders keep the old `Arc` and every live session observes the refreshed catalogue on its next request — no restart. (The same single-writer `ArcSwap` exception as the provider catalog.) |
-| Two `reqwest` majors in the lockfile (0.12.28 via `blitz-net`/`dioxus-native` → `choreo-gui`; 0.13.5 shared by `alloy` + `rmcp` + `choreo-mcp`) | The duplicate predates MCP and belongs to the GUI renderer; the MCP path shares one 0.13 build (D11). `deny.toml` keeps `multiple-versions = "warn"`. |
+| Two `reqwest` majors in the lockfile (0.12.28 via `blitz-net`/`dioxus-native` → `choreo-gui`; 0.13.5 shared by `alloy` + `rmcp` + `choreo-mcp`) | The duplicate predated MCP and belonged to the GUI renderer; the MCP path shared one 0.13 build (D11). The GUI's move to Slint/Skia removed the 0.12 build, so the lock now carries a single reqwest. `deny.toml` keeps `multiple-versions = "warn"`. |
 | rmcp API churn (3.x is moving fast) | Pin `3.5`, upgrade deliberately; the blocking facade isolates the daemon from rmcp types (rmcp types do not cross the crate boundary). |
 | Sidecar runtime + threads complicate shutdown | Follow the `choreo-content` runtime pattern; dispatcher replies are bounded; `shutdown_all` joins with deadlines. **Landed** (`0a85184`): a stubborn-server fixture (ignores stdin EOF) backs both a `choreo-mcp` and a daemon test proving shutdown returns within its bounded wait. |
 | (M1) Remote servers that require OAuth have no credential path until P3 | Document the static-token `headers` workaround (P5 docs); the P5 actionable `401`/`403` error names both options, so the failure explains itself. |

@@ -67,8 +67,8 @@ I validated feasibility end-to-end (2026-09-19) with `cargo-zigbuild` + zig
   riscv64 `libdav1d` via cross pkg-config) — it is off by default and stays off.
 - `ring` has no RISC-V assembly, so it uses its portable C path (correct, just
   unaccelerated). `secp256k1-sys`, `pdf-inspector`, `ckb-vm`, `structured-zstd`,
-  `heif-oxide` all build. `choreo-gui` (dioxus/blitz/wgpu) is not shipped and
-  is out of scope.
+  `heif-oxide` all build. `choreo-gui` (Slint/Skia) is not shipped and is out
+  of scope.
 
 **Net:** no choreographr source changes are required. The blockers are
 dependency-side.
@@ -294,7 +294,7 @@ Dependencies: 0 → 1 → (2) → (3) → (4) → 5.
 
 ## 10. Out of scope / future work
 
-- `choreo-gui` (dioxus/blitz/wgpu) on riscv — heavy C/GTK stack, not shipped.
+- `choreo-gui` (Slint/Skia) on riscv — heavy C/GTK stack, not shipped.
 - `avif` decode on riscv (drag in a `libdav1d` riscv build) — opt-in only.
 - A riscv **source** package (AUR `makedepends=(zig)`) vs the prebuilt `-bin`.
 - A riscv64 **native** CI runner (cross + QEMU is sufficient).

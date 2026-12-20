@@ -378,7 +378,7 @@ committed after it.)
 
 - **OpenBSD / DragonFly** — Tier 3; nightly `build-std` + (OpenBSD) a rustls
   provider switch.
-- **`choreo-gui` (Dioxus/Blitz/wgpu)** — already excluded from every release
+- **`choreo-gui` (Slint/Skia)** — already excluded from every release
   job; would need Vulkan/mesa; not shipped.
 - **FreeBSD power/suspend monitor** — `devctl(4)`/ACPI; inert fallback is fine
   for v1.

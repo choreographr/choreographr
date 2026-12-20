@@ -398,7 +398,7 @@ Dependencies: 0 → 1 (gate) → 2 → 3 → 4 → 5.
 ## 11. Out of scope / future work
 
 - 16 MB (and generally <128 MB) boards — out on RAM.
-- `choreo-gui` (dioxus/blitz/wgpu) on MIPS — heavy C/GTK stack, not shipped.
+- `choreo-gui` (Slint/Skia) on MIPS — heavy C/GTK stack, not shipped.
 - `mimalloc` / `aws-lc-sys` on MIPS — would need real porting; avoided.
 - `avif` decode on MIPS — needs a cross `libdav1d`; opt-in only.
 - A MIPS **native** CI runner (cross + QEMU is sufficient).
