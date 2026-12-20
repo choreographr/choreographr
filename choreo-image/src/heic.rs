@@ -10,12 +10,13 @@
 //!
 //! [`decode_heic`] decodes through `heifer`'s sRGB entry point, which converts
 //! from the container's embedded ICC profile when it has one and otherwise from
-//! its `nclx` colour description. That is why the buffer this module returns is
-//! already sRGB and is deliberately **not** passed through `crate::colour`: a
-//! second conversion would double-apply the source space. A file whose colour
-//! `heifer` cannot convert (a non-RGB input profile, or a PQ/HLG transfer) still
-//! decodes — the coded samples are kept and logged, because a colour tag must
-//! never fail an otherwise good photograph.
+//! its `nclx` colour description (tone-mapping PQ/HLG HDR to SDR). That is why
+//! the buffer this module returns is already sRGB and is deliberately **not**
+//! passed through `crate::colour`: a second conversion would double-apply the
+//! source space. A file whose colour `heifer` cannot convert (a non-RGB input
+//! profile, or a transfer characteristic it does not map) still decodes — the
+//! coded samples are kept and logged, because a colour tag must never fail an
+//! otherwise good photograph.
 //!
 //! # Budgets
 //!

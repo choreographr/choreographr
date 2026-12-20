@@ -45,8 +45,9 @@ fn encode(width: u32, height: u32, format: heifer::EncodeFormat) -> Vec<u8> {
     let options = heifer::EncodeOptions::new()
         // Every core, so a `grid`'s tiles are encoded in parallel. Each tile is
         // coded independently, so this changes the wall time and not the bytes.
-        .with_max_threads(0);
-    heifer::encode_rgba8_with_format(width, height, &rgba, format, &options).expect("encode a heic")
+        .with_max_threads(0)
+        .with_format(format);
+    heifer::encode_rgba8(width, height, &rgba, &options).expect("encode a heic")
 }
 
 /// Rewrite the container's `nclx` colour description in place.
@@ -183,13 +184,13 @@ fn decode_heic_applies_the_nclx_colour_description() {
 
 #[test]
 fn decode_heic_keeps_the_coded_samples_when_the_colour_space_is_unsupported() {
-    // PQ (`nclx` transfer 16) is HDR: `heifer` refuses to convert it to 8-bit
-    // sRGB. That must not fail the photo — the coded samples come back, exactly
-    // as an untagged source is handled.
+    // Transfer 17 (SMPTE ST 428-1) is one `heifer` does not convert. That must
+    // not fail the photo — the coded samples come back, exactly as an untagged
+    // source is handled.
     let heic = patch_nclx(
         &encode(32, 32, heifer::EncodeFormat::Lossless),
         9,
-        16, // PQ / SMPTE ST 2084
+        17, // SMPTE ST 428-1 (DCDM)
     );
     assert!(
         heifer::decode_srgb_rgba8(&heic, &heifer::Options::default()).is_err(),
@@ -202,6 +203,26 @@ fn decode_heic_keeps_the_coded_samples_when_the_colour_space_is_unsupported() {
     assert_eq!(
         first_pixel(&ours),
         [coded.data[0], coded.data[1], coded.data[2]]
+    );
+}
+
+#[test]
+fn decode_heic_tone_maps_a_pq_hdr_colour_description() {
+    // PQ (`nclx` transfer 16) is HDR: `heifer` now tone-maps it to SDR for its
+    // sRGB entry point instead of refusing the conversion. The sRGB entry point
+    // must therefore succeed and its converted samples are what our decode
+    // returns.
+    let heic = patch_nclx(
+        &encode(32, 32, heifer::EncodeFormat::Lossless),
+        9,
+        16, // PQ / SMPTE ST 2084
+    );
+    let converted = heifer::decode_srgb_rgba8(&heic, &heifer::Options::default())
+        .expect("heifer tone-maps PQ to sRGB");
+    let ours = decode_heic(&heic).expect("a PQ-tagged heic should decode");
+    assert_eq!(
+        first_pixel(&ours),
+        [converted.data[0], converted.data[1], converted.data[2]]
     );
 }
 

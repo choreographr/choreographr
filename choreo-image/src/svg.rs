@@ -22,7 +22,7 @@
 //! renders a whole frame scaled to fit its cell — different targets, same
 //! policy.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use image::RgbaImage;
 /// The renderer's two type-carrying crates, re-exported so a caller can name the
@@ -46,27 +46,37 @@ pub const MAX_SVG_DEPTH: u32 = 256;
 
 /// The one [`usvg::Options`] every parse in the process shares.
 ///
+/// The policy value is fixed for the life of the process; the font catalogue
+/// lives in [`FONTS`] and is loaded separately by the resolver.
+static OPTIONS: LazyLock<usvg::Options> = LazyLock::new(|| {
+    // `max_depth` is set in the initializer rather than by reassignment so the
+    // policy and the rest of the defaults are read in one place.
+    usvg::Options {
+        max_depth: MAX_SVG_DEPTH,
+        ..usvg::Options::default()
+    }
+});
+
+/// The one process-wide font resolver every parse shares.
+///
 /// Built lazily because loading the system font database scans the OS font
-/// directories, which costs far more than parsing a document: `Options` holds
-/// its `fontdb` behind an `Arc`, so one scan serves every render. Fonts are
-/// load-bearing rather than cosmetic — they decide the metrics `usvg` reports for
-/// `<text>`, which feeds `Tree::size()` and therefore the geometry a caller
-/// renders into. A failure to load is non-fatal: glyphs that cannot be resolved
-/// are skipped.
+/// directories, which costs far more than parsing a document: one scan serves
+/// every render. Fonts are load-bearing rather than cosmetic — they decide the
+/// metrics `usvg` reports for `<text>`, which feeds `Tree::size()` and therefore
+/// the geometry a caller renders into. A failure to load is non-fatal: glyphs
+/// that cannot be resolved are skipped.
 ///
 /// The catalogue is fixed for the life of the process, so a font installed while
 /// the daemon or TUI runs is picked up on the next start. That is the right trade
 /// for a long-lived process: nothing here is content-dependent, and a re-scan per
 /// image would put a filesystem walk in the vision and display paths.
-static OPTIONS: LazyLock<usvg::Options<'static>> = LazyLock::new(|| {
-    // `max_depth` is set in the initializer rather than by reassignment so the
-    // policy and the rest of the defaults are read in one place.
-    let mut options = usvg::Options {
-        max_depth: MAX_SVG_DEPTH,
-        ..usvg::Options::default()
-    };
-    Arc::make_mut(&mut options.fontdb).load_system_fonts();
-    options
+static FONTS: LazyLock<usvg::FontdbResolver> = LazyLock::new(usvg::FontdbResolver::system);
+
+/// The shared [`usvg::Resolvers`] pairing [`FONTS`] with the default image
+/// href resolution.
+static RESOLVERS: LazyLock<usvg::Resolvers<'static>> = LazyLock::new(|| usvg::Resolvers {
+    font: &*FONTS,
+    ..usvg::Resolvers::default()
 });
 
 /// Why an SVG could not be rasterized.
@@ -99,11 +109,12 @@ pub enum RenderError {
 
 /// Parse SVG bytes into a resolved [`usvg::Tree`].
 ///
-/// Applies the shared [`Options`](usvg::Options) — the [`MAX_SVG_DEPTH`] nesting cap and the
-/// process-wide system font database — so every caller admits the same documents
-/// and sizes `<text>` the same way. The returned tree carries absolute transforms
-/// and resolved references: it is what [`render`] consumes, and `Tree::size()`
-/// reports the viewport in the user units a caller's crop or scale math works in.
+/// Applies the shared [`Options`](usvg::Options) and [`Resolvers`](usvg::Resolvers) — the
+/// [`MAX_SVG_DEPTH`] nesting cap and the process-wide system font database — so every
+/// caller admits the same documents and sizes `<text>` the same way. The returned tree
+/// carries absolute transforms and resolved references: it is what [`render`] consumes,
+/// and `Tree::size()` reports the viewport in the user units a caller's crop or scale
+/// math works in.
 ///
 /// # Errors
 ///
@@ -114,7 +125,7 @@ pub enum RenderError {
 /// ([`usvg::Error::ElementsLimitReached`]), or nest deeper than [`MAX_SVG_DEPTH`]
 /// ([`usvg::Error::ParsingFailed`], carrying the XML parser's node/depth limit).
 pub fn parse(data: &[u8]) -> Result<usvg::Tree, usvg::Error> {
-    usvg::Tree::from_data(data, &OPTIONS)
+    usvg::Tree::from_data(data, &OPTIONS, &RESOLVERS)
 }
 
 /// Rasterize a parsed SVG into an RGBA image of exactly `width`×`height`.
