@@ -351,11 +351,26 @@ gui-android args="assembleDebug":
     # dir (android/app/src/main/jniLibs/<abi>/libchoreo_gui.so). --lib builds
     # only the library target, and the release profile matches what the APK
     # packages (the dev profile's native-CPU rustflags would be wrong anyway).
-    # cargo-ndk's default platform is API 21 and it exports ANDROID_PLATFORM
-    # with that value; Slint's android-build reads ANDROID_PLATFORM and looks
-    # for platforms/android-<value>/android.jar. The SDK installs the compileSdk
-    # platform (35) and 34, not 21 — so pass the API level Gradle compiles against.
-    cargo ndk -P 35 -t arm64-v8a -t x86_64 \
+    #
+    # -P is the MINIMUM API level the native code is compiled for — cargo-ndk
+    # puts it in the clang target (`--target=<triple>26`) and exports
+    # ANDROID_PLATFORM with it — so it must be the manifest's minSdk (26), not
+    # the compileSdk (35): compiling against 35 lets Skia/the runtime reference
+    # symbols that are missing on the Android 8–14 devices minSdk promises.
+    #
+    # Slint's android-activity build script separately resolves
+    # platforms/android-<ANDROID_PLATFORM>/android.jar, which is why the native
+    # level cannot just stay at cargo-ndk's default 21 (no android-21 platform
+    # is installed and the script panics with "No Android platforms found").
+    # ANDROID_JAR is honoured BEFORE ANDROID_PLATFORM by the resolver, so point
+    # it at the compileSdk jar and the two levels stop fighting.
+    android_jar="$ANDROID_HOME/platforms/android-35/android.jar"
+    [ -f "$android_jar" ] || {
+        echo "error: missing $android_jar — install SDK platform 35 (android sdk install platforms/android-35)" >&2
+        exit 1
+    }
+    export ANDROID_JAR="$android_jar"
+    cargo ndk -P 26 -t arm64-v8a -t x86_64 \
         -o android/app/src/main/jniLibs \
         build --release --lib -p choreo-gui
     command -v gradle >/dev/null 2>&1 || {
