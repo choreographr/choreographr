@@ -5,11 +5,27 @@
 
 import { Button, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
 
-// One transcript row: `kind` identifies the source (see src/ui.rs's KIND_*
-// constants), `label` is the optional heading shown above the body, and `body`
-// carries either plain text or Slint markdown-styled text.
+// What a transcript row came from. Declared here rather than as integers in
+// src/ui/projection.rs so the two sides cannot drift: the delegate styles each
+// row from it and the Rust projection matches it exhaustively.
+export enum RowKind {
+    turn-header,
+    undone,
+    user,
+    reasoning,
+    assistant,
+    tool-call,
+    tool-result,
+    image,
+    error,
+    status,
+}
+
+// One transcript row: `kind` names its source, `label` is the optional heading
+// shown above the body, and `body` carries either plain text or Slint
+// markdown-styled text.
 export struct TranscriptRow {
-    kind: int,
+    kind: RowKind,
     label: string,
     body: styled-text,
 }
@@ -140,12 +156,26 @@ export component MainWindow inherits Window {
 
                     if row.label != "": Text {
                         text: row.label;
-                        color: #8b949e;
+                        // Only errors shout; every other kind keeps the
+                        // subdued heading colour.
+                        color: row.kind == RowKind.error ? #f85149 : #8b949e;
                         font-size: 12px;
                         horizontal-stretch: 1;
                     }
                     StyledText {
                         text: row.body;
+                        // The row kind drives the body colour: errors stand
+                        // out, the machine-generated rows (tool call/result,
+                        // image) and the status/reasoning/undone lines recede,
+                        // and the conversation itself is body text.
+                        default-color: row.kind == RowKind.error ? #f85149
+                            : (row.kind == RowKind.status
+                                || row.kind == RowKind.reasoning
+                                || row.kind == RowKind.tool-call
+                                || row.kind == RowKind.tool-result
+                                || row.kind == RowKind.image
+                                || row.kind == RowKind.undone) ? #8b949e
+                            : #e6edf3;
                         horizontal-stretch: 1;
                     }
                 }

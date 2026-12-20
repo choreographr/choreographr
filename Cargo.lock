@@ -2885,7 +2885,6 @@ dependencies = [
 name = "choreo-gui"
 version = "0.2.3"
 dependencies = [
- "base64 0.23.1",
  "choreo-client-core",
  "choreo-daemon",
  "choreo-keystore",

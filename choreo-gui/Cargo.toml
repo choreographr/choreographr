@@ -34,7 +34,6 @@ name = "choreo-gui"
 path = "src/bin/choreo-gui.rs"
 
 [dependencies]
-base64.workspace = true
 clap.workspace = true
 # Wipe the pending unlock key (secret material) when a rejection discards it.
 zeroize.workspace = true
@@ -43,8 +42,20 @@ zeroize.workspace = true
 # dependency tree. `backend-winit` drives the desktop window and iOS's
 # UIApplicationMain-backed event loop; `backend-android-activity-06` is the
 # Android native-activity backend (`slint::android::init` in lib.rs's
-# `android_main`); Skia is the renderer those backends draw with. The binary
-# skia-binaries crate downloads prebuilt Skia libraries at build time.
+# `android_main`); Skia is the renderer those backends draw with.
+#
+# BUILD-TIME DOWNLOAD, and why the GUI stays out of every shipped artifact: Skia
+# is not built from source here — skia-bindings fetches a prebuilt
+# `skia-binaries-<key>.tar.gz` from the rust-skia GitHub releases during
+# build.rs, with no checksum verification (upstream's "TODO: verify key"). So
+# the crate's build needs network access and compiles a downloaded binary blob
+# plus a large C++ tree. That is acceptable only because choreo-gui is not
+# released (no tarball/.deb/.rpm/Homebrew/AUR job builds it), stays off the
+# crates.io publish set (`publish = false`), and is excluded from `test-all`;
+# it DOES run under `clippy-strict`/`doc-check` (`--workspace`), so the commit
+# gate builds it and pays that cost once per dependency change. Do not move the
+# GUI into a shipped artifact without replacing the download with a pinned,
+# checksummed source build.
 slint = { version = "1.19", default-features = false, features = [
     "std",
     "compat-1-18",
