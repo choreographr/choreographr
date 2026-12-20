@@ -16,6 +16,9 @@
 //!   convention `image` uses, so a translucent fill reaches the model and the
 //!   terminal at the colour the SVG specifies.
 //!
+//! SVG filters are resolved by `usvg` 0.51's `filtra`-backed pipeline and drawn
+//! by [`render`]; no filter-specific policy lives here.
+//!
 //! The two halves are deliberately split: parsing is a policy decision and
 //! belongs here, while *how much* of the tree to draw is the caller's, because
 //! the daemon renders an optional crop region at native resolution and the TUI

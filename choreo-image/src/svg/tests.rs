@@ -61,6 +61,34 @@ fn a_translucent_fill_keeps_its_straight_alpha_colour() {
 }
 
 #[test]
+fn a_svg_filter_is_applied_through_parse_and_render() {
+    // A red fill through an `feColorMatrix` that moves the red channel onto
+    // green: the rendered interior pixel must be green, not the red the unfilter
+    // would produce. If the 0.51 filter pipeline were bypassed the render would
+    // be `#ff0000`, so this assertion pins that filters are applied end-to-end.
+    let body = r##"<defs><filter id="recolor"><feColorMatrix type="matrix" values="0 0 0 0 0  1 0 0 0 0  0 0 0 0 0  0 0 0 1 0"/></filter></defs><rect width="4" height="4" fill="#ff0000" filter="url(#recolor)"/>"##;
+    let tree = parse(document(body).as_bytes()).expect("a filtered document parses");
+    let image = render(&tree, tiny_skia::Transform::identity(), 4, 4).expect("rasterizes");
+
+    let [red, green, blue, alpha] = image.get_pixel(2, 2).0;
+    assert!(
+        red <= 5,
+        "the red channel must be zeroed by the matrix, got {red} in {:?}",
+        [red, green, blue, alpha]
+    );
+    assert!(
+        green >= 250,
+        "the red fill must arrive on the green channel (~255), got {green} in {:?}",
+        [red, green, blue, alpha]
+    );
+    assert_eq!(
+        (blue, alpha),
+        (0, 255),
+        "an opaque filtered rect has no blue and full alpha"
+    );
+}
+
+#[test]
 fn nesting_within_the_limit_parses() {
     let tree = parse(nested_groups(8).as_bytes()).expect("a shallow tree parses");
     assert_eq!(tree.size().width(), 4.0);
