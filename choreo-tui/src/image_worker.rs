@@ -3,9 +3,10 @@
 //! Terminal image protocols are expensive to encode, so the TUI offloads them
 //! to a single worker thread: the UI thread submits an [`ImageJob`] and later
 //! drains [`ImageResult`]s, keeping the render path free of blocking encodes.
-//! A job whose bytes fail to decode still yields a result (with
-//! `protocol: None`) so the caller can clear its pending marker and retry at a
-//! later frame rather than re-submitting every frame.
+//! A job whose bytes fail to decode or whose terminal-protocol encode fails
+//! still yields a result (with `protocol: None`) so the caller can clear its
+//! pending marker and retry at a later frame rather than re-submitting every
+//! frame.
 
 use choreo_proto::ImageMetadata;
 use crossbeam_channel as channel;
@@ -172,6 +173,15 @@ fn encode_job(picker: &Picker, job: &ImageJob) -> Result<StatefulProtocol, Strin
     // Trigger terminal-protocol-specific encoding (the expensive part),
     // which also caches the layout dimensions internally.
     protocol.resize_encode(&job.resize, job.cell_size);
+
+    // `resize_encode` stores its outcome on the protocol instead of returning
+    // it. Check it so an SMO `shm_write` failure (for example `/dev/shm`
+    // exhausted) or any other protocol encode error fails the job — the caller
+    // records the size as failed and can retry — rather than keeping a
+    // protocol that silently draws nothing.
+    if let Some(Err(err)) = protocol.last_encoding_result() {
+        return Err(format!("terminal image protocol encode failed: {err}"));
+    }
 
     Ok(protocol)
 }

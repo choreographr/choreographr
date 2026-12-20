@@ -48,6 +48,7 @@ pub use choreo_markdown::{
 use choreo_proto::ImageMetadata;
 use image::imageops::FilterType;
 use ratatui::layout::Size;
+use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::{Resize, picker::Picker, protocol::StatefulProtocol};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -126,12 +127,43 @@ impl RenderedImage {
     }
 }
 
+/// Options for [`Picker::from_query_stdio_with_options`].
+///
+/// On non-Windows this opts into Kitty's POSIX shared-memory-object (SMO)
+/// image transmission by supplying a fresh `/rtui-…` object name for the
+/// probe. The probe is harmless on terminals that do not answer it: the
+/// [`Picker`] only enables the shared-memory path when the terminal proves
+/// support with an `OK` reply, and where it does, Kitty transmits through a
+/// shared-memory object instead of inline base64.
+///
+/// `stdio` stays `None` so the probe uses stdin/stdout as usual and the event
+/// loop keeps reading stdin. On Windows no SMO capability can be reported, so
+/// the defaults are used.
+fn query_stdio_options() -> QueryStdioOptions {
+    #[cfg(not(windows))]
+    {
+        QueryStdioOptions {
+            kitty_shared_memory_object: QueryStdioOptions::probe_kitty_smo(),
+            ..QueryStdioOptions::default()
+        }
+    }
+    #[cfg(windows)]
+    {
+        QueryStdioOptions::default()
+    }
+}
+
 /// Build the terminal image picker, probing the terminal's graphics
 /// capabilities and falling back to half-block rendering when the query fails
 /// (for example, when stdout is not a TTY).
+///
+/// The probe runs with `query_stdio_options`, which on non-Windows opts into
+/// Kitty shared-memory transmission; the picker enables that path only when
+/// the terminal answers the SMO probe with `OK`.
 #[must_use]
 pub fn build_picker() -> Picker {
-    Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
+    Picker::from_query_stdio_with_options(query_stdio_options())
+        .unwrap_or_else(|_| Picker::halfblocks())
 }
 
 pub mod image_worker;
