@@ -71,6 +71,7 @@ use std::path::Path;
 use choreo_image::svg::tiny_skia;
 use choreo_image::{DecodeControl, DecodeError};
 use image::{DynamicImage, GenericImageView, ImageFormat};
+use itertools::Itertools;
 use tracing::{debug, warn};
 
 /// Longest-edge cap after normalization (px). A 2000px longest edge comfortably
@@ -717,7 +718,14 @@ fn is_svg(bytes: &[u8]) -> bool {
     // Bounded window slice; the min() keeps the range in bounds.
     let window = trimmed.get(..trimmed.len().min(512)).unwrap_or(trimmed);
     let lower = window.to_ascii_lowercase();
-    lower.windows(4).any(|w| w == b"<svg")
+    // `ArrayWindows` implements `ExactSizeIterator`, so `len()` is the exact
+    // number of candidate 4-byte windows: a prefix shorter than the `<svg`
+    // needle yields zero candidates and can never match.
+    let mut windows = lower.iter().copied().array_windows::<4>();
+    if windows.len() == 0 {
+        return false;
+    }
+    windows.any(|w| w == *b"<svg")
 }
 
 /// Re-encode a `DynamicImage` as PNG (lossless — used when the image has an
@@ -1103,5 +1111,9 @@ mod tests {
         assert!(is_svg(b"  \n<?xml version='1.0'?><svg></svg>"));
         assert!(!is_svg(b"\x89PNG\r\n\x1a\n"));
         assert!(!is_svg(b"plain text"));
+        // A `<`-prefixed prefix shorter than the four-byte `<svg` needle has
+        // zero candidate windows and must not match.
+        assert!(!is_svg(b"<"));
+        assert!(!is_svg(b"<sv"));
     }
 }

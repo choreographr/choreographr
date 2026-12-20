@@ -956,15 +956,18 @@ fn render_content(sink: &GrepSink) -> String {
 
 /// `FilesWithMatches` mode: one deduplicated, sorted path per hit file.
 fn render_files(sink: &GrepSink) -> String {
-    // One deduplicated, sorted path per hit file. `sorted()` folds the sort
-    // into the same chain that maps the display labels, so the rendering
-    // stays a single expression like the other two modes.
-    // Deterministic ordering — the walk order is stable, but sorting removes
-    // any dependence on traversal internals.
+    // Sort and deduplicate by the raw path before mapping to the display
+    // label: two hits on one file must collapse to one line, and the ordering
+    // must reflect the real path rather than its sanitized rendering (which
+    // is lossy for control characters and could otherwise collapse unrelated
+    // paths onto the same label). Sorting makes every duplicate pair adjacent
+    // so `dedup_by_key` removes it. Deterministic ordering — the walk order is
+    // stable, but sorting removes any dependence on traversal internals.
     sink.matched_files
         .iter()
-        .map(|p| sanitize_name(&path_label(p, &sink.resolved, sink.single_file)))
         .sorted()
+        .dedup_by_key(|path| *path)
+        .map(|p| sanitize_name(&path_label(p, &sink.resolved, sink.single_file)))
         .format("\n")
         .to_string()
 }
@@ -2393,6 +2396,20 @@ mod tests {
             result.contains("...[truncated at 1 matches]"),
             "expected truncation marker:\n{result}"
         );
+    }
+
+    #[test]
+    fn render_files_deduplicates_by_raw_path_before_label_mapping() {
+        let root = Path::new("/search/root");
+        let mut sink = GrepSink::new(GrepOutputMode::FilesWithMatches, 10, 0, root, false);
+        sink.matched_files = vec![
+            root.join("b.txt"),
+            root.join("a.txt"),
+            root.join("b.txt"),
+            root.join("a.txt"),
+            root.join("c.txt"),
+        ];
+        assert_eq!(render_files(&sink), "a.txt\nb.txt\nc.txt");
     }
 
     #[test]

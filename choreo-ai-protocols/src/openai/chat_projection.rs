@@ -18,6 +18,7 @@ use super::reasoning_details::{MAX_REASONING_BYTES, details_display_text, detail
 use super::{AssistantToolCall, ChatRequestMessage};
 use crate::catalog::ChatReasoningEcho;
 use choreo_proto::{ChatReasoningField, ReasoningArtifact};
+use itertools::Itertools;
 use serde::Serialize;
 use tracing::{debug, warn};
 
@@ -151,8 +152,12 @@ fn reasoning_replay_budget(messages: &[ChatRequestMessage]) -> Vec<bool> {
     let mut accepted = false;
     let mut skipped = 0usize;
     // The reverse walk pairs each decision slot with its message, so the newest
-    // artifact is considered first and no position has to be indexed.
-    for (replay, message) in replays.iter_mut().zip(messages).rev() {
+    // artifact is considered first and no position has to be indexed. `replays`
+    // is allocated at `messages.len()`, so both sides are equal-length by
+    // construction: `zip_eq` asserts that invariant instead of silently
+    // truncating to the shorter side, and its `DoubleEndedIterator` impl keeps
+    // the reverse walk available.
+    for (replay, message) in replays.iter_mut().zip_eq(messages).rev() {
         // Only an assistant message carrying a chat artifact replays at all (the
         // lowering drops reasoning on every other role and on every other
         // artifact variant), so only those are charged against the budget.
