@@ -274,7 +274,17 @@ fn edit_multipart(req: &ImageEditRequest) -> io::Result<(Vec<u8>, String)> {
         form = form.text("background", value);
     }
     let content_type = format!("multipart/form-data; boundary={}", form.boundary());
-    let mut body = Vec::new();
+    // The form computes its exact fused length (boundaries + part headers +
+    // payload) without consuming itself, so size the buffer up front — a
+    // multi-megabyte edit body would otherwise grow it through repeated
+    // reallocations as `read_to_end` renders it. Measure before `read_to_end`
+    // because rendering consumes the `Form`; a capacity mismatch (e.g. a
+    // length that does not fit `usize`) is harmless since `read_to_end` still
+    // grows the buffer safely.
+    let capacity = form
+        .content_length()
+        .map_or(0, |len| usize::try_from(len).unwrap_or(0));
+    let mut body = Vec::with_capacity(capacity);
     form.read_to_end(&mut body)?;
     Ok((body, content_type))
 }

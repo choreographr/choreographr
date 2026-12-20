@@ -494,6 +494,9 @@ choreo-image = { path = "choreo-image", version = "0.2" }
 choreo-markdown = { path = "choreo-markdown", version = "0.2" }
 choreo-mcp = { path = "choreo-mcp", version = "0.2" }
 choreo-transport = { path = "choreo-transport", version = "0.2" }
+# Keep default features on: `rustls` enables ureq's aws-lc-rs provider, whose
+# default key-exchange groups lead with hybrid `X25519MLKEM768` (see
+# `choreo-ai-protocols`' `shared::build_agent`).
 ureq = { version = "3", features = ["json", "brotli", "multipart"] }
 # Loopback OAuth callback server: a `recv_timeout` accept loop that polls a
 # cancel flag, the same pattern as the daemon's metrics server. Hoisted to the

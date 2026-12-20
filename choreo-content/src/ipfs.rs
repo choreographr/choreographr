@@ -58,10 +58,20 @@ pub fn add(bytes: &[u8], filename: &str) -> Result<String, ContentError> {
     use ureq::unversioned::multipart::{Form, Part};
 
     let form = Form::new().part("file", Part::bytes(bytes).file_name(filename));
-    let response = agent()
+    // The form knows its exact encoded length (boundaries + part headers +
+    // payload) without consuming itself. Supplying it as `Content-Length` lets
+    // ureq send a length-delimited body instead of a chunked upload and tells
+    // IPFS the payload size up front. Measure before `send` because sending
+    // consumes the `Form`; when no fused length is available (a streaming part)
+    // the request is sent without the header, as before.
+    let mut request = agent()
         .post(&format!("{IPFS_API_URL}/api/v0/add"))
         .query("pin", "true")
-        .query("quieter", "true")
+        .query("quieter", "true");
+    if let Some(length) = form.content_length() {
+        request = request.header_raw("Content-Length", length.to_string().as_bytes());
+    }
+    let response = request
         .send(form)
         .map_err(|e| ContentError::Ipfs(format!("failed to upload payload: {e}")))?;
 

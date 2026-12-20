@@ -523,6 +523,15 @@ pub(crate) fn build_agent(
     //      in choreo-sockreg: ureq does not expose the proxy connector's fd).
     //   3. `RustlsConnector` — wraps in TLS for `https`, passes `http`
     //      through, using the same rustls config ureq's default chain uses.
+    //
+    // `RustlsConnector::default()` carries ureq's default `TlsConfig`, which
+    // pins no crypto provider. ureq 3.6's default `rustls` feature enables
+    // aws-lc-rs, and with no process-wide or configured provider ureq's rustls
+    // config falls back to `rustls::crypto::aws_lc_rs::default_provider()`, whose
+    // `DEFAULT_KX_GROUPS` offers `X25519MLKEM768` first — hybrid post-quantum
+    // key exchange on every provider HTTPS connection. Do not set a `TlsConfig`
+    // crypto provider or switch TLS providers here: pinning a provider (or
+    // choosing `native-tls`) would drop the hybrid group.
     let connector = ()
         .chain(ConnectProxyConnector::default())
         .chain(RegisteringTcpConnector::new(
@@ -1001,6 +1010,23 @@ mod tests {
         let mut cb = |_: StreamEvent| Err(io::Error::other("oops"));
         let err = emit_non_streaming_events(result, &mut cb).unwrap_err();
         assert_eq!(err.to_string(), "oops");
+    }
+
+    /// A built agent must stay on ureq's default rustls provider path: the
+    /// `Rustls` provider with no pinned `CryptoProvider` means ureq falls back
+    /// to `aws_lc_rs::default_provider()`, whose `DEFAULT_KX_GROUPS` offers
+    /// `X25519MLKEM768` (hybrid post-quantum key exchange). Pinning a provider
+    /// in [`build_agent`] would silently drop that group from every HTTPS
+    /// connection, so this pins the invariant.
+    #[test]
+    fn build_agent_keeps_default_rustls_provider_for_hybrid_pqc() {
+        let agent = build_agent(&SocketRegistry::new(), 1, 1, 0, None);
+        let tls = agent.config().tls_config();
+        assert_eq!(tls.provider(), ureq::tls::TlsProvider::Rustls);
+        assert!(
+            tls.unversioned_rustls_crypto_provider().is_none(),
+            "no pinned rustls crypto provider: the aws-lc-rs default offers X25519MLKEM768"
+        );
     }
 
     #[test]
