@@ -3,9 +3,11 @@
 # binaries plus the systemd user unit.
 #
 # Usage: build-rpm.sh [bindir]
-#   bindir defaults to $REPO_ROOT/target/dist. scripts/release.sh passes the
-#   glibc-2.28 build's artifact dir (target/<TARGET>/dist) so the .rpm carries
-#   the same binaries and glibc floor as the Linux tarball.
+#   bindir defaults to the release pipeline's glibc-2.28 artifact dir
+#   (target/<host-triple>/dist, via scripts/lib/release-bindir.sh) and falls
+#   back to target/dist for a plain host `cargo build --profile dist`.
+#   scripts/release.sh passes the directory explicitly so the .rpm carries the
+#   same binaries and glibc floor as the Linux tarball.
 #
 # Prerequisites:
 #   - dist-profile artifacts in the bindir — produced by scripts/release.sh
@@ -25,11 +27,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$REPO_ROOT/scripts/lib/release-bindir.sh"
 if [ "$#" -gt 1 ]; then
     echo "usage: $0 [bindir]" >&2
     exit 1
 fi
-BINDIR="${1:-$REPO_ROOT/target/dist}"
+BINDIR="${1:-$(release_bindir "$REPO_ROOT")}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 [ -n "$VERSION" ] || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
 

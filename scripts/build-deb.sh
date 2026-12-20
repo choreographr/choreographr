@@ -3,9 +3,11 @@
 # binaries plus the systemd user unit.
 #
 # Usage: build-deb.sh [bindir]
-#   bindir defaults to $REPO_ROOT/target/dist. scripts/release.sh passes the
-#   glibc-2.28 build's artifact dir (target/<TARGET>/dist) so the .deb carries
-#   the same binaries and glibc floor as the Linux tarball.
+#   bindir defaults to the release pipeline's glibc-2.28 artifact dir
+#   (target/<host-triple>/dist, via scripts/lib/release-bindir.sh) and falls
+#   back to target/dist for a plain host `cargo build --profile dist`.
+#   scripts/release.sh passes the directory explicitly so the .deb carries the
+#   same binaries and glibc floor as the Linux tarball.
 #
 # Prerequisites:
 #   - dist-profile artifacts in the bindir — produced by scripts/release.sh
@@ -19,11 +21,12 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$REPO_ROOT/scripts/lib/release-bindir.sh"
 if [ "$#" -gt 1 ]; then
     echo "usage: $0 [bindir]" >&2
     exit 1
 fi
-BINDIR="${1:-$REPO_ROOT/target/dist}"
+BINDIR="${1:-$(release_bindir "$REPO_ROOT")}"
 # Single source of truth for the version: the workspace manifest.
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 [ -n "$VERSION" ] || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
@@ -72,8 +75,11 @@ install -m 0644 "$REPO_ROOT/packaging/choreographr.service" \
     "$STAGE/usr/lib/systemd/user/choreographr.service"
 
 # The binaries are dynamically linked against glibc 2.28 (the release tarball's
-# floor) and libgcc_s, so declare those runtime dependencies. No postinst — the
-# user starts the daemon themselves (installed, never auto-enabled policy).
+# floor) and libgcc_s, so declare those runtime dependencies. The set is kept
+# honest by scripts/smoke-test.sh, which FAILS on a NEEDED entry outside
+# {libc.so.6, libgcc_s.so.1, libm.so.6, libdl.so.2, libpthread.so.0, librt.so.1}
+# — add a package here before a new library can reach the binary. No postinst —
+# the user starts the daemon themselves (installed, never auto-enabled policy).
 cat > "$STAGE/DEBIAN/control" <<EOF
 Package: choreographr
 Version: $VERSION

@@ -663,13 +663,15 @@ release-tap args="":
 smoke-test tarball="":
     ./scripts/smoke-test.sh "{{ if tarball == "" { release-tarball } else { tarball } }}"
 
-# Build the fat .deb from existing glibc release artifacts (bindir defaults
-# to target/dist; Linux only)
+# Build the fat .deb from existing glibc release artifacts (Linux only). The
+# bindir defaults to the release pipeline's target/<host-triple>/dist — the
+# directory `just release` writes — and falls back to target/dist otherwise,
+# so `just release` then `just package-deb` works without a rebuild.
 package-deb:
     ./scripts/build-deb.sh
 
-# Build the fat .rpm from existing glibc release artifacts (bindir defaults
-# to target/dist; Linux only)
+# Build the fat .rpm from existing glibc release artifacts (Linux only; same
+# default bindir and fallback as package-deb)
 package-rpm:
     ./scripts/build-rpm.sh
 

@@ -95,12 +95,11 @@ if ! rustup toolchain list 2>/dev/null | grep -q '^stable'; then
     exit 1
 fi
 
-# The glibc floor every Linux tarball is pinned to: 2.28 is the oldest glibc in
-# a still-maintained distro (the RHEL 8 family). glibc is forward-compatible, so
-# a binary linked against 2.28 runs on every newer glibc. cargo-zigbuild pins
-# the floor with a version suffix on its target (see the build branches below);
-# the artifact directory stays the UNVERSIONED triple.
-GLIBC_FLOOR="2.28"
+# The glibc floor every Linux tarball is pinned to — the shared constant + the
+# readelf scan that measures a binary against it live in
+# scripts/lib/glibc-floor.sh, which scripts/smoke-test.sh sources too (one
+# floor number for the build and for the check on the artifact it produced).
+source "$REPO_ROOT/scripts/lib/glibc-floor.sh"
 
 # Version comes from the workspace manifest — the single source of truth that
 # packaging/homebrew/choreographr.rb and packaging/aur/PKGBUILD mirror.
@@ -364,34 +363,23 @@ fi
 # argument. Failing here keeps it from emitting a SHA256SUMS over nothing.
 [ "${#TARBALL_JOBS[@]}" -gt 0 ] || { echo "error: no tarball selected for this host" >&2; exit 1; }
 
-# Highest GLIBC_<version> symbol version a binary requires (empty when the
-# binary requires none). The `Name: GLIBC_...` lines live in the version-info
-# section; sed captures the numeric version after `GLIBC_`.
-glibc_max_required() {
-    readelf -W --version-info --dyn-syms "$1" \
-        | sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\).*/\1/p' \
-        | sort -V | tail -n1
-}
-
 # Assert a Linux binary's highest required GLIBC symbol version is at or below
-# $GLIBC_FLOOR. `sort -V` compares the version components numerically, so e.g.
-# 2.2.5 sorts below 2.28. Empty output means no GLIBC requirement at all — not a
-# glibc binary, so fail rather than pass it silently.
+# $GLIBC_FLOOR (the scan itself lives in scripts/lib/glibc-floor.sh, shared
+# with scripts/smoke-test.sh). Empty output means no GLIBC requirement at all —
+# not a glibc binary, so fail rather than pass it silently.
+#
+# The readelf availability check lives at the call site (the Linux arm of the
+# staging loop), not here: assert_glibc_floor runs per binary, and a macOS host
+# builds the Darwin tarballs with no readelf installed at all.
 assert_glibc_floor() {
     local bin="$1"
-    command -v readelf >/dev/null 2>&1 || {
-        echo "error: readelf not found — needed to verify the glibc floor of $bin (install binutils)" >&2
-        exit 1
-    }
     local max
     max="$(glibc_max_required "$bin")"
     if [ -z "$max" ]; then
         echo "error: $bin requires no GLIBC symbols — expected a dynamically linked glibc >= $GLIBC_FLOOR binary" >&2
         exit 1
     fi
-    local highest
-    highest="$(printf '%s\n%s\n' "$max" "$GLIBC_FLOOR" | sort -V | tail -n1)"
-    if [ "$highest" != "$GLIBC_FLOOR" ]; then
+    if glibc_above_floor "$max"; then
         echo "error: $bin requires GLIBC_$max, above the $GLIBC_FLOOR floor" >&2
         exit 1
     fi
@@ -425,6 +413,10 @@ for job in "${TARBALL_JOBS[@]}"; do
     # and FreeBSD triples carry their own libc and are not checked.
     case "$triple" in
         *-linux-gnu)
+            command -v readelf >/dev/null 2>&1 || {
+                echo "error: readelf not found — needed to verify the glibc floor of the Linux tarball binaries (install binutils)" >&2
+                exit 1
+            }
             for b in "${BINARIES[@]}"; do
                 assert_glibc_floor "$STAGE/$b"
             done

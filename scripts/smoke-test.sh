@@ -41,8 +41,11 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # assertion meaningful if the script is run outside the repo checkout.
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 VERSION="${VERSION:-0.1.0}"
-# The glibc floor the Linux tarballs are pinned to (scripts/release.sh).
-GLIBC_FLOOR="2.28"
+# The glibc floor the Linux tarballs are pinned to — the shared constant and
+# the readelf scan behind it live in scripts/lib/glibc-floor.sh, which
+# scripts/release.sh sources too (one floor number for the build and for the
+# check on the artifact it produced).
+source "$REPO_ROOT/scripts/lib/glibc-floor.sh"
 
 BINARIES=(choreographr choreo-tui)
 FAIL=0
@@ -150,9 +153,10 @@ for b in "${BINARIES[@]}"; do
     fi
 done
 
-# Linux glibc tarballs only: verify the binaries are dynamically linked against
-# libc.so.6 and require no GLIBC symbol newer than the floor. macOS/FreeBSD
-# tarballs carry their own libc and are untouched.
+# Linux glibc tarballs only: verify the binaries are dynamically linked, that
+# they need nothing outside the runtime set the .deb declares, and that they
+# require no GLIBC symbol newer than the floor. macOS/FreeBSD tarballs carry
+# their own libc and are untouched.
 case "$TARBALL" in
     *-linux-gnu.tar.gz)
         echo "==> checking the glibc floor and dynamic linkage (Linux binaries)"
@@ -173,12 +177,28 @@ case "$TARBALL" in
                 else
                     echo "  ok: $b is dynamically linked (libc.so.6)"
                 fi
-                MAX_GLIBC="$(readelf -W --version-info --dyn-syms "$TMP/$b" 2>/dev/null \
-                    | sed -n 's/.*Name: GLIBC_\([0-9][0-9.]*\).*/\1/p' | sort -V | tail -n1)"
+                # Every NEEDED entry must be covered by the runtime set the
+                # .deb declares (scripts/build-deb.sh's `Depends`: libc6,
+                # libgcc-s1) or by the C runtime every glibc distro has. An
+                # entry outside this list is a new runtime dependency the
+                # packaging does not declare — the package would install and
+                # then fail to load, or (for the tarball, which declares
+                # nothing) fail on a minimal host. The loader itself is a PT_*
+                # entry, not NEEDED, so it is not listed.
+                for lib in $NEEDED; do
+                    case "$lib" in
+                        libc.so.6|libgcc_s.so.1|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1) ;;
+                        *)
+                            echo "  FAIL: $b needs $lib, which the packages do not declare" >&2
+                            FAIL=1
+                            ;;
+                    esac
+                done
+                MAX_GLIBC="$(glibc_max_required "$TMP/$b")"
                 if [ -z "$MAX_GLIBC" ]; then
                     echo "  FAIL: $b requires no GLIBC symbol versions (expected glibc <= $GLIBC_FLOOR)" >&2
                     FAIL=1
-                elif [ "$(printf '%s\n%s\n' "$MAX_GLIBC" "$GLIBC_FLOOR" | sort -V | tail -n1)" != "$GLIBC_FLOOR" ]; then
+                elif glibc_above_floor "$MAX_GLIBC"; then
                     echo "  FAIL: $b requires GLIBC_$MAX_GLIBC (above the $GLIBC_FLOOR floor)" >&2
                     FAIL=1
                 else
