@@ -25,8 +25,8 @@
 //! the shared failure type, [`naming`] the provider-safe tool/group name
 //! construction, [`runtime`] the async sidecar, [`session`] the dispatcher +
 //! blocking facade, and the private `engine` / `retry` / `stdio` modules the
-//! `rmcp` plumbing, the HTTP connect-retry policy, and the capped child-process
-//! transport.
+//! `rmcp` plumbing, the HTTP connect-retry policy, and the stdio subprocess
+//! spawn configuration.
 //!
 //! [Model Context Protocol]: https://modelcontextprotocol.io
 

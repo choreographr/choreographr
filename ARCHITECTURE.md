@@ -534,10 +534,12 @@ The MCP client treats every server as untrusted and every server-supplied string
 data, never as instructions or configuration. The boundary is enforced at four
 sites, each documented where it lives: schema bounding and catalogue caps in
 `choreo-mcp`'s `protocol`, header/transport discipline and capability honesty in
-its `engine`, process safety and environment hygiene in its `stdio` (with the
-injection-variable list shared with the shell tool through `choreo-sanitize`'s
-`child_env`), and least privilege in the daemon, where `ToolPolicy::Mobile`
-registers no shell, sandbox, or MCP group at all.
+its `engine`, stdio spawn configuration and environment hygiene in its `stdio`
+(with the injection-variable list shared with the shell tool through
+`choreo-sanitize`'s `child_env`) alongside rmcp's native child-process transport
+for the per-line bound and process-tree cleanup, and least privilege in the
+daemon, where `ToolPolicy::Mobile` registers no shell, sandbox, or MCP group at
+all.
 
 Two consequences belong to the system view rather than to any one module. An MCP
 server runs with the daemon user's authority, so the daemon's environment is NOT

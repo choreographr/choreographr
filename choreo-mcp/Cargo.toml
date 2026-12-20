@@ -43,8 +43,9 @@ async-trait = "0.1"
 # credential. Declared directly (rmcp does not re-export them) and pinned to
 # the version rmcp's `auth` feature pulls, so the two share one build.
 oauth2 = { version = "5.0", default-features = false }
-# Place the server child in its own process group on Unix so a launcher's
-# grandchild dies with it (the rmcp transport uses these wrappers' kill).
+# The child-command wrapper handed to rmcp's `TokioChildProcess` builder;
+# rmcp's default process-tree cleanup adds the Unix process group / Windows
+# Job Object on spawn so a launcher's grandchild dies with the child.
 process-wrap.workspace = true
 # HTTP client for the Streamable HTTP transport: choreo-mcp builds the client to
 # set the connect timeout and to run the deprecated HTTP+SSE pre-flight probe,

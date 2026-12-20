@@ -20,7 +20,7 @@
 // - `no-init` — the `initialize` handshake returns a JSON-RPC error.
 // - `crash-on-call` — the process exits the moment `tools/call` arrives.
 // - `garbage` — emits a non-JSON line before each real response.
-// - `oversized` — emits one line far larger than any sane frame.
+// - `oversized` — emits one line larger than rmcp's default 16 MiB per-line cap.
 // - `stubborn` — never exits on stdin EOF (it sleeps forever), so the client's
 //   bounded shutdown is exercised against a child that does not cooperate.
 // - `modern-list-changed` — a 2026-07-28 server that declares
@@ -142,9 +142,10 @@ fn main() {
             let _ = writeln!(out, "this is not json");
         }
         if scenario == "oversized" && method == "tools/call" {
-            // A single line far larger than any sane frame, and not valid JSON:
-            // the client must not buffer it unboundedly nor treat it as a result.
-            let _ = writeln!(out, "{}", "x".repeat(9 * 1024 * 1024));
+            // A single line strictly larger than rmcp's default per-line cap
+            // (16 MiB), and not valid JSON: the client must discard it without
+            // buffering the whole line and must not treat it as a result.
+            let _ = writeln!(out, "{}", "x".repeat(17 * 1024 * 1024));
             let _ = out.flush();
             break;
         }

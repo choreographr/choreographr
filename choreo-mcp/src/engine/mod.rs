@@ -54,8 +54,8 @@ const CLIENT_NAME: &str = "choreographr";
 ///
 /// rmcp parses the event stream; this cap keeps a hostile or buggy server from
 /// feeding an unbounded event into memory. The stdio path has the analogous
-/// [`MAX_STDIO_FRAME_BYTES`](crate::MAX_STDIO_FRAME_BYTES) bound, applied by the
-/// crate's own capped child-process transport.
+/// [`MAX_STDIO_FRAME_BYTES`](crate::MAX_STDIO_FRAME_BYTES) bound, rmcp's default
+/// per-line limit enforced by its native child-process transport.
 const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
 /// Maximum SSE reconnect attempts before the transport gives up on an ended
@@ -282,12 +282,9 @@ async fn connect_transport(
     let handler = ServerHandler::new(client_config(config.protocol));
     match &config.transport {
         McpTransport::Stdio { .. } => {
-            // Wrap the capped stdio transport so progress notifications are
+            // Wrap rmcp's native stdio transport so progress notifications are
             // forwarded inline as they are read (see `transport.rs`).
-            let transport = ProgressForwarding::new(
-                crate::stdio::StdioTransport::spawn(config)?,
-                events.clone(),
-            );
+            let transport = ProgressForwarding::new(crate::stdio::spawn(config)?, events.clone());
             serve_client_with_lifecycle(handler, transport, lifecycle_for(config.protocol))
                 .await
                 .map_err(|e| McpError::InitializeFailed(e.to_string()))
