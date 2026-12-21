@@ -63,20 +63,21 @@ pub(crate) fn decode_control_for(ctx: Option<&ToolContext>) -> Option<DecodeCont
     }))
 }
 
-/// Map an image-normalization `io::Error` into a [`ToolExecError`]: an
-/// `Interrupted` error (the decode was cancelled) becomes the caller's
-/// cancellation wording, while every other error keeps the caller's existing
-/// formatted message.
+/// Map an image-normalization `io::Error` into a [`ToolExecError`]: the
+/// decode-cancellation error becomes the caller's cancellation wording, while
+/// every other error keeps the caller's existing formatted message.
 ///
-/// Centralising the `Interrupted` check keeps every image tool's cancellation
-/// wording consistent and stops a cancelled decode from being reported as a
-/// generic malformed-image failure.
+/// Cancellation is detected with [`crate::image_prep::is_decode_cancelled`], so a
+/// genuine `Interrupted` syscall is never misreported as a cancellation.
+/// Centralising the check keeps every image tool's cancellation wording
+/// consistent and stops a cancelled decode from being reported as a generic
+/// malformed-image failure.
 pub(crate) fn image_io_error(
     error: &std::io::Error,
     cancelled_message: &'static str,
     format: impl FnOnce(&std::io::Error) -> String,
 ) -> ToolExecError {
-    if error.kind() == std::io::ErrorKind::Interrupted {
+    if crate::image_prep::is_decode_cancelled(error) {
         ToolExecError(cancelled_message.to_string())
     } else {
         ToolExecError(format(error))
@@ -126,13 +127,22 @@ mod tests {
     }
 
     #[test]
-    fn image_io_error_maps_interrupted_to_the_cancellation_message() {
+    fn image_io_error_maps_the_cancelled_error_to_the_cancellation_message() {
         let cancelled = image_io_error(
-            &std::io::Error::new(std::io::ErrorKind::Interrupted, "boom"),
+            &crate::image_prep::decode_cancelled_error(),
             "image read cancelled",
             |e| format!("failed to read image: {e}"),
         );
         assert_eq!(cancelled.0, "image read cancelled");
+
+        // A plain `Interrupted` that is NOT our cancellation marker must not be
+        // misreported as a cancellation.
+        let interrupted = image_io_error(
+            &std::io::Error::new(std::io::ErrorKind::Interrupted, "real eintr"),
+            "image read cancelled",
+            |e| format!("failed to read image: {e}"),
+        );
+        assert_eq!(interrupted.0, "failed to read image: real eintr");
 
         let other = image_io_error(
             &std::io::Error::new(std::io::ErrorKind::InvalidData, "bad heic"),
