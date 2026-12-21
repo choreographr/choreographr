@@ -48,6 +48,7 @@ pub use choreo_markdown::{
 use choreo_proto::ImageMetadata;
 use image::imageops::FilterType;
 use ratatui::layout::Size;
+#[cfg(not(target_os = "android"))]
 use ratatui_image::picker::cap_parser::QueryStdioOptions;
 use ratatui_image::{Resize, picker::Picker, protocol::StatefulProtocol};
 use std::collections::{HashMap, HashSet};
@@ -139,6 +140,11 @@ impl RenderedImage {
 /// `stdio` stays `None` so the probe uses stdin/stdout as usual and the event
 /// loop keeps reading stdin. On Windows no SMO capability can be reported, so
 /// the defaults are used.
+///
+/// Android has no `ratatui-image` options struct: the Termux build pins the
+/// dependency to 11.x because 12's Kitty protocol imports `rustix::shm`, which
+/// rustix omits on Android (see `Cargo.toml`).
+#[cfg(not(target_os = "android"))]
 fn query_stdio_options() -> QueryStdioOptions {
     #[cfg(not(windows))]
     {
@@ -157,13 +163,22 @@ fn query_stdio_options() -> QueryStdioOptions {
 /// capabilities and falling back to half-block rendering when the query fails
 /// (for example, when stdout is not a TTY).
 ///
-/// The probe runs with `query_stdio_options`, which on non-Windows opts into
-/// Kitty shared-memory transmission; the picker enables that path only when
-/// the terminal answers the SMO probe with `OK`.
+/// Off Android the probe runs with `query_stdio_options`, which on non-Windows
+/// opts into Kitty shared-memory transmission; the picker enables that path
+/// only when the terminal answers the SMO probe with `OK`. On Android the
+/// `ratatui-image` 11 dependency predates the options struct, so the default
+/// query is used.
 #[must_use]
 pub fn build_picker() -> Picker {
-    Picker::from_query_stdio_with_options(query_stdio_options())
-        .unwrap_or_else(|_| Picker::halfblocks())
+    #[cfg(not(target_os = "android"))]
+    {
+        Picker::from_query_stdio_with_options(query_stdio_options())
+            .unwrap_or_else(|_| Picker::halfblocks())
+    }
+    #[cfg(target_os = "android")]
+    {
+        Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
+    }
 }
 
 pub mod image_worker;

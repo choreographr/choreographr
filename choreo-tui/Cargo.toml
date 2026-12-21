@@ -28,7 +28,6 @@ serde.workspace = true
 # (Terminal page, Help modal) size themselves to their content, and measuring
 # with anything other than ratatui's own wrapper would risk a one-row clip.
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
-ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 syntect = "5.3"
 # Small-vector storage for the renderer's per-line copy-chrome metadata
 # (`LineChrome`): the overwhelmingly common case is empty, and a `SmallVec`
@@ -54,6 +53,17 @@ humfmt.workspace = true
 # Process-wide allocator for the binary only — enabled by the `mimalloc`
 # feature (see [features] below); library consumers never see it.
 mimalloc = { version = "0.1", optional = true }
+
+# ratatui-image 12's Kitty protocol imports `rustix::shm` on every non-Windows
+# target, but rustix gates `shm` out on Android, so 12.x does not compile for
+# the Termux build. Pin Android to 11.x (which predates the shared-memory
+# path) and keep 12.x everywhere else; `lib.rs`'s `build_picker` selects the
+# matching picker API per target.
+[target.'cfg(target_os = "android")'.dependencies]
+ratatui-image = { version = "11", default-features = false, features = ["crossterm"] }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
 
 # Every use of `nix`, `mio` and `signal-hook` in this crate is behind
 # `#[cfg(unix)]`: `nix` does not compile on Windows at all, `mio` is reached only

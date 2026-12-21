@@ -8,6 +8,7 @@ fn build_picker_returns_halfblocks_on_fallback() {
 }
 
 #[test]
+#[cfg(not(target_os = "android"))]
 fn query_stdio_options_opts_into_kitty_smo_off_windows() {
     let options = query_stdio_options();
     #[cfg(not(windows))]
