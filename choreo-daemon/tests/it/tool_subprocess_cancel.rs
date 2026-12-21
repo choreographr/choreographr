@@ -68,9 +68,10 @@ const CALL_BUDGET: Duration = Duration::from_secs(60);
 /// How long the call gets to come back after its cancel. A cancel that has not
 /// returned the call by now is a hang, not a race.
 ///
-/// It sits far above [`PUSH_CANCEL_GRACE`] on purpose: a graceful stop that is
-/// slow to escalate must still be *awaited* here, so that what it did is
-/// reported by the assertions on the outcome rather than by this cap.
+/// It sits far above the per-case escalation graces ([`PUSH_CANCEL_GRACE`] and
+/// [`SHELL_HANDLER_CANCEL_GRACE`]) on purpose: a graceful stop that is slow to
+/// escalate must still be *awaited* here, so that what it did is reported by the
+/// assertions on the outcome rather than by this cap.
 const RESULT_DEADLINE: Duration = Duration::from_secs(30);
 
 /// How long a child gets to emit its readiness line (or a shim its pid file).
@@ -106,6 +107,20 @@ const SHELL_CANCEL_GRACE: Duration = Duration::from_secs(1);
 /// a **fast failure at the index-lock assertion** instead of a slow one blamed on
 /// [`RESULT_DEADLINE`].
 const PUSH_CANCEL_GRACE: Duration = Duration::from_secs(2);
+
+/// The grace the SIGTERM-handler case arms, in place of the shell group's
+/// production one.
+///
+/// It is an **escalation deadline**, not a wait the case means to sit through:
+/// the handler is already waiting when the cancel lands (the script starts its
+/// sleep before reporting readiness), so it writes its marker and exits in
+/// milliseconds, and the escalation ends on the leader's exit notice rather than
+/// on the timer. Five seconds is orders of magnitude of headroom over that path
+/// while sitting far below [`RESULT_DEADLINE`], so a graceful path that never
+/// completes still reaches the `SIGKILL` and the call returns after one grace —
+/// a fast failure at the marker assertion that names the handler, not a timeout
+/// blamed on the await cap.
+const SHELL_HANDLER_CANCEL_GRACE: Duration = Duration::from_secs(5);
 
 /// A streamed run's outcome with its error flattened to a string, so a worker
 /// thread can hand it back over a channel without carrying the error type's
@@ -480,10 +495,20 @@ fn kill_escaped(pid: u32) -> Result<(), String> {
 /// handler, so its presence means the escalation gave the handler its moment
 /// rather than killing outright.
 ///
+/// The shell starts its `sleep` **before** reporting readiness and waits on it
+/// with `wait`, so the cancel always lands on a group that already contains the
+/// sleep. Announcing readiness before starting the sleep leaves a window where
+/// the group `SIGTERM` misses the not-yet-forked sleep, and a shell with a
+/// pending trapped signal waits for its foreground child before running the
+/// handler — so the grace would elapse and the `SIGKILL` would take the handler
+/// with it. Putting the sleep first closes that window: the handler is already
+/// waiting and runs in milliseconds.
+///
 /// The grace is this test's **own**, not the shell group's production one: the
 /// property is the order of the two signals, and the production grace's length
 /// is a tuning decision the shell group owns rather than something to pin here.
-/// See the call below for why a generous grace is the right instrument.
+/// It is short ([`SHELL_HANDLER_CANCEL_GRACE`]) so a lost handler fails fast at
+/// the marker assertion, well short of [`RESULT_DEADLINE`].
 #[cfg(unix)]
 #[test]
 #[ignore = "integration"]
@@ -496,21 +521,16 @@ fn a_cancel_runs_the_sigterm_handler_before_the_hard_kill() {
         .to_string();
 
     let (signal, handle) = cancel_pair();
-    // The trap is installed before the readiness line, so waiting for that line
-    // is also the guarantee that the handler exists before the cancel.
-    let script =
-        format!("trap 'printf handled > {marker_path}; exit 0' TERM\necho ready $$\nsleep 60");
-    // A thirty-second grace, not the shell group's one second: a loaded machine
-    // can lose a one-second race between "the `SIGTERM` landed" and "the handler
-    // was scheduled, wrote its marker and exited", which would fail this test for
-    // a reason that has nothing to do with the order of the two signals. The long
-    // grace costs the passing case nothing, because the escalation ends on the
-    // child's exit **notice** rather than on the grace elapsing — the handler's
-    // own `exit 0` produces that notice within milliseconds.
+    // The trap is installed first and the sleep is running in the group before
+    // the readiness line, so a cancel sent after that line always reaches both
+    // the shell and its sleep. See the doc comment for the race this closes.
+    let script = format!(
+        "trap 'printf handled > {marker_path}; exit 0' TERM\nsleep 60 &\necho ready $$\nwait"
+    );
     let (done, stream) = spawn_streaming_in_background_with(
         sh(&script),
         signal,
-        KillPolicy::cancellable(Duration::from_secs(30)),
+        KillPolicy::cancellable(SHELL_HANDLER_CANCEL_GRACE),
     );
 
     let mut text = String::new();
