@@ -2,7 +2,7 @@ use crate::onboarding::SetupState;
 use choreo_client_core::{
     KeystoreAutoBind, SessionStateData, SessionView, ToolCallEvent, TurnEventHandler,
 };
-use choreo_proto::{OutputStream, SessionStatus, TokenUsage, Turn};
+use choreo_proto::{OutputStream, SessionStatus, SessionSummary, TokenUsage, Turn};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use tracing::{debug, trace, warn};
@@ -37,6 +37,11 @@ pub(crate) struct AppState {
     pub(crate) keystore_auto_bind: KeystoreAutoBind,
     /// The first-run setup popup's state (see `crate::onboarding`).
     pub(crate) setup: SetupState,
+    /// The sidebar's session rows, kept current from the initial `Sessions`
+    /// reply and the daemon's session-lifecycle broadcasts (`SessionCreated`,
+    /// `SessionStatusChanged`, `SessionDeleted`, `SessionTitleSet`, and the
+    /// `Sessions` refresh on attach/creation).
+    pub(crate) sessions: Vec<SessionSummary>,
 }
 
 impl AppState {
@@ -56,6 +61,44 @@ impl AppState {
             // relaunching with fresh state.
             keystore_auto_bind: KeystoreAutoBind::new(),
             setup: SetupState::default(),
+            sessions: Vec::new(),
+        }
+    }
+
+    /// Replace the sidebar's session list from a `Sessions` reply, applying
+    /// the daemon's own list order (`SessionSummary::cmp_for_list`).
+    pub(crate) fn set_sessions(&mut self, sessions: Vec<SessionSummary>) {
+        self.sessions = sessions;
+        self.sessions.sort_by(SessionSummary::cmp_for_list);
+    }
+
+    /// Insert or replace one session row, keeping the list order.
+    pub(crate) fn upsert_session(&mut self, summary: SessionSummary) {
+        match self
+            .sessions
+            .iter_mut()
+            .find(|session| session.session_id == summary.session_id)
+        {
+            Some(existing) => *existing = summary,
+            None => self.sessions.push(summary),
+        }
+        self.sessions.sort_by(SessionSummary::cmp_for_list);
+    }
+
+    /// Drop a session row (`SessionDeleted` broadcast).
+    pub(crate) fn remove_session(&mut self, session_id: u64) {
+        self.sessions
+            .retain(|session| session.session_id != session_id);
+    }
+
+    /// Apply a rename (`SessionTitleSet` broadcast).
+    pub(crate) fn set_session_title(&mut self, session_id: u64, title: String) {
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.session_id == session_id)
+        {
+            session.title = Some(title);
         }
     }
 }
@@ -224,6 +267,38 @@ impl TurnEventHandler for AppState {
             last_modified,
             "handle_session_status_changed"
         );
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.session_id == session_id)
+        {
+            session.status = status;
+            session.last_modified = last_modified;
+        }
+        self.sessions.sort_by(SessionSummary::cmp_for_list);
+    }
+
+    fn handle_session_flags_changed(
+        &mut self,
+        session_id: u64,
+        pinned: bool,
+        archived_at: Option<i64>,
+    ) {
+        debug!(
+            session_id,
+            pinned,
+            ?archived_at,
+            "handle_session_flags_changed"
+        );
+        if let Some(session) = self
+            .sessions
+            .iter_mut()
+            .find(|session| session.session_id == session_id)
+        {
+            session.pinned = pinned;
+            session.archived_at = archived_at;
+        }
+        self.sessions.sort_by(SessionSummary::cmp_for_list);
     }
 
     fn handle_token_usage_update(

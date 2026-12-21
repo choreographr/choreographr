@@ -6,7 +6,8 @@ use choreo_client_core::{
     run_daemon_connection_with_mode,
 };
 use choreo_proto::{
-    ClientMessage, ClientMessageType, DaemonMessage, DaemonMessageType, SessionEvent, socket_path,
+    ClientMessage, ClientMessageType, DaemonMessage, DaemonMessageType, SessionEvent,
+    SessionStatus, SessionSummary, TimestampMs, socket_path,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -289,7 +290,62 @@ fn handle_session_message(
             state.attached_session_id = Some(*session_id);
             false
         }
+        DaemonMessageType::Session {
+            session_id: Some(session_id),
+            event:
+                SessionEvent::SessionCreated {
+                    title,
+                    parent_session_id,
+                    working_dir,
+                    account_name,
+                    selected_model,
+                    reasoning_effort,
+                },
+        } => {
+            // Broadcast notification that some client created a session: add a
+            // sidebar row so the list stays live between `Sessions` replies.
+            // The daemon pairs this with a `SessionStatusChanged` carrying the
+            // real creation timestamp, which corrects the provisional times.
+            let now = TimestampMs::now().as_millis();
+            state.upsert_session(SessionSummary {
+                session_id: *session_id,
+                title: title.clone(),
+                selected_model: selected_model.clone(),
+                reasoning_effort: reasoning_effort.clone(),
+                parent_session_id: *parent_session_id,
+                working_dir: working_dir.clone(),
+                created_at: now,
+                last_modified: now,
+                turn_count: 0,
+                status: SessionStatus::Inactive,
+                active_tool_groups: Vec::new(),
+                account_name: account_name.clone(),
+                token_usage: None,
+                context_window: None,
+                last_prompt_tokens: None,
+                pinned: false,
+                archived_at: None,
+            });
+            false
+        }
+        DaemonMessageType::Session {
+            session_id: Some(session_id),
+            event: SessionEvent::SessionDeleted,
+        } => {
+            state.remove_session(*session_id);
+            false
+        }
+        DaemonMessageType::Session {
+            session_id: Some(session_id),
+            event: SessionEvent::SessionTitleSet { title },
+        } => {
+            state.set_session_title(*session_id, title.clone());
+            false
+        }
         DaemonMessageType::Sessions { sessions } => {
+            // Keep the sidebar's session rows in step with the daemon's
+            // authoritative list (the reply to ListSessions).
+            state.set_sessions(sessions.clone());
             if sessions.is_empty() {
                 state.status_texts.push("[daemon] no sessions".to_string());
             } else {

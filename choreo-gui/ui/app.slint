@@ -1,7 +1,7 @@
-// The Choreographr GUI view: toolbar, transcript, composer and the first-run
-// setup dialog. The state and every effect live in `src/ui.rs`; this file is
-// the projection the Rust side drives through `set_*` properties and receives
-// input from through callbacks.
+// The Choreographr GUI view: responsive shell (session sidebar, toolbar,
+// transcript, composer) and the first-run setup dialog. The state and every
+// effect live in `src/ui.rs`; this file is the projection the Rust side drives
+// through `set_*` properties and receives input from through callbacks.
 
 import { Button, LineEdit, ListView, ScrollView, TextEdit, Palette } from "std-widgets.slint";
 
@@ -47,11 +47,101 @@ export struct AccountRow {
     label: string,
 }
 
+// One session row in the sidebar. `id` is the session id as a string (Slint
+// has no u64), `title` is the display fallback, and `attached` marks the
+// session this client is currently attached to.
+export struct SessionRow {
+    id: string,
+    title: string,
+    attached: bool,
+}
+
+// The session sidebar. One definition serves both presentations: the docked
+// left column on wide windows and the slide-over drawer on narrow ones.
+component Sidebar inherits Rectangle {
+    in property <[SessionRow]> sessions;
+    // Docked mode shows a collapse button; the drawer shows a close button.
+    in property <bool> docked;
+    callback session-picked(string);
+    callback dismiss();
+
+    background: Palette.alternate-background;
+
+    VerticalLayout {
+        padding: 12px;
+        spacing: 8px;
+
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: "Sessions";
+                color: Palette.foreground;
+                font-weight: 600;
+                horizontal-stretch: 1;
+            }
+            // Fold the docked column away, or close the drawer.
+            if root.docked: Button {
+                text: "«";
+                clicked => { root.dismiss(); }
+            }
+            if !root.docked: Button {
+                text: "×";
+                clicked => { root.dismiss(); }
+            }
+        }
+
+        if root.sessions.length == 0: Text {
+            text: "No sessions";
+            color: Palette.alternate-foreground;
+            font-size: 12px;
+        }
+
+        ListView {
+            vertical-stretch: 1;
+            for row in root.sessions: Rectangle {
+                width: parent.width;
+                height: 40px;
+                background: row.attached ? Palette.accent-background : Palette.alternate-background;
+                border-radius: 6px;
+
+                Text {
+                    x: 8px;
+                    width: parent.width - 16px;
+                    text: row.title;
+                    overflow: elide;
+                    vertical-alignment: center;
+                    color: row.attached ? Palette.accent-foreground : Palette.foreground;
+                }
+
+                TouchArea {
+                    clicked => { root.session-picked(row.id); }
+                }
+            }
+        }
+    }
+}
+
 export component MainWindow inherits Window {
     title: "Choreographr";
     width: 900px;
     height: 700px;
     default-font-size: 14px;
+
+    // Responsive shell: wide windows dock the sidebar on the left; narrow
+    // windows give the conversation the full width and reach the sidebar as a
+    // drawer. The threshold is in logical pixels.
+    property <bool> wide: root.width >= 760px;
+    // The docked sidebar's folded state (wide windows only).
+    in-out property <bool> sidebar-collapsed: false;
+    // The drawer's open state (narrow windows only).
+    in-out property <bool> drawer-open: false;
+    // The sidebar's session rows (projected by the Rust side).
+    in property <[SessionRow]> sessions;
+    // Emitted when a sidebar row is clicked; Rust sends AttachSession.
+    callback session-picked(string);
+    // Crossing the breakpoint retires any queued drawer state, so narrowing
+    // again starts with the drawer closed.
+    changed wide => { root.drawer-open = false; }
 
     // ── Transcript ──────────────────────────────────────────────────────
     in property <[TranscriptRow]> rows;
@@ -113,122 +203,191 @@ export component MainWindow inherits Window {
     callback setup-load-models();
 
     // ── Main shell ──────────────────────────────────────────────────────
-    VerticalLayout {
+    // Wide windows dock the session sidebar on the left; narrow windows give
+    // the conversation the full width and open the sidebar as a drawer from
+    // the toolbar button (see the drawer layer below the shell).
+    HorizontalLayout {
         x: 0;
         y: 0;
         width: root.width;
         height: root.height;
-        padding: 12px;
-        spacing: 12px;
 
-        // Toolbar
-        HorizontalLayout {
-            spacing: 8px;
-            Button {
-                text: "Ping";
-                clicked => { root.ping(); }
-            }
-            Button {
-                text: "Models";
-                clicked => { root.models(); }
-            }
-            // Reopens the first-run setup popup at any time (after it was
-            // closed, or to add another account).
-            Button {
-                text: "Setup";
-                clicked => { root.open-setup(); }
-            }
-            Button {
-                text: root.theme-text;
-                clicked => { root.cycle-theme(); }
-            }
-            LineEdit {
-                placeholder-text: "Request id";
-                text <=> root.cancel-id;
-                edited(t) => { root.cancel-id-edited(t); }
-            }
-            Button {
-                text: "Cancel";
-                clicked => { root.cancel(); }
-            }
-            if root.show-on-device-tools: Button {
-                text: root.on-device-tools-text;
-                clicked => { root.toggle-on-device-tools(); }
-            }
-        }
-
-        // Transcript
-        Rectangle {
-            background: Palette.alternate-background;
-            border-color: Palette.border;
-            border-width: 1px;
-            border-radius: 8px;
+        if root.wide && !root.sidebar-collapsed: Sidebar {
+            width: 260px;
             vertical-stretch: 1;
+            sessions: root.sessions;
+            docked: true;
+            session-picked(id) => { root.session-picked(id); }
+            dismiss => { root.sidebar-collapsed = true; }
+        }
 
-            ListView {
-                x: 12px;
-                y: 12px;
-                width: parent.width - 24px;
-                height: parent.height - 24px;
-                // A ListView delegate may be a layout: the layout's preferred
-                // height becomes the row height, so variable-height rows work.
-                for row in root.rows: VerticalLayout {
-                    spacing: 2px;
-                    padding-bottom: 10px;
-                    horizontal-stretch: 1;
+        // The conversation column: toolbar, transcript, composer.
+        VerticalLayout {
+            padding: 12px;
+            spacing: 12px;
+            horizontal-stretch: 1;
 
-                    if row.label != "": Text {
-                        text: row.label;
-                        // Only errors shout; every other kind keeps the
-                        // subdued heading colour.
-                        color: row.kind == RowKind.error ? Theme.error : Palette.alternate-foreground;
-                        font-size: 12px;
-                        horizontal-stretch: 1;
+            // Toolbar
+            HorizontalLayout {
+                spacing: 8px;
+                // Sidebar toggle: opens the drawer on narrow windows and
+                // re-expands the docked sidebar when it is collapsed. Hidden
+                // while the docked sidebar is open.
+                if !root.wide || root.sidebar-collapsed: Button {
+                    text: "Sessions";
+                    clicked => {
+                        root.sidebar-collapsed = false;
+                        root.drawer-open = true;
                     }
-                    StyledText {
-                        text: row.body;
-                        // The row kind drives the body colour: errors stand
-                        // out, the machine-generated rows (tool call/result,
-                        // image) and the status/reasoning/undone lines recede,
-                        // and the conversation itself is body text.
-                        default-color: row.kind == RowKind.error ? Theme.error
-                            : (row.kind == RowKind.status
-                                || row.kind == RowKind.reasoning
-                                || row.kind == RowKind.tool-call
-                                || row.kind == RowKind.tool-result
-                                || row.kind == RowKind.image
-                                || row.kind == RowKind.undone) ? Palette.alternate-foreground
-                            : Palette.foreground;
+                }
+                Button {
+                    text: "Ping";
+                    clicked => { root.ping(); }
+                }
+                Button {
+                    text: "Models";
+                    clicked => { root.models(); }
+                }
+                // Reopens the first-run setup popup at any time (after it was
+                // closed, or to add another account).
+                Button {
+                    text: "Setup";
+                    clicked => { root.open-setup(); }
+                }
+                Button {
+                    text: root.theme-text;
+                    clicked => { root.cycle-theme(); }
+                }
+                LineEdit {
+                    placeholder-text: "Request id";
+                    text <=> root.cancel-id;
+                    edited(t) => { root.cancel-id-edited(t); }
+                }
+                Button {
+                    text: "Cancel";
+                    clicked => { root.cancel(); }
+                }
+                if root.show-on-device-tools: Button {
+                    text: root.on-device-tools-text;
+                    clicked => { root.toggle-on-device-tools(); }
+                }
+            }
+
+            // Transcript
+            Rectangle {
+                background: Palette.alternate-background;
+                border-color: Palette.border;
+                border-width: 1px;
+                border-radius: 8px;
+                vertical-stretch: 1;
+
+                ListView {
+                    x: 12px;
+                    y: 12px;
+                    width: parent.width - 24px;
+                    height: parent.height - 24px;
+                    // A ListView delegate may be a layout: the layout's preferred
+                    // height becomes the row height, so variable-height rows work.
+                    for row in root.rows: VerticalLayout {
+                        spacing: 2px;
+                        padding-bottom: 10px;
                         horizontal-stretch: 1;
+
+                        if row.label != "": Text {
+                            text: row.label;
+                            // Only errors shout; every other kind keeps the
+                            // subdued heading colour.
+                            color: row.kind == RowKind.error ? Theme.error : Palette.alternate-foreground;
+                            font-size: 12px;
+                            horizontal-stretch: 1;
+                        }
+                        StyledText {
+                            text: row.body;
+                            // The row kind drives the body colour: errors stand
+                            // out, the machine-generated rows (tool call/result,
+                            // image) and the status/reasoning/undone lines recede,
+                            // and the conversation itself is body text.
+                            default-color: row.kind == RowKind.error ? Theme.error
+                                : (row.kind == RowKind.status
+                                    || row.kind == RowKind.reasoning
+                                    || row.kind == RowKind.tool-call
+                                    || row.kind == RowKind.tool-result
+                                    || row.kind == RowKind.image
+                                    || row.kind == RowKind.undone) ? Palette.alternate-foreground
+                                : Palette.foreground;
+                            horizontal-stretch: 1;
+                        }
+                    }
+                }
+            }
+
+            // Composer
+            VerticalLayout {
+                spacing: 8px;
+
+                TextEdit {
+                    width: 100%;
+                    min-height: 84px;
+                    placeholder-text: "Enter a prompt, /image, /ping, /models, /models <model>, or /cancel <id>";
+                    text <=> root.composer-text;
+                    edited(t) => { root.composer-edited(t); }
+                    key-pressed(event) => {
+                        if event.text == "\n" && !event.modifiers.shift {
+                            root.send();
+                            return accept;
+                        }
+                        reject
+                    }
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button {
+                        text: "Send";
+                        clicked => { root.send(); }
                     }
                 }
             }
         }
+    }
 
-        // Composer
-        VerticalLayout {
-            spacing: 8px;
+    // ── Narrow-window drawer ────────────────────────────────────────────
+    // Above the shell, below the setup dialog. Tapping the scrim or a session
+    // row dismisses it.
+    if !root.wide && root.drawer-open: Rectangle {
+        x: 0;
+        y: 0;
+        width: root.width;
+        height: root.height;
+        background: rgba(1, 4, 9, 0.45);
 
-            TextEdit {
-                width: 100%;
-                min-height: 84px;
-                placeholder-text: "Enter a prompt, /image, /ping, /models, /models <model>, or /cancel <id>";
-                text <=> root.composer-text;
-                edited(t) => { root.composer-edited(t); }
-                key-pressed(event) => {
-                    if event.text == "\n" && !event.modifiers.shift {
-                        root.send();
-                        return accept;
-                    }
-                    reject
+        // Tap anywhere outside the panel to dismiss the drawer.
+        TouchArea {
+            clicked => { root.drawer-open = false; }
+        }
+
+        Rectangle {
+            x: 0;
+            y: 0;
+            width: min(280px, root.width - 48px);
+            height: root.height;
+            background: Palette.alternate-background;
+
+            // Absorb taps that land on the panel so they do not reach the
+            // dismiss TouchArea behind it.
+            TouchArea {}
+
+            Sidebar {
+                x: 0;
+                y: 0;
+                width: parent.width;
+                height: parent.height;
+                sessions: root.sessions;
+                docked: false;
+                session-picked(id) => {
+                    root.drawer-open = false;
+                    root.session-picked(id);
                 }
-            }
-            HorizontalLayout {
-                alignment: end;
-                Button {
-                    text: "Send";
-                    clicked => { root.send(); }
-                }
+                dismiss => { root.drawer-open = false; }
             }
         }
     }

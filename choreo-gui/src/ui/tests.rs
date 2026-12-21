@@ -5,14 +5,14 @@
 
 use super::projection::{
     MarkdownCache, account_rows, hidden_models_hint, markdown_body, normalize_markdown,
-    step_presentations, transcript_rows,
+    session_rows, step_presentations, transcript_rows,
 };
 use super::slint_ui::RowKind;
 use crate::state::AppState;
 use choreo_client_core::SetupProgress;
 use choreo_proto::{
-    AccountInfo, AssistantToolCallRecord, DisplayedImageRecord, ImageMetadata, TimestampMs,
-    ToolResultRecord, Turn,
+    AccountInfo, AssistantToolCallRecord, DisplayedImageRecord, ImageMetadata, SessionStatus,
+    SessionSummary, TimestampMs, ToolResultRecord, Turn,
 };
 use slint::StyledText;
 
@@ -38,6 +38,29 @@ fn account(name: &str, provider: &str, has_credential: bool) -> AccountInfo {
         name: name.to_string(),
         provider: provider.to_string(),
         has_credential,
+    }
+}
+
+/// A minimal `SessionSummary` for the sidebar-projection tests.
+fn session(id: u64, title: Option<&str>, last_modified: i64, pinned: bool) -> SessionSummary {
+    SessionSummary {
+        session_id: id,
+        title: title.map(str::to_string),
+        selected_model: None,
+        reasoning_effort: None,
+        parent_session_id: None,
+        working_dir: None,
+        created_at: 0,
+        last_modified,
+        turn_count: 0,
+        status: SessionStatus::Inactive,
+        active_tool_groups: vec![],
+        account_name: None,
+        token_usage: None,
+        context_window: None,
+        last_prompt_tokens: None,
+        pinned,
+        archived_at: None,
     }
 }
 
@@ -342,4 +365,35 @@ fn theme_setting_cycles_and_maps_to_slint_color_scheme() {
     assert_eq!(theme_label(ThemeSetting::System), "Appearance: System");
     assert_eq!(theme_label(ThemeSetting::Light), "Appearance: Light");
     assert_eq!(theme_label(ThemeSetting::Dark), "Appearance: Dark");
+}
+
+#[test]
+fn session_rows_sort_by_the_shared_list_order_and_mark_the_attached_one() {
+    // Deliberately out of order; `cmp_for_list` puts pinned first, then the
+    // most recently modified, then the highest id.
+    let sessions = vec![
+        session(7, Some("older"), 100, false),
+        session(9, None, 300, false),
+        session(3, Some("pinned"), 50, true),
+    ];
+
+    let rows = session_rows(&sessions, Some(9));
+
+    assert_eq!(
+        rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+        vec!["3", "9", "7"]
+    );
+    assert_eq!(rows[0].title, "pinned");
+    // A missing title gets a readable fallback naming the session.
+    assert_eq!(rows[1].title, "Session #9");
+    // Only the attached session is flagged.
+    assert_eq!(
+        rows.iter().map(|row| row.attached).collect::<Vec<_>>(),
+        vec![false, true, false]
+    );
+}
+
+#[test]
+fn session_rows_of_an_empty_list_is_empty() {
+    assert_eq!(session_rows(&[], None), Vec::new());
 }

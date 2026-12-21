@@ -55,7 +55,7 @@ mod slint_ui {
 }
 
 use projection::MarkdownCache;
-use slint_ui::{MainWindow, TranscriptRow};
+use slint_ui::{MainWindow, SessionRow, TranscriptRow};
 
 thread_local! {
     /// The UI-thread handle [`drain_events`] reaches from an
@@ -74,6 +74,8 @@ struct Ui {
     /// The model instance the window's `rows` property points at; `sync`
     /// replaces its contents in place (`VecModel::set_vec`).
     rows: Rc<VecModel<TranscriptRow>>,
+    /// The sidebar's session rows, same in-place-replace pattern.
+    sessions: Rc<VecModel<SessionRow>>,
     /// The last markdown rendering per turn, so a re-projection only re-parses
     /// the turn whose text changed (see [`MarkdownCache`]).
     markdown: MarkdownCache,
@@ -203,6 +205,7 @@ impl Ui {
     /// Project `AppState` onto every window property and model.
     fn sync(&mut self) {
         self.sync_transcript();
+        self.sync_sessions();
         self.sync_shell();
         self.sync_setup();
     }
@@ -216,6 +219,12 @@ impl Ui {
     fn sync_transcript(&mut self) {
         let rows = projection::transcript_rows(&self.state, &mut self.markdown);
         self.rows.set_vec(rows);
+    }
+
+    /// Rebuild the sidebar's session rows from `AppState`.
+    fn sync_sessions(&mut self) {
+        let rows = projection::session_rows(&self.state.sessions, self.state.attached_session_id);
+        self.sessions.set_vec(rows);
     }
 
     /// Project the toolbar and composer: the two-way bound text properties plus
@@ -343,6 +352,8 @@ pub(crate) fn run() {
 
     let rows = Rc::new(VecModel::<TranscriptRow>::from(Vec::new()));
     window.set_rows(rows.clone().into());
+    let sessions = Rc::new(VecModel::<SessionRow>::from(Vec::new()));
+    window.set_sessions(sessions.clone().into());
     // Constant for the process: the toggle only exists on iOS, and the
     // provider shortcuts are a fixed list. Both are set once here rather than
     // on every projection.
@@ -362,6 +373,7 @@ pub(crate) fn run() {
         daemon: Some(handle),
         rx: ui_rx,
         rows,
+        sessions,
         markdown: MarkdownCache::new(),
         theme,
     }));

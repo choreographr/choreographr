@@ -5,10 +5,11 @@
 //! whole presentation layer is unit-tested without a renderer (see
 //! `super::tests`).
 
-use super::slint_ui::{AccountRow, RowKind, TranscriptRow};
+use super::slint_ui::{AccountRow, RowKind, SessionRow, TranscriptRow};
 use crate::onboarding::{SetupState, StepMark, checklist};
 use crate::state::AppState;
 use choreo_client_core::{FEATURED_PROVIDERS, SetupProgress};
+use choreo_proto::SessionSummary;
 use slint::{ModelRc, SharedString, StyledText, VecModel};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -284,4 +285,30 @@ pub(super) fn featured_providers_model() -> ModelRc<SharedString> {
             .map(|slug| (*slug).to_string())
             .collect(),
     )
+}
+
+/// Project the sidebar's session list: one row per session in the shared
+/// `SessionSummary::cmp_for_list` order (pinned first, then most recently
+/// modified, then id), with a fallback title when none is set and an
+/// `attached` marker for the session this client is attached to.
+///
+/// `session_id` crosses to Slint as a string because the Slint language has no
+/// u64 — the same convention the account and model ids already use.
+pub(super) fn session_rows(sessions: &[SessionSummary], attached: Option<u64>) -> Vec<SessionRow> {
+    let mut ordered: Vec<&SessionSummary> = sessions.iter().collect();
+    ordered.sort_by(|a, b| SessionSummary::cmp_for_list(a, b));
+    ordered
+        .into_iter()
+        .map(|session| {
+            let title = match session.title.as_deref() {
+                Some(title) if !title.is_empty() => title.to_string(),
+                _ => format!("Session #{}", session.session_id),
+            };
+            SessionRow {
+                id: session.session_id.to_string().into(),
+                title: title.into(),
+                attached: Some(session.session_id) == attached,
+            }
+        })
+        .collect()
 }

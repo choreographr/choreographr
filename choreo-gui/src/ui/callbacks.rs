@@ -76,6 +76,18 @@ pub(super) fn wire(window: &MainWindow, ui: &Rc<RefCell<Ui>>) {
         ui.cycle_theme();
     }));
 
+    // ── Sidebar ─────────────────────────────────────────────────────────
+    // A sidebar row click attaches this client to that session; the daemon's
+    // SessionAttached / SessionState reply drains back and re-projects.
+    window.on_session_picked(on_ui_text(ui, Reproject::None, |ui, id| {
+        let Ok(session_id) = id.parse::<u64>() else {
+            return;
+        };
+        if let Some(handle) = ui.daemon.clone() {
+            handle.send(ClientMessageType::AttachSession { session_id });
+        }
+    }));
+
     // ── Composer ────────────────────────────────────────────────────────
     window.on_composer_edited(on_ui_text(ui, Reproject::None, |ui, value| {
         ui.state.input = value.to_string();
