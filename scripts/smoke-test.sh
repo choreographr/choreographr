@@ -183,11 +183,17 @@ case "$TARBALL" in
                 # entry outside this list is a new runtime dependency the
                 # packaging does not declare — the package would install and
                 # then fail to load, or (for the tarball, which declares
-                # nothing) fail on a minimal host. The loader itself is a PT_*
-                # entry, not NEEDED, so it is not listed.
+                # nothing) fail on a minimal host.
+                #
+                # The glibc dynamic loader is in that runtime set already
+                # (`libc6` / `glibc` ship it alongside libc.so.6). It appears
+                # as NEEDED — not only as the PT_INTERP entry — because the
+                # loader provides `__tls_get_addr`, which Rust std's TLS use
+                # pulls in when linked against glibc's libc.so linker script;
+                # the linker then records ld-linux-*.so.* as a dependency.
                 for lib in $NEEDED; do
                     case "$lib" in
-                        libc.so.6|libgcc_s.so.1|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1) ;;
+                        libc.so.6|libgcc_s.so.1|libm.so.6|libdl.so.2|libpthread.so.0|librt.so.1|ld-linux*.so.*) ;;
                         *)
                             echo "  FAIL: $b needs $lib, which the packages do not declare" >&2
                             FAIL=1
