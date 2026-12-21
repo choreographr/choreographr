@@ -22,6 +22,7 @@ mod projection;
 mod tests;
 
 use crate::client::{DaemonHandle, apply_daemon_message, run_client};
+use crate::settings::ThemeSetting;
 use crate::state::{AppState, UiEvent};
 use choreo_client_core::ConnectionMode;
 use slint::{ComponentHandle as _, ModelRc, VecModel};
@@ -76,6 +77,10 @@ struct Ui {
     /// The last markdown rendering per turn, so a re-projection only re-parses
     /// the turn whose text changed (see [`MarkdownCache`]).
     markdown: MarkdownCache,
+    /// The persisted appearance preference (System follows the OS; Light/Dark
+    /// pin a scheme). Mirrors `gui-settings.toml`; the window's re-exposed
+    /// `color-scheme` property carries the applied value to the style.
+    theme: ThemeSetting,
 }
 
 /// What a callback re-projects after it mutates the state.
@@ -169,6 +174,32 @@ impl Ui {
         }
     }
 
+    /// Cycle the appearance preference (System → Light → Dark), persist it, and
+    /// apply it to the live window. The file is the source of truth: adopt the
+    /// new preference only after the write succeeds, so a failed persist leaves
+    /// the window matching what survives on disk.
+    fn cycle_theme(&mut self) {
+        let next = self.theme.next();
+        // LOAD-modify-persist preserves the other settings (on_device_tools).
+        let mut settings = crate::settings::load();
+        settings.theme = next;
+        match settings.persist() {
+            Ok(()) => {
+                self.theme = next;
+                if let Some(window) = self.window.upgrade() {
+                    window.set_color_scheme(color_scheme_for(next));
+                }
+                tracing::info!(theme = ?next, "gui appearance preference updated");
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not persist gui appearance preference");
+                self.state.status_texts.push(format!(
+                    "[settings] could not save appearance preference: {error}"
+                ));
+            }
+        }
+    }
+
     /// Project `AppState` onto every window property and model.
     fn sync(&mut self) {
         self.sync_transcript();
@@ -196,6 +227,7 @@ impl Ui {
         window.set_cancel_id(self.state.pending_cancel.clone().into());
         window.set_composer_text(self.state.input.clone().into());
         window.set_on_device_tools_text(on_device_tools_text().into());
+        window.set_theme_text(theme_label(self.theme).into());
     }
 
     /// Project the first-run setup dialog.
@@ -318,6 +350,12 @@ pub(crate) fn run() {
     let featured: ModelRc<slint::SharedString> = projection::featured_providers_model();
     window.set_featured_providers(featured);
 
+    // Apply the persisted appearance preference before the first frame: System
+    // leaves the style's colour scheme `unknown` (follow the OS), Light/Dark
+    // pin it. `sync_shell` keeps the toolbar label in step.
+    let theme = crate::settings::load().theme;
+    window.set_color_scheme(color_scheme_for(theme));
+
     let ui = Rc::new(RefCell::new(Ui {
         window: window.as_weak(),
         state,
@@ -325,6 +363,7 @@ pub(crate) fn run() {
         rx: ui_rx,
         rows,
         markdown: MarkdownCache::new(),
+        theme,
     }));
 
     UI.with(|cell| {
@@ -367,6 +406,25 @@ pub(crate) fn run() {
 
     if let Err(error) = window.run() {
         tracing::error!(%error, "Slint event loop exited with an error");
+    }
+}
+
+/// Map the persisted appearance preference to Slint's colour-scheme enum.
+/// `System` is Slint's `unknown` — "let the OS decide".
+fn color_scheme_for(theme: ThemeSetting) -> slint::language::ColorScheme {
+    match theme {
+        ThemeSetting::System => slint::language::ColorScheme::Unknown,
+        ThemeSetting::Light => slint::language::ColorScheme::Light,
+        ThemeSetting::Dark => slint::language::ColorScheme::Dark,
+    }
+}
+
+/// The toolbar appearance button's label for the current preference.
+fn theme_label(theme: ThemeSetting) -> &'static str {
+    match theme {
+        ThemeSetting::System => "Appearance: System",
+        ThemeSetting::Light => "Appearance: Light",
+        ThemeSetting::Dark => "Appearance: Dark",
     }
 }
 

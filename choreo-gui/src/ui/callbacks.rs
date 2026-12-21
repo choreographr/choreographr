@@ -72,6 +72,9 @@ pub(super) fn wire(window: &MainWindow, ui: &Rc<RefCell<Ui>>) {
     window.on_toggle_on_device_tools(on_ui(ui, Reproject::All, |ui| {
         super::toggle_on_device_tools(&mut ui.state);
     }));
+    window.on_cycle_theme(on_ui(ui, Reproject::All, |ui| {
+        ui.cycle_theme();
+    }));
 
     // ── Composer ────────────────────────────────────────────────────────
     window.on_composer_edited(on_ui_text(ui, Reproject::None, |ui, value| {

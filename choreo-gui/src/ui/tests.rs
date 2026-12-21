@@ -321,3 +321,25 @@ fn account_rows_only_include_keyed_entries() {
     assert_eq!(rows[0].id, "work");
     assert_eq!(rows[0].label, "work (openai)");
 }
+
+#[test]
+fn theme_setting_cycles_and_maps_to_slint_color_scheme() {
+    use super::{color_scheme_for, theme_label};
+    use crate::settings::ThemeSetting;
+    use slint::language::ColorScheme;
+
+    // The toolbar toggle cycles System → Light → Dark → System.
+    assert_eq!(ThemeSetting::System.next(), ThemeSetting::Light);
+    assert_eq!(ThemeSetting::Light.next(), ThemeSetting::Dark);
+    assert_eq!(ThemeSetting::Dark.next(), ThemeSetting::System);
+
+    // System maps to Slint's `unknown` so the style follows the OS scheme;
+    // Light/Dark pin one.
+    assert_eq!(color_scheme_for(ThemeSetting::System), ColorScheme::Unknown);
+    assert_eq!(color_scheme_for(ThemeSetting::Light), ColorScheme::Light);
+    assert_eq!(color_scheme_for(ThemeSetting::Dark), ColorScheme::Dark);
+
+    assert_eq!(theme_label(ThemeSetting::System), "Appearance: System");
+    assert_eq!(theme_label(ThemeSetting::Light), "Appearance: Light");
+    assert_eq!(theme_label(ThemeSetting::Dark), "Appearance: Dark");
+}

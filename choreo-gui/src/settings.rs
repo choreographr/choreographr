@@ -6,7 +6,7 @@
 //! preference that gates how the embedded daemon is *constructed* (the
 //! on-device tools bridge) must be readable before any daemon exists.
 //!
-//! The store is deliberately MINIMAL (one field so far) and deliberately
+//! The store is deliberately MINIMAL (two fields so far) and deliberately
 //! TOLERANT on load — the `known_servers.toml` convention: a missing,
 //! unreadable, or unparseable file loads as DEFAULTS with a warning, never
 //! an error, because a corrupt preference file must never keep the app from
@@ -25,6 +25,33 @@
 
 use std::path::{Path, PathBuf};
 
+/// The persisted appearance preference: `system` follows the OS dark/light
+/// setting (Slint's `ColorScheme::unknown`), while `light` and `dark` pin a
+/// scheme regardless of the OS.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum ThemeSetting {
+    /// Follow the OS dark/light setting.
+    #[default]
+    System,
+    /// Always use the light colour scheme.
+    Light,
+    /// Always use the dark colour scheme.
+    Dark,
+}
+
+impl ThemeSetting {
+    /// The next preference in the toolbar toggle's cycle: System → Light →
+    /// Dark → System.
+    pub(crate) fn next(self) -> Self {
+        match self {
+            Self::System => Self::Light,
+            Self::Light => Self::Dark,
+            Self::Dark => Self::System,
+        }
+    }
+}
+
 /// The persisted GUI preferences. New fields MUST be `#[serde(default)]`
 /// (or wrapped in Option): the file is written before fields exist in
 /// older binaries, and a missing field must deserialize as the default —
@@ -39,6 +66,10 @@ pub(crate) struct GuiSettings {
     /// during startup — there is no live re-registration path.
     #[serde(default = "default_true")]
     pub(crate) on_device_tools: bool,
+    /// The appearance preference the toolbar toggle cycles. Default `system`
+    /// follows the OS; `light`/`dark` pin a scheme.
+    #[serde(default)]
+    pub(crate) theme: ThemeSetting,
 }
 
 fn default_true() -> bool {
@@ -49,6 +80,7 @@ impl Default for GuiSettings {
     fn default() -> Self {
         Self {
             on_device_tools: true,
+            theme: ThemeSetting::System,
         }
     }
 }
@@ -194,16 +226,19 @@ mod tests {
         // preference is durable and the file landed in the config family.
         let settings = GuiSettings {
             on_device_tools: false,
+            theme: ThemeSetting::Dark,
         };
         settings.persist().unwrap();
         let path = settings_path().unwrap();
         assert!(path.ends_with("gui-settings.toml"));
         assert!(path.starts_with(temp.path()));
         assert!(!load().on_device_tools);
+        assert_eq!(load().theme, ThemeSetting::Dark);
 
         // Flip back ON and confirm the round trip in the other direction.
         GuiSettings::default().persist().unwrap();
         assert!(load().on_device_tools);
+        assert_eq!(load().theme, ThemeSetting::System);
     }
 
     /// The tolerant load policy: a garbage file loads as DEFAULTS (never an
@@ -216,7 +251,7 @@ mod tests {
         std::fs::write(&path, "not valid toml [[[").unwrap();
         assert_eq!(load_from(&path), GuiSettings::default());
 
-        // A VALID file with the field ABSENT also loads as the default:
+        // A VALID file with the fields ABSENT also loads as the default:
         // every field is #[serde(default)] so older files stay parseable.
         std::fs::write(&path, "").unwrap();
         assert_eq!(load_from(&path), GuiSettings::default());
@@ -230,10 +265,12 @@ mod tests {
         let path = temp.path().join("nested").join("gui-settings.toml");
         GuiSettings {
             on_device_tools: false,
+            theme: ThemeSetting::Light,
         }
         .persist_to(&path)
         .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("on_device_tools = false"));
+        assert!(text.contains("theme = \"light\""));
     }
 }

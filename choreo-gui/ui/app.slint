@@ -3,7 +3,18 @@
 // the projection the Rust side drives through `set_*` properties and receives
 // input from through callbacks.
 
-import { Button, LineEdit, ListView, ScrollView, TextEdit } from "std-widgets.slint";
+import { Button, LineEdit, ListView, ScrollView, TextEdit, Palette } from "std-widgets.slint";
+
+// The semantic colours the style's `Palette` has no slot for (error, success,
+// and the accent-coloured heading). They switch on the scheme the style
+// resolved so they stay legible in both light and dark; `unknown` (no OS
+// preference) resolves to the light variant, matching how the styles
+// themselves treat an unpreferred scheme.
+global Theme {
+    out property <brush> error: Palette.color-scheme == ColorScheme.dark ? #ff7b72 : #cf222e;
+    out property <brush> success: Palette.color-scheme == ColorScheme.dark ? #7ee787 : #1a7f37;
+    out property <brush> heading: Palette.color-scheme == ColorScheme.dark ? #79c0ff : #0969da;
+}
 
 // What a transcript row came from. Declared here rather than as integers in
 // src/ui/projection.rs so the two sides cannot drift: the delegate styles each
@@ -47,6 +58,14 @@ export component MainWindow inherits Window {
 
     // ── Toolbar ─────────────────────────────────────────────────────────
     in-out property <string> cancel-id;
+    // The style's colour scheme, re-exposed from the Palette global so the
+    // Rust side can pin light or dark (System leaves it `unknown`, following
+    // the OS).
+    in-out property <ColorScheme> color-scheme <=> Palette.color-scheme;
+    // The appearance button's label names the current preference; clicking it
+    // cycles System → Light → Dark.
+    in property <string> theme-text;
+    callback cycle-theme();
     callback ping();
     callback models();
     callback open-setup();
@@ -119,6 +138,10 @@ export component MainWindow inherits Window {
                 text: "Setup";
                 clicked => { root.open-setup(); }
             }
+            Button {
+                text: root.theme-text;
+                clicked => { root.cycle-theme(); }
+            }
             LineEdit {
                 placeholder-text: "Request id";
                 text <=> root.cancel-id;
@@ -136,8 +159,8 @@ export component MainWindow inherits Window {
 
         // Transcript
         Rectangle {
-            background: #0b0d12;
-            border-color: #2f3742;
+            background: Palette.alternate-background;
+            border-color: Palette.border;
             border-width: 1px;
             border-radius: 8px;
             vertical-stretch: 1;
@@ -158,7 +181,7 @@ export component MainWindow inherits Window {
                         text: row.label;
                         // Only errors shout; every other kind keeps the
                         // subdued heading colour.
-                        color: row.kind == RowKind.error ? #f85149 : #8b949e;
+                        color: row.kind == RowKind.error ? Theme.error : Palette.alternate-foreground;
                         font-size: 12px;
                         horizontal-stretch: 1;
                     }
@@ -168,14 +191,14 @@ export component MainWindow inherits Window {
                         // out, the machine-generated rows (tool call/result,
                         // image) and the status/reasoning/undone lines recede,
                         // and the conversation itself is body text.
-                        default-color: row.kind == RowKind.error ? #f85149
+                        default-color: row.kind == RowKind.error ? Theme.error
                             : (row.kind == RowKind.status
                                 || row.kind == RowKind.reasoning
                                 || row.kind == RowKind.tool-call
                                 || row.kind == RowKind.tool-result
                                 || row.kind == RowKind.image
-                                || row.kind == RowKind.undone) ? #8b949e
-                            : #e6edf3;
+                                || row.kind == RowKind.undone) ? Palette.alternate-foreground
+                            : Palette.foreground;
                         horizontal-stretch: 1;
                     }
                 }
@@ -224,8 +247,8 @@ export component MainWindow inherits Window {
             height: min(setup-content.preferred-height, root.height - 32px);
             x: (root.width - self.width) / 2;
             y: (root.height - self.height) / 2;
-            background: #11161d;
-            border-color: #2f3742;
+            background: Palette.background;
+            border-color: Palette.border;
             border-width: 1px;
             border-radius: 12px;
 
@@ -237,7 +260,7 @@ export component MainWindow inherits Window {
                     spacing: 12px;
                     Text {
                         text: "Welcome to Choreographr";
-                        color: #79c0ff;
+                        color: Theme.heading;
                         font-size: 18px;
                         font-weight: 600;
                         horizontal-stretch: 1;
@@ -252,7 +275,7 @@ export component MainWindow inherits Window {
                     spacing: 8px;
                     Text {
                         text: "You're all set. Type a message below and press Enter to start.";
-                        color: #7ee787;
+                        color: Theme.success;
                         horizontal-stretch: 1;
                     }
                     HorizontalLayout {
@@ -290,7 +313,7 @@ export component MainWindow inherits Window {
                         }
                         VerticalLayout {
                             spacing: 4px;
-                            Text { text: "Provider"; color: #8b949e; font-size: 12px; }
+                            Text { text: "Provider"; color: Palette.alternate-foreground; font-size: 12px; }
                             LineEdit {
                                 placeholder-text: "provider id, e.g. anthropic";
                                 text <=> root.setup-provider;
@@ -299,7 +322,7 @@ export component MainWindow inherits Window {
                         }
                         VerticalLayout {
                             spacing: 4px;
-                            Text { text: "Account name"; color: #8b949e; font-size: 12px; }
+                            Text { text: "Account name"; color: Palette.alternate-foreground; font-size: 12px; }
                             LineEdit {
                                 placeholder-text: "a name for this account";
                                 text <=> root.setup-account-name;
@@ -308,7 +331,7 @@ export component MainWindow inherits Window {
                         }
                         VerticalLayout {
                             spacing: 4px;
-                            Text { text: "API key"; color: #8b949e; font-size: 12px; }
+                            Text { text: "API key"; color: Palette.alternate-foreground; font-size: 12px; }
                             LineEdit {
                                 input-type: InputType.password;
                                 placeholder-text: "paste the provider's API key";
@@ -318,7 +341,7 @@ export component MainWindow inherits Window {
                         }
                         if root.setup-form-error != "": Text {
                             text: root.setup-form-error;
-                            color: #f85149;
+                            color: Theme.error;
                             horizontal-stretch: 1;
                         }
                         HorizontalLayout {
@@ -376,7 +399,7 @@ export component MainWindow inherits Window {
                             }
                             if root.hidden-models-hint != "": Text {
                                 text: root.hidden-models-hint;
-                                color: #8b949e;
+                                color: Palette.alternate-foreground;
                                 font-size: 12px;
                                 horizontal-stretch: 1;
                             }
@@ -395,7 +418,7 @@ export component MainWindow inherits Window {
                         spacing: 8px;
                         Text {
                             text: "Saving a key selects the account and loads its models for you.";
-                            color: #8b949e;
+                            color: Palette.alternate-foreground;
                             font-size: 12px;
                             horizontal-stretch: 1;
                         }
