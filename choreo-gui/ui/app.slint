@@ -123,8 +123,12 @@ component Sidebar inherits Rectangle {
 
 export component MainWindow inherits Window {
     title: "Choreographr";
-    width: 900px;
-    height: 700px;
+    // preferred-* sets the initial window size while leaving the window
+    // resizable. Setting `width`/`height` here would instead turn them into
+    // fixed layout constraints (min == max), which makes the winit backend
+    // call set_resizable(false) and pin the window at one size.
+    preferred-width: 900px;
+    preferred-height: 700px;
     default-font-size: 14px;
 
     // Responsive shell: wide windows dock the sidebar on the left; narrow
