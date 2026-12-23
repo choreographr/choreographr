@@ -291,6 +291,36 @@ not (a stolen token writes credentials) — a product call, not a technical cons
   on iOS.** Whether the browser gets a cheaper resume is a separate question and should not be
   smuggled in here.
 
+### 4.7 The browser's language: JavaScript is a default, not a proof
+
+The Phase 2 bullets assume a TypeScript UI. That is a default position, and the browser-language
+question was put to the code rather than assumed:
+
+- `choreo-markdown` (pulldown-cmark + the `ammonia` HTML sanitizer + the math pretty-printer)
+  **already compiles for `wasm32-unknown-unknown` unchanged** (`cargo check -p choreo-markdown
+  --target wasm32-unknown-unknown` is clean), so a browser client can reuse the TUI's renderer and
+  its sanitization policy instead of re-deciding XSS handling in JS.
+- `choreo-proto` does **not** compile for wasm32 today: three errors, all the Unix-socket half of
+  `io/path.rs` (`UnixStream` does not exist on wasm). A `cfg(target_arch = "wasm32")` split on the
+  `io` module closes it; `choreo-shared`, its only local dependency, already builds for wasm.
+- The wire is named MessagePack, which decodes straight into JS objects, and `ts-rs` generation
+  from `choreo-proto` plus a stale-file test closes the type-drift gap — with one thing to check
+  (the externally tagged enums, `{ "Variant": Content }`, against the generator).
+
+What wasm does not change: the PWA surface is JavaScript regardless — WebSocket, service worker,
+IndexedDB, the install prompt, notifications, Web Push. A wasm UI calls every one of those through
+wasm-bindgen/web-sys glue, and adds a second build toolchain (wasm-bindgen version pinning, a
+`trunk`/`cargo-leptos` step) to a CI whose gate is a single `just pre-commit` over the Cargo
+workspace. Debugging an iOS PWA means Safari Web Inspector over a cable, whose wasm source-map
+support has historically trailed Chrome DevTools — an expectation to verify on the Phase 0
+device, not a fact to bank on.
+
+So the default is **TypeScript for the UI and the protocol module, plus a narrow optional wasm
+module for `choreo-markdown`** if the TUI's rendering policy is worth reusing — a single
+`render(text) -> html` boundary, with no cross-language object mapping. A full Rust UI
+(Leptos/Dioxus) wins only if the PWA becomes the primary interface and nobody is maintaining
+TypeScript; it is a team-capacity call (D8), not a technical verdict.
+
 ## 5. Phases
 
 Ordered so that the riskiest product assumptions are tested before any daemon code exists.
@@ -324,10 +354,10 @@ Ordered so that the riskiest product assumptions are tested before any daemon co
 
 ### Phase 2 — the PWA itself
 
-- TypeScript protocol module generated from `choreo-proto` types (`ts-rs`; the stale-check test
-  lives beside the generated file), a MessagePack codec configured for named mode, a connection
-  state machine (connect → authenticate → attach → subscribe), reconnect + resume, and an update
-  path for the service worker.
+- The protocol module (TypeScript generated from `choreo-proto` types via `ts-rs`, or the wasm
+  module of §4.7), a MessagePack codec configured for named mode, a connection state machine
+  (connect → authenticate → attach → subscribe), reconnect + resume, and an update path for the
+  service worker.
 - **Gate:** installable on iOS, survives lock/unlock, resumes a streaming turn.
 
 ### Phase 3 — in-daemon TLS (only if a reverse proxy is unacceptable)
@@ -355,6 +385,9 @@ multiplexer (§4.3 option (c)), or a tokio bridge (§4.3 option (b)). Cost it, d
   start with a clear message.
 - **D7 — Token store:** a new TOML file beside `authorized_clients.toml` (recommended; hot-reloaded
   without the command loop) versus the daemon database (needs a command round trip to read).
+- **D8 — Frontend language:** TypeScript + generated protocol types, with or without a narrow wasm
+  module for `choreo-markdown` (recommended default), versus a full Rust/wasm UI (§4.7). Not a
+  transport concern, but it is the one choice Phase 2 cannot defer.
 
 ## 7. Deliberately out of scope
 
