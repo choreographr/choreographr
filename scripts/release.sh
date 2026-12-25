@@ -129,7 +129,7 @@ if [ "$ALLOW_DIRTY" -eq 0 ] && [ -n "$(git status --porcelain)" ]; then
     exit 1
 fi
 
-# Host-target detection mirrors scripts/install.sh. (Cross-compiling other
+# Host-target detection mirrors the release target set. (Cross-compiling other
 # targets is out of scope for this script.) Both Linux hosts map to the glibc
 # triple — the Linux release tarball is a glibc build pinned to a 2.28 floor
 # (see below), on x86_64 AND aarch64. A Darwin-arm64 host builds BOTH darwin
@@ -185,7 +185,7 @@ case "$TARGET" in
     *) PKG_ARCH="" ;;
 esac
 
-# The release binaries (must match scripts/install.sh and the formula). The
+# The release binaries (must match the Homebrew formula). The
 # IM and ACP bridges are feature-gated (`im` / `acp`) and NOT built for
 # release — release binaries ship only the daemon + TUI suite.
 BINARIES=(choreographr chor)
@@ -387,8 +387,8 @@ assert_glibc_floor() {
 
 # Stage each tarball: the shipped binaries plus the service files (systemd
 # unit, launchd agent, FreeBSD rc.d script), all at the top level of the
-# archive (no bin/ prefix) so install.sh and the Homebrew formula can reference
-# them directly. tar preserves exec bits.
+# archive (no bin/ prefix) so the Homebrew formula can reference them directly.
+# tar preserves exec bits.
 # Every entry of TARBALL_JOBS (“triple bindir”) MUST produce a tarball — the
 # hard-fail below fires on a missing binary BEFORE the SHA256SUMS step, so a
 # half-successful pass can never emit an incomplete checksum file (with two
@@ -463,7 +463,7 @@ if [ -n "$PKG_ARCH" ]; then
 fi
 
 # ── Checksums over EVERY artifact for this version ──────────────────────────
-# SHA256SUMS ships beside the tarball (install.sh verifies against this file).
+# SHA256SUMS ships beside the tarball (the tap/AUR update scripts verify against it).
 # It covers every `choreographr-${VERSION}-*` file already in dist/: every
 # tarball this pass built (on the macOS host: BOTH the native arm64 and the
 # cross-built x86_64 tarballs), the .deb/.rpm just built above, and any
@@ -509,8 +509,7 @@ echo "    publish-set members in dependency order) runs BEFORE this script;"
 echo "    the metrics and blockchain tools are feature-gated and off by default"
 echo "    on crates.io — release binaries build them via"
 echo "    --features metrics,blockchain)"
-echo "  - choreographr.com: publish scripts/install.sh and add download"
-echo "    redirects for v${VERSION}"
+echo "  - choreographr.com: add download redirects for v${VERSION}"
 
 if [ "$UPLOAD" -eq 1 ]; then
     command -v gh >/dev/null 2>&1 || {

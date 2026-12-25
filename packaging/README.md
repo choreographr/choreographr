@@ -29,7 +29,7 @@ sudo service choreographr start                                                 
 ```
 
 Consequences: no `%post`/`%preun` in the RPM spec, no `postinst` in the .deb,
-no `systemctl enable` in `scripts/install.sh`, and no `RunAtLoad` surprises —
+no `systemctl enable` in any installer, and no `RunAtLoad` surprises —
 the launchd agent ships with `RunAtLoad`/`KeepAlive` true so it *behaves*
 correctly once the user loads it, but loading is always the user's action.
 
@@ -37,9 +37,9 @@ correctly once the user loads it, but loading is always the user's action.
 
 | Asset | What it is | Where it is published |
 |---|---|---|
-| `choreographr.service` | systemd **user** unit (runs `~/.local/bin/choreographr`, `Restart=on-failure`) | inside the release tarball, the desktop `.deb`, and the `.rpm`; installed by `scripts/install.sh`. NOT in the Termux `.deb` — there is no systemd on Android |
-| `com.choreographr.daemon.plist` | launchd agent for **non-Homebrew** macOS installs (logs to `/tmp/choreographr.log`) | inside the release tarball; installed by `scripts/install.sh`. Homebrew installs use the formula's `service do` block instead |
-| `choreographr.rc` | FreeBSD `rc.d` script (runs the daemon as an unprivileged `choreographr` user with `--base-dir /var/db/choreographr`) | inside the release tarball; staged by `scripts/install.sh` for a root system install |
+| `choreographr.service` | systemd **user** unit (runs `~/.local/bin/choreographr`, `Restart=on-failure`) | inside the release tarball, the desktop `.deb`, and the `.rpm`. NOT in the Termux `.deb` — there is no systemd on Android |
+| `com.choreographr.daemon.plist` | launchd agent for **non-Homebrew** macOS installs (logs to `/tmp/choreographr.log`) | inside the release tarball. Homebrew installs use the formula's `service do` block instead |
+| `choreographr.rc` | FreeBSD `rc.d` script (runs the daemon as an unprivileged `choreographr` user with `--base-dir /var/db/choreographr`) | inside the release tarball |
 | `homebrew/choreographr.rb` | Homebrew formula — prebuilt tarball variant, no build toolchain | the `choreographr/homebrew-choreographr` tap |
 | `aur/PKGBUILD` + `aur/.SRCINFO` | Arch package `choreographr-bin` (prebuilt; no extra `depends=` because glibc is in Arch's base — the binaries are dynamically linked against glibc >= 2.28) | the AUR |
 | `rpm/choreographr.spec` | RPM spec for the fat package (shipped binaries + systemd unit) | consumed by `scripts/build-rpm.sh`; the resulting `.rpm` ships in the GitHub release |
@@ -84,7 +84,7 @@ cross-built `x86_64-apple-darwin` one; the FreeBSD tarball is the native
 tarballs are published to the GitHub release
 (`https://github.com/choreographr/choreographr/releases`) and mirrored at
 `https://choreographr.com/download/<version>/`, where a `SHA256SUMS` file sits
-beside it for `scripts/install.sh`.
+beside it.
 
 `choreo-mcp` is a **library-only crate** (an MCP client used by the daemon) —
 it has no `[[bin]]` target and is **not** shipped as a binary in the tarball
@@ -114,8 +114,7 @@ bump checklist. The manual steps that must stay in lockstep:
   unconditional (`pdf-inspector` is a plain registry dependency). Release
   binaries build the optional features via
   `scripts/release.sh --features metrics,blockchain`.
-- **choreographr.com** — publish `scripts/install.sh` and add download
-  redirects for the new version.
+- **choreographr.com** — add download redirects for the new version.
 
 ## Notes
 
@@ -155,5 +154,4 @@ bump checklist. The manual steps that must stay in lockstep:
   option.
 - The launchd plist hardcodes `/opt/homebrew/bin/choreographr` (the Homebrew
   layout). Non-Homebrew installs that place binaries elsewhere must edit
-  `ProgramArguments` before loading — `scripts/install.sh` prints a reminder
-  when it installs the agent.
+  `ProgramArguments` before loading.

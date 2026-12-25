@@ -621,8 +621,8 @@ run crate args="": _require-zig
 # mirror). Evaluated when `just` loads; the release scripts re-read it.
 VERSION := `sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1`
 
-# Host release target — the same target set scripts/release.sh and
-# scripts/install.sh hardcode (Linux x86_64 + arm64 — both glibc 2.28+ builds —
+# Host release target — the same target set scripts/release.sh hardcodes
+# (Linux x86_64 + arm64 — both glibc 2.28+ builds —
 # plus both darwin triples, which release.sh builds in one pass on a
 # Darwin-arm64 host; plus FreeBSD x86_64, which builds natively on a
 # FreeBSD-amd64 host; smoke-test defaults to the host triple's tarball). Note
@@ -681,11 +681,6 @@ package-rpm:
 # (Linux only; build those first with `just android-binaries`)
 package-deb-termux:
     ./scripts/build-deb-termux.sh
-
-# Pass flags through, e.g. `just install -- --uninstall`.
-# Run the pinned-version installer locally (instead of curl|sh).
-install args="":
-    ./scripts/install.sh {{ args }}
 
 # ── docs & maintenance ────────────────────────────────────────────────────────
 

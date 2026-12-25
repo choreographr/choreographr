@@ -58,12 +58,6 @@ brew install choreographr
 brew services start choreographr
 ```
 
-**Any supported platform — the curl installer:**
-
-```bash
-curl -fsSL https://choreographr.com/install.sh | sh
-```
-
 Linux also has `.deb` and `.rpm` packages, Termux has a `.deb`, Windows has a
 `.zip`, and `cargo binstall choreographr` fetches the prebuilt tarball — see the
 [releases page](https://github.com/choreographr/choreographr/releases) and the

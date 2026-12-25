@@ -998,7 +998,7 @@ jobs:
       - name: Combined SHA256SUMS
         run: |
           # One checksum file over ALL artifacts (the release.sh convention:
-          # install.sh and the tap/AUR update scripts verify against it).
+          # the tap/AUR update scripts verify against it).
           # Regenerated here rather than reused per-job so it always covers
           # the complete release, exactly like release.sh's dist/ glob.
           ( cd dist && sha256sum choreographr-* > SHA256SUMS && cat SHA256SUMS )

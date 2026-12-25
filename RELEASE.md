@@ -658,12 +658,9 @@ When an AUR account is available — `packaging/aur/PKGBUILD`:
 
 ### choreographr.com (static hosting)
 
-1. Publish `scripts/install.sh` (or a per-version
-   `install/vX.Y.Z.sh` and repoint `install.sh` — keep the versioned URL
-   scheme from day one).
-2. Add `/download/vX.Y.Z/…` 302 redirects for each asset (tarballs, `.deb`,
+1. Add `/download/vX.Y.Z/…` 302 redirects for each asset (tarballs, `.deb`,
    `.rpm`, Termux `.deb`) → the GitHub release URLs.
-3. Publish `/releases/SHA256SUMS` (the combined file).
+2. Publish `/releases/SHA256SUMS` (the combined file).
 
 **Gate:** every **published** channel's `--version` reports `X.Y.Z` (Homebrew,
 choreographr.com). AUR is **deferred** (no account; registration closed — see
@@ -681,7 +678,6 @@ Exercise every install route from a clean environment:
 | binstall (prebuilt) | `cargo binstall choreographr chor` | fetches tarball, no toolchain |
 | Homebrew | `brew tap choreographr/choreographr` then `brew install choreographr` | no quarantine friction |
 | AUR | `choreographr-bin` | **deferred** — no AUR account yet (registration closed) |
-| curl installer | `curl -fsSL https://choreographr.com/install.sh \| sh` | sha256-verified extract |
 | .deb / .rpm | `dpkg -i` / `dnf install` on clean distro VMs | installs; unit present, **not enabled** |
 | Termux | `dpkg -i` the Termux-native `.deb` on a device | installs; binaries run under Termux's $PREFIX |
 
@@ -724,8 +720,8 @@ Finally, commit any post-release doc/version drift in this repo and push.
 - [ ] Push the release commits + `vX.Y.Z` tag → CI builds all platforms and creates the GitHub release; verify the release page lists every asset + `SHA256SUMS` and they download
 - [ ] `gh release download vX.Y.Z -p 'choreographr-*.tar.gz' -D dist/`, then `scripts/update-homebrew-tap.sh --push` (commit the synced `packaging/homebrew/choreographr.rb`); `gh workflow run homebrew-verify.yml -f version=X.Y.Z` green
 - [ ] AUR — **deferred** (no AUR account; registration closed): `packaging/aur/` bumped in-repo but not pushed
-- [ ] choreographr.com: `install.sh`, `/download/vX.Y.Z/` redirects, `/releases/SHA256SUMS`
-- [ ] All install routes verified (`cargo install`/`binstall`, brew, curl, .deb, .rpm, Termux; **AUR deferred**)
+- [ ] choreographr.com: `/download/vX.Y.Z/` redirects, `/releases/SHA256SUMS`
+- [ ] All install routes verified (`cargo install`/`binstall`, brew, .deb, .rpm, Termux; **AUR deferred**)
 - [ ] Service policy confirmed: installed, never auto-enabled
 
 ---
