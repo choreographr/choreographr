@@ -209,10 +209,15 @@ uds_windows.workspace = true
 workspace = true
 
 # Test fixture: the scripted MCP stdio server the MCP integration test spawns
-# as a subprocess. Only built with the `mcp` feature (the suite that uses it is
-# gated on the same feature), and its source is shared with `choreo-mcp` via a
-# single `include!` so the two copies cannot drift.
+# as a subprocess. Only built for test builds — with the `mcp` feature (the
+# suite that uses it is gated on the same feature) AND `test-utils`, which the
+# self dev-dependency below turns on only when cargo builds tests. A publish
+# verify builds the crate without dev-dependencies, so `test-utils` is off
+# there and this bin is skipped — it must be, because its source `include!`s a
+# file from `choreo-mcp` (outside this package), which a packaged `.crate` does
+# not carry. Its source is shared with `choreo-mcp` via that single `include!`
+# so the two copies cannot drift.
 [[bin]]
 name = "mcp-daemon-fixture-server"
 path = "tests/fixtures/mcp_fixture_server.rs"
-required-features = ["mcp"]
+required-features = ["mcp", "test-utils"]
