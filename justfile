@@ -218,9 +218,15 @@ check-macos: _require-zig
 # the recipe to iterate the Windows port against. A clean build also surfaces
 # the zlob archive-naming quirk (zig emits `zlob.lib`, the windows-gnu target
 # wants `libzlob.a`).
+#
+# choreo-gui is EXCLUDED: rust-skia publishes prebuilt Skia binaries only for
+# x86_64-pc-windows-msvc, so on this gnu target skia-bindings 404s and falls
+# back to a source build that needs a Visual C++ (MSVC) toolchain's GN `win_vc`
+# — unavailable on a Linux cross host. choreo-gui is not a Windows release
+# target (it is absent from every release job) and has no `cfg(windows)` code.
 check-windows: _require-zig
     rustup target add x86_64-pc-windows-gnu
-    RUSTFLAGS="{{ cross_rustflags }}" cargo-zigbuild check {{ CARGO_FLAGS }} {{ cross_config }} --target x86_64-pc-windows-gnu --workspace --lib
+    RUSTFLAGS="{{ cross_rustflags }}" cargo-zigbuild check {{ CARGO_FLAGS }} {{ cross_config }} --target x86_64-pc-windows-gnu --workspace --exclude choreo-gui --lib
 
 # FreeBSD cross-compile gate: type-check every library crate for
 # x86_64-unknown-freebsd using zig's clang+lld via cargo-zigbuild. FreeBSD is a
