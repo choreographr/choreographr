@@ -59,6 +59,7 @@ impl Sh {
         Sh {
             shell: ResolvedShell {
                 program: std::path::PathBuf::from("/bin/sh"),
+                #[cfg(unix)]
                 argv0: None,
                 kind: shell_resolver::ShellKind::Dash,
                 version: None,

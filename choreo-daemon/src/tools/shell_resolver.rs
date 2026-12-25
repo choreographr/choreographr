@@ -70,6 +70,10 @@ pub(crate) struct ResolvedShell {
     /// defaults diverge from POSIX, so it is invoked in sh-emulation mode) and
     /// `Some("ash")` for busybox (applet dispatch by `argv[0]`). `None` runs the
     /// binary natively.
+    ///
+    /// Unix-only: forcing `argv[0]` (`CommandExt::arg0`) is a POSIX primitive,
+    /// so the field exists only where the `sh` tool's spawn path can apply it.
+    #[cfg(unix)]
     pub argv0: Option<String>,
     /// The shell family, for compatibility treatment.
     pub kind: ShellKind,
@@ -525,6 +529,7 @@ fn tier_accepts(kind: ShellKind, family: Family) -> bool {
 /// Assemble a [`ResolvedShell`], applying the per-kind compatibility treatment
 /// (`argv0`) and building its model-facing description.
 fn build_resolved(kind: ShellKind, program: PathBuf, version: Option<String>) -> ResolvedShell {
+    #[cfg(unix)]
     let argv0 = match kind {
         // zsh's interactive/compat defaults diverge from POSIX; forcing
         // argv[0] = "sh" runs it in maximum-compatibility mode.
@@ -536,6 +541,7 @@ fn build_resolved(kind: ShellKind, program: PathBuf, version: Option<String>) ->
     let description = build_description(kind, version.as_deref());
     ResolvedShell {
         program,
+        #[cfg(unix)]
         argv0,
         kind,
         version,
@@ -876,6 +882,7 @@ mod tests {
         let resolved = assert_kind(vfs.resolve(), ShellKind::Bash);
         assert_eq!(resolved.program, PathBuf::from("/bin/bash"));
         assert_eq!(resolved.version.as_deref(), Some("5.2.15"));
+        #[cfg(unix)]
         assert_eq!(resolved.argv0, None);
     }
 
@@ -909,6 +916,7 @@ mod tests {
             .add("/bin/bash", Sim::bash("3.2.57"))
             .add("/bin/zsh", Sim::zsh("5.9"));
         let resolved = assert_kind(vfs.resolve(), ShellKind::Zsh);
+        #[cfg(unix)]
         assert_eq!(resolved.argv0.as_deref(), Some("sh"));
     }
 
@@ -916,6 +924,7 @@ mod tests {
     fn ash_only_system_resolves_to_ash() {
         let vfs = Vfs::new(Platform::Linux).add("/bin/ash", Sim::ash());
         let resolved = assert_kind(vfs.resolve(), ShellKind::Ash);
+        #[cfg(unix)]
         assert_eq!(resolved.argv0, None);
     }
 
@@ -923,6 +932,7 @@ mod tests {
     fn busybox_only_system_resolves_to_ash_applet() {
         let vfs = Vfs::new(Platform::Linux).add("/bin/busybox", Sim::busybox("1.36.1"));
         let resolved = assert_kind(vfs.resolve(), ShellKind::BusyboxAsh);
+        #[cfg(unix)]
         assert_eq!(resolved.argv0.as_deref(), Some("ash"));
         assert_eq!(resolved.version.as_deref(), Some("1.36.1"));
     }
@@ -1010,6 +1020,7 @@ mod tests {
     fn forced_binary_path_is_identified() {
         let vfs = Vfs::new(Platform::Linux).add("/opt/zsh", Sim::zsh("5.9"));
         let resolved = assert_kind(vfs.resolve_forced("/opt/zsh"), ShellKind::Zsh);
+        #[cfg(unix)]
         assert_eq!(resolved.argv0.as_deref(), Some("sh"));
     }
 
@@ -1028,6 +1039,7 @@ mod tests {
         let vfs = Vfs::new(Platform::Linux).add("/bin/ksh", Sim::ksh("1.0.10"));
         let resolved = assert_kind(vfs.resolve(), ShellKind::Ksh);
         assert_eq!(resolved.version.as_deref(), Some("1.0.10"));
+        #[cfg(unix)]
         assert_eq!(resolved.argv0, None);
     }
 

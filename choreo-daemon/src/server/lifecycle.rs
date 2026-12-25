@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 #[cfg(windows)]
 use uds_windows::UnixListener;
 
@@ -427,6 +427,7 @@ pub fn run_server(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        use tracing::debug;
         match std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600)) {
             Ok(()) => debug!(%socket_path, "Unix socket mode set to 0600"),
             Err(e) => warn!(

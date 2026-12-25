@@ -4,7 +4,7 @@ use super::{
     run::RunControl,
     shell_util::{
         format_shell_output, resolve_workdir, run_shell_streaming, shell_budget, shell_run,
-        shell_run_direct, spawn_with_watchdog,
+        spawn_with_watchdog,
     },
 };
 use base64::Engine as _;
@@ -188,10 +188,6 @@ pub(crate) fn build_ps_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     cmd
-}
-
-pub fn execute_ps_tool(args: &PsArgs, working_dir: Option<&Path>) -> Result<String, ToolExecError> {
-    execute_ps_with(args, working_dir, shell_run_direct(args.timeout))
 }
 
 /// Run a command under `args.shell` with the given budget and cancel signal.

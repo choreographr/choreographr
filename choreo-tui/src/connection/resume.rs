@@ -69,6 +69,9 @@ pub(super) fn signal_to_resume_command(signo: i32) -> Option<ResumeCommand> {
 
 /// First `mio` token owned by a signal self-pipe; each caught signal takes the
 /// next one, in [`Signals::register`]'s order.
+///
+/// Unix-only: the self-pipe machinery exists only where job control does.
+#[cfg(unix)]
 pub(super) const SIGNAL_TOKEN_BASE: usize = 2;
 
 /// The signals the TUI catches, in `mio`-token order.  SIGWINCH maps to no

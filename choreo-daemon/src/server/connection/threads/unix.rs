@@ -4,7 +4,7 @@ use std::io::{self, BufReader};
 use std::time::Duration;
 
 use choreo_proto::{ClientMessage, ProtoError, UnixStream, read_message};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info};
 
 use super::super::conn::{ClientConn, ConnThreadArgs};
 use super::super::writer::UnixConnectionWriter;
@@ -38,6 +38,7 @@ pub(crate) fn client_thread(
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
         use rustix::process::geteuid;
+        use tracing::warn;
         match rustix::net::sockopt::socket_peercred(&stream) {
             Ok(cred) if cred.uid == geteuid() => {}
             Ok(cred) => {
