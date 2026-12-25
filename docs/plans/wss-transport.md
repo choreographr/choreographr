@@ -321,6 +321,39 @@ module for `choreo-markdown`** if the TUI's rendering policy is worth reusing �
 (Leptos/Dioxus) wins only if the PWA becomes the primary interface and nobody is maintaining
 TypeScript; it is a team-capacity call (D8), not a technical verdict.
 
+### 4.8 Can the daemon itself be compiled to wasm and run in the browser? No
+
+Recorded because it is the natural next thought ("if the daemon ran in the page, the app would
+be frontend-only with nothing to install"). It fails at two independent levels.
+
+**It does not compile for `wasm32-unknown-unknown`.** `cargo check -p choreo-daemon --target
+wasm32-unknown-unknown --keep-going` fails in its dependencies before the daemon itself is even
+reached: `errno` (via `rustix`: "the target OS is unknown"), `aws-lc-sys`'s build script (the
+rustls provider behind `ureq`), `getrandom` (`wasm_js` config required), `mio` ("unsupported by
+mio" — the default `mcp` feature pulls tokio/process-wrap) and `gix-sec`/`io-close`. With
+`--no-default-features` the same failures remain plus `choreo-proto`'s `UnixStream`.
+
+**Even if it did, the runtime substrate is absent.** On wasm32-unknown-unknown the Rust standard
+library is stubs that fail at runtime: `sys/thread/unsupported.rs` returns
+`Err(UNSUPPORTED_PLATFORM)` from `Thread::new` (so `std::thread::spawn` panics), and `fs`, `net`,
+`process`, `time`, `random`, `paths`, `env`, `args` are all `unsupported` modules. The daemon is
+built out of exactly those: a command-loop thread, one thread per connection and per session,
+blocking `TcpStream`/Unix sockets, `redb` on the filesystem, `std::process::Command` for the
+shell tool, MCP stdio, git (`gix`) and `headless_chrome`, `signal-hook`, blocking `ureq`, and
+`Instant` deadlines throughout.
+
+That is not a portability task, it is a different program: the daemon's value IS the machine —
+spawning tools, mutating real files, driving real Chrome, holding the keystore, listening. A page
+has no processes (so no shell, no MCP stdio, no git, no headless browser), no filesystem beyond
+OPFS, no listening socket, no background life on iOS, and a fresh instance per tab. A browser-side
+"mock daemon" is possible only by deleting everything the daemon exists to do.
+
+Worth keeping separate: `choreo-keystore`'s crypto (scrypt/AES-GCM) could be shimmed over
+WebCrypto and `choreo-proto`/`choreo-markdown` do compile with small changes — modules, not the
+daemon. Hosting the daemon under WASI is not a shortcut either: WASI preview 1 has no sockets,
+subprocesses are unavailable in Workers, and threads need the `wasm32-wasip1-threads` shared-memory
+target.
+
 ## 5. Phases
 
 Ordered so that the riskiest product assumptions are tested before any daemon code exists.
