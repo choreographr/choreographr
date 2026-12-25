@@ -90,22 +90,20 @@ before the tag (RELEASE.md → Phase 1 step 4). There is **no hand-maintained
   dropped, the `**Full Changelog**` compare link last, and no `## [X.Y.Z] -
   DATE` heading (the release title already carries the version and codename).
   Every bullet must trace to a commit in the range.
-- **Commit messages are the source material.** [git-cliff](https://git-cliff.org)
-  (`cliff.toml`, via `scripts/release-notes.sh` — `just release-notes X.Y.Z`)
-  renders the range grouped by Conventional Commit type; that render is the
-  notes' input and the body the CI `release` job still creates the release
-  with. Write the commit for that reader: the subject is the one-line summary
-  (its `type(scope):` prefix is stripped) and the body the explanation of what
-  changed and what a user can now do — user-facing prose, not a scratchpad (no
-  TODOs, no internal scaffolding, no "see commit …"). Trivial changes (typo
-  fixes, comment-only edits, test-only tweaks) need nothing extra.
+- **Commit messages are the source material.** Read the range directly with
+  `git log v<last>..HEAD` (subject and body; the diff where a message is
+  ambiguous). Write the commit for that reader: the subject is the one-line
+  summary (its `type(scope):` prefix is stripped) and the body the explanation
+  of what changed and what a user can now do — user-facing prose, not a
+  scratchpad (no TODOs, no internal scaffolding, no "see commit …"). Trivial
+  changes (typo fixes, comment-only edits, test-only tweaks) need nothing extra.
 - **Types that appear on the release page:** `feat` → **Added**, `fix` →
   **Fixed**, `perf`/`refactor` → **Changed**, plus two deliberate non-standard
   types that map 1:1 to their Keep a Changelog headings because they cannot be
   inferred: **`remove`** → Removed and **`security`** → Security. Housekeeping
   types — `chore` (except `chore(deps)`, which stays under Changed), `docs`,
-  `ci`, `test`, `style`, `build` — are omitted from the notes. The mapping
-  lives in `cliff.toml`; keep this list and that file in sync.
+  `ci`, `test`, `style`, `build` — are omitted from the notes. This list is the
+  mapping the authored notes follow.
 - **Release metadata.** A major/minor release sets a new dance-style **name**, a
   patch keeps the current one — the machine source of truth is
   `choreo-shared/release-name.txt` (a single line, edited on major/minor only),

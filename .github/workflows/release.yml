@@ -8,7 +8,7 @@
 #
 # Triggers (option 3 of the release-CI design):
 #   * push of a `vX.Y.Z` tag → build everything, run the release job's checks
-#     (supply chain, generated release notes), then create the GitHub release
+#     (supply chain, the authored release notes), then create the GitHub release
 #     with the combined SHA256SUMS.
 #   * workflow_dispatch → identical builds AND the release job's checks, but NO
 #     release is created (only the final `gh release create` step is push-gated);
@@ -971,7 +971,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # Runs on BOTH tag pushes and workflow_dispatch so the dry run exercises this
-    # job's checks (supply chain, generated notes) — not only the builds. Only
+    # job's checks (supply chain, release notes) — not only the builds. Only
     # the final `gh release create` step is push-gated, so a dispatch proves the
     # whole job without publishing (its artifacts stay attached to the run,
     # default 90-day retention). This is what makes `just pre-release`'s dispatch
@@ -981,13 +981,6 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
-        with:
-          # git-cliff (release-notes.sh) walks history and TAGS to pick the
-          # release's commit range; the default shallow checkout (depth 1, no
-          # tags) starves it and silently yields a heading-only body (the
-          # `[ -s ]` guard below would pass on the heading alone). Full history
-          # + tags are required here; build jobs keep the fast default depth.
-          fetch-depth: 0
 
       # Enumerate the SHIPPING platforms explicitly — do NOT use `pattern: "*"`,
       # which downloads EVERY artifact in the run (it once raced a stray artifact
@@ -1011,14 +1004,14 @@ jobs:
           ( cd dist && sha256sum choreographr-* > SHA256SUMS && cat SHA256SUMS )
 
       - name: Install release tools
-        # cargo-deny backs the supply-chain guard below; git-cliff backs the
-        # release-notes step. Both ship as prebuilt binaries (no cargo compile).
+        # cargo-deny backs the supply-chain guard below. Ships as a prebuilt
+        # binary (no cargo compile).
         # This MUST run before the supply-chain step: that guard hard-fails when
         # neither cargo-deny nor cargo-audit is on PATH — exactly how the v0.2.2
         # tag build failed (the guard ran on a fresh runner with no tool on it).
         uses: taiki-e/install-action@v2
         with:
-          tool: cargo-deny,git-cliff
+          tool: cargo-deny
 
       - name: Check the dependency supply chain
         # The dependency gate (deny.toml bans + RustSec advisories + local
@@ -1027,23 +1020,39 @@ jobs:
         # Needs cargo-deny (installed above).
         run: ./scripts/check-supply-chain.sh
 
-      - name: Generate the release notes
-        # Commit messages ARE the changelog (AGENTS.md → Documentation): the
-        # shared scripts/release-notes.sh runs git-cliff (cliff.toml) to render
-        # each release-worthy commit as a Keep a Changelog bullet and appends the
-        # "Full Changelog" compare link. HEAD is the pushed tag, so the script
-        # renders that tag's section. Fail loudly on empty output — a silent
-        # fallback would ship a release with no notes.
+      - name: Prepare the release notes
+        # The release body is the authored docs/releases/vX.Y.Z.md, committed
+        # before the tag (RELEASE.md Phase 1 step 4) — the body verbatim, so it
+        # is used as-is. The file is required: by the time a tag is pushed it
+        # must exist, and a dispatch run happens before the next release's bump
+        # (Cargo.toml still holds the last released version, whose notes file
+        # exists), so this check is exercised on both triggers. Validation is
+        # what keeps a malformed or silently-empty body from shipping.
         run: |
-          ./scripts/release-notes.sh > /tmp/release-notes.md
-          # Require at least one bullet, not merely a non-empty file: with no
-          # commits in range git-cliff still writes the `## [X.Y.Z]` heading, so
-          # `[ -s ]` alone would let a silently-empty release body ship.
-          if ! grep -q '^- ' /tmp/release-notes.md; then
-              echo "error: scripts/release-notes.sh produced no bullets — check cliff.toml, the tag, and that the checkout has full history + tags" >&2
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          AUTHORED="docs/releases/v${VERSION}.md"
+          if [ ! -f "$AUTHORED" ]; then
+              echo "error: missing $AUTHORED — the authored release notes are required before tagging (RELEASE.md Phase 1 step 4)" >&2
               exit 1
           fi
-          cat /tmp/release-notes.md
+          # The committed file is the body verbatim: no `## [X.Y.Z] - DATE`
+          # heading (the release title carries version and codename).
+          if grep -q '^## \[' "$AUTHORED"; then
+              echo "error: $AUTHORED must not carry a '## [X.Y.Z] - DATE' heading" >&2
+              exit 1
+          fi
+          # Require at least one bullet, not merely a non-empty file.
+          if ! grep -q '^- ' "$AUTHORED"; then
+              echo "error: $AUTHORED has no bullets" >&2
+              exit 1
+          fi
+          # The body ends with the Full Changelog compare link for this version.
+          if ! grep -qE '^\*\*Full Changelog\*\*: https://github\.com/choreographr/choreographr/compare/.+\.\.\.v'"${VERSION}"'$' "$AUTHORED"; then
+              echo "error: $AUTHORED must end with the '**Full Changelog**: …compare/<prev>...v${VERSION}' compare link" >&2
+              exit 1
+          fi
+          cp "$AUTHORED" /tmp/release-notes.md
+          cat "$AUTHORED"
 
       - name: Create the GitHub release
         # Publish only on a real tag PUSH. Keying on the event (not github.ref)
@@ -1065,9 +1074,9 @@ jobs:
           # Assets are immutable once uploaded (RELEASE.md hotfix section): a
           # re-run after the release exists fails on create — delete and
           # re-create per the SOP rather than "fixing" this job.
-          # The body is the git-cliff-generated notes (above) — commit messages
-          # rendered as Keep a Changelog sections, already carrying the "Full
-          # Changelog" compare link, so no separate --generate-notes pass.
+          # The body is the authored docs/releases/vX.Y.Z.md prepared above
+          # (the body verbatim, carrying its own "Full Changelog" compare link),
+          # so no separate --generate-notes pass.
           # Release name: read from the source-of-truth file that is ALSO
           # compiled into the binaries (choreo-shared/release-name.txt). Patch
           # releases have an empty file and get a bare title. Parentheses match

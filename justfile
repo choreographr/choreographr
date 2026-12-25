@@ -11,9 +11,6 @@
 #   - cargo-nextest  optional but recommended: the primary test runner
 #                    (install once with `just install-nextest`; every nextest-backed
 #                    recipe fails with a hint until it is on PATH)
-#   - git-cliff      release tooling: builds the release notes from commit
-#                    messages (`just release-notes`). Required by the release
-#                    gate; install once with `just install-git-cliff`
 #
 # The recipes mirror the README "Testing & development" section and the
 # AGENTS.md pre-commit workflow (fmt + clippy + full test suite).
@@ -64,25 +61,19 @@ default:
 help:
     @just --list
 
-# Verify the toolchain: cargo + zig + git-cliff + cargo-zigbuild required,
+# Verify the toolchain: cargo + zig + cargo-zigbuild required,
 # cargo-nextest recommended
 preflight:
     @echo "==> checking toolchain"
     @command -v cargo >/dev/null 2>&1 || { echo "error: cargo not found — install Rust via rustup (https://rustup.rs/)" >&2; exit 1; }
     @command -v zig >/dev/null 2>&1 || { echo "error: zig not found — install it (choreo-daemon's zlob dependency needs it)" >&2; exit 1; }
-    @command -v git-cliff >/dev/null 2>&1 || { echo "error: git-cliff not found — release notes are generated from commit messages (run \`just install-git-cliff\`)" >&2; exit 1; }
     @command -v cargo-zigbuild >/dev/null 2>&1 || { echo "error: cargo-zigbuild not found — check-cross (part of pre-release) needs it (run \`just install-cargo-zigbuild\`)" >&2; exit 1; }
     @command -v cargo-nextest >/dev/null 2>&1 || echo "note: cargo-nextest not found (recommended — run \`just install-nextest\`)"
-    @echo "==> toolchain OK: cargo $(cargo --version | cut -d' ' -f2) · zig $(zig version) · git-cliff $(git-cliff --version | cut -d' ' -f2)"
+    @echo "==> toolchain OK: cargo $(cargo --version | cut -d' ' -f2) · zig $(zig version)"
 
 # Install the primary test runner (cargo-nextest). `brew install nextest` on macOS.
 install-nextest:
     cargo install cargo-nextest
-
-# Install git-cliff (the release-notes generator). Prebuilt binaries from
-# https://github.com/orhun/git-cliff are fine too.
-install-git-cliff:
-    cargo install git-cliff
 
 # Install cargo-zigbuild (drives the check-cross foreign-target gates). taiki-e's
 # prebuilt binaries are also fine and much faster: https://github.com/taiki-e/cargo-zigbuild
@@ -128,10 +119,6 @@ _require-llvm-cov:
         echo "error: cargo-llvm-cov $have is too old (need ≥ 0.9.1) — run \`just install-cargo-llvm-cov\`" >&2
         exit 1
     fi
-
-# Fail fast with a hint when git-cliff is missing (release-notes generation).
-_require-git-cliff:
-    @command -v git-cliff >/dev/null 2>&1 || { echo "error: git-cliff not found — run \`just install-git-cliff\`" >&2; exit 1; }
 
 # ── build & check ─────────────────────────────────────────────────────────────
 
@@ -510,12 +497,6 @@ check-supply-chain:
 mcp-conformance:
     MCP_CONFORMANCE_SPEC_VERSION=2025-11-25 ./scripts/mcp-conformance.sh
     MCP_CONFORMANCE_SPEC_VERSION=2026-07-28 ./scripts/mcp-conformance.sh
-
-# Preview the release notes, generated from commit messages by git-cliff
-# (cliff.toml, via scripts/release-notes.sh). Defaults to the workspace version;
-# pass one to preview an upcoming release, e.g. `just release-notes 0.3.0`.
-release-notes args="": _require-git-cliff
-    ./scripts/release-notes.sh {{ args }}
 
 # Release preflight: the release is cut from `master`, up to date with origin, on
 # a clean working tree (RELEASE.md "Preflight"). Read-only — it only inspects git

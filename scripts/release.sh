@@ -497,8 +497,7 @@ echo "==> validate before uploading:"
 echo "    scripts/smoke-test.sh ${TARBALL}"
 echo
 echo "==> release command (run manually, or re-run this script with --upload):"
-echo "    scripts/release-notes.sh ${VERSION} > /tmp/release-notes.md"
-echo "    gh release create v${VERSION} ${GH_ARTIFACTS[*]} --title \"choreographr ${VERSION}\" --notes-file /tmp/release-notes.md"
+echo "    gh release create v${VERSION} ${GH_ARTIFACTS[*]} --title \"choreographr ${VERSION}\" --notes-file docs/releases/v${VERSION}.md"
 echo
 echo "==> post-publish checklist:"
 echo "  - Homebrew: bump packaging/homebrew/choreographr.rb (version, urls,"
@@ -520,12 +519,14 @@ if [ "$UPLOAD" -eq 1 ]; then
     }
     echo
     echo "==> uploading release v${VERSION}"
-    # Release notes are generated from the commit messages (git-cliff), matching
+    # The release body is the authored docs/releases/v${VERSION}.md, matching
     # the CI release job — never the GitHub auto-generated notes.
-    NOTES="$(mktemp)"
-    ./scripts/release-notes.sh "${VERSION}" > "$NOTES"
+    NOTES="docs/releases/v${VERSION}.md"
+    [ -f "$NOTES" ] || {
+        echo "error: $NOTES not found — the authored release notes are required (RELEASE.md Phase 1 step 4)" >&2
+        exit 1
+    }
     gh release create "v${VERSION}" "${GH_ARTIFACTS[@]}" \
         --title "choreographr ${VERSION}" --notes-file "$NOTES"
-    rm -f "$NOTES"
     echo "==> upload complete"
 fi

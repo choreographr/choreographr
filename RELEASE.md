@@ -50,11 +50,12 @@ the release set (the `ios-build` job only compile-checks it).
 
 - **`v*` tag push** — builds everything, then creates the GitHub release with
   all artifacts and one combined `SHA256SUMS`. The release job guards that the
-  pushed tag matches the manifest version, generates the release body from the
-  commit messages (git-cliff), and creates the release with all artifacts and
-  one combined `SHA256SUMS`.
+  pushed tag matches the manifest version, uses the authored
+  `docs/releases/vX.Y.Z.md` as the release body (validated — a missing or
+  malformed file fails the job), and creates the release with all artifacts
+  and one combined `SHA256SUMS`.
 - **`workflow_dispatch`** — identical builds **and the same release-job checks**
-  (the supply-chain gate and the git-cliff release-notes generation), but
+  (the supply-chain gate and the authored release-notes validation), but
   **no release is created** (only the final `gh release create` step is
   push-gated); artifacts attach to the workflow run (default 90-day retention).
   This is how the *whole* pipeline — builds **and** the release job — is tested
@@ -92,12 +93,13 @@ check). It downloads the six shipping platforms' build artifacts
 (`linux-x86_64`, `linux-arm64`, `macos-arm64`, `freebsd-x86_64`, `windows-msvc`,
 `android-termux`),
 generates one combined `SHA256SUMS`
-over everything, installs `cargo-deny` + `git-cliff`, runs the supply-chain
-guard, then on a tag guards that the pushed tag matches the manifest version,
-generates the release body from the commit messages with git-cliff
-(`scripts/release-notes.sh` / `cliff.toml` — the commit subjects become the Keep
-a Changelog bullets and the bodies their paragraphs; an empty result fails the
-job), and creates the release with
+over everything, installs `cargo-deny`, runs the supply-chain guard, then on a
+tag guards that the pushed tag matches the manifest version, prepares the
+release body from the authored `docs/releases/vX.Y.Z.md` (the committed file is
+the body verbatim: it must exist, carry no `## [X.Y.Z] - DATE` heading, have at
+least one bullet, and end with the `**Full Changelog**` compare link for this
+version — a missing or malformed file fails the job), and creates the release
+with
 `gh release create vX.Y.Z dist/* --notes-file /tmp/release-notes.md`. The
 release **title** is read from `choreo-shared/release-name.txt` — the same file
 compiled into the binaries, so the title and `--version` cannot drift (an empty
@@ -105,10 +107,6 @@ file yields the bare `choreographr X.Y.Z`). A
 re-run after the release already exists fails on create — assets are
 immutable once uploaded; delete and re-create per the
 [Hotfix / rollback](#hotfix--rollback) section rather than editing the job.
-The body to publish is the authored `docs/releases/vX.Y.Z.md` when the
-conductor wrote one (Phase 1 step 4): the job creates the release with the
-git-cliff render above, and Phase 3 replaces the body with the committed file
-via `gh release edit --notes-file`.
 
 Every job builds the same shipped binaries (`choreographr chor` — the
 `choreo-im`/`choreo-acp` bridges live in their own packages and are not built
@@ -135,9 +133,8 @@ channel updates in Phase 4 as before.
   `cargo release` do it (Phase 1).
 - **Tag format:** `vX.Y.Z` (e.g. `v0.1.1`). Release notes are authored into
   `docs/releases/vX.Y.Z.md` from the commits in the new tag's range and
-  committed before the tag (Phase 1 step 4); git-cliff
-  (`scripts/release-notes.sh`, `just release-notes`) renders those commits as
-  the notes' source material and as the CI job's own body.
+  committed before the tag (Phase 1 step 4); that committed file is the release
+  body the CI job publishes.
 - **Release names:** a **major or minor** release sets a fun name — a dance
   style, e.g. *Lindy* — chosen by the conductor at release time (there is no
   pre-assigned list; pick whatever fits). **Patch releases keep the current
@@ -159,7 +156,7 @@ just pre-release
 
 `just pre-release` is everything a release needs before Phase 1, and never edits
 the working tree (no `clippy --fix` / `fmt`): the toolchain check (cargo + zig +
-git-cliff + cargo-zigbuild, notes nextest), the git release-state check (on
+cargo-zigbuild, notes nextest), the git release-state check (on
 `master`, clean, not behind `origin/master`), `fmt --check`, clippy with warnings
 denied, the full unit + integration suite, the supply-chain guard, the
 cross-target type-check (`just check-cross` — the only local step that compiles
@@ -168,7 +165,7 @@ never see, so a platform break fails fast before the pushed dry run), and the
 crates.io credential check. **As its final step it pushes `master` and kicks the
 release workflow** (`gh workflow run release.yml`) — a `workflow_dispatch` dry
 run that builds every platform AND runs the release job's checks (the
-supply-chain gate and the git-cliff release-notes generation) exactly like a tag
+supply-chain gate and the authored release-notes validation) exactly like a tag
 does, but creates **no** GitHub release, so the *whole* pipeline is proven on
 GitHub before you ever tag (watch it with `gh run watch`). That push is why
 `master` must be clean and up to date before you start.
@@ -184,8 +181,7 @@ The individual steps remain available as `just preflight`,
 1. **Decide the level** — the release conductor's judgment call, made before
    any tooling runs. There are only three options; which one applies is
    determined by what changed since the last tag (`git log v<last>..HEAD` — the
-   commit messages are the source material for the release notes; preview the
-   rendered range with `just release-notes X.Y.Z`):
+   commit messages are the source material for the release notes):
 
    | Level | Bump | When to pick it |
    |---|---|---|
@@ -294,9 +290,11 @@ The individual steps remain available as `just preflight`,
    Generate the release notes for v0.2.4 and write them to
    docs/releases/v0.2.4.md.
 
-   Range: v0.2.3..HEAD (previous tag v0.2.3) — `just release-notes 0.2.4`
-   prints that range grouped by section. Read the commit subjects and bodies,
-   and the diff where a message is ambiguous.
+   Range: v0.2.3..HEAD (previous tag v0.2.3). Read the commit subjects and
+   bodies with `git log v0.2.3..HEAD`, and the diff where a message is
+   ambiguous. Follow AGENTS.md's type→section mapping (feat → Added, fix →
+   Fixed, perf/refactor → Changed, remove → Removed, security → Security; drop
+   chore/docs/ci/test/style/build).
 
    Style: match the previous release body (gh release view v0.2.3 --json body
    -q .body). Keep the Keep a Changelog sections (Added / Changed / Fixed /
@@ -317,13 +315,10 @@ The individual steps remain available as `just preflight`,
    git commit -m "docs(releases): add vX.Y.Z release notes"
    ```
 
-   The CI `release` job still creates the release with a git-cliff render of
-   the commit messages (`scripts/release-notes.sh` / `cliff.toml`), so publish
-   this file by hand in Phase 3:
-   `gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md` (or create the
-   release yourself with `gh release create … --notes-file …` in the manual
-   fallback). The release **title** still comes from
-   `choreo-shared/release-name.txt`.
+   This committed file is the release body: the CI `release` job uses it
+   verbatim (validated) and fails if it is missing, and the manual fallback
+   creates the release with it — no manual `gh release edit` step. The release
+   **title** still comes from `choreo-shared/release-name.txt`.
 
 5. **Tag name check:** confirm no tag `vX.Y.Z` exists yet:
    `git ls-remote --tags origin | grep vX.Y.Z`.
@@ -565,10 +560,9 @@ Conductor duties while the workflow runs:
      macOS arm64, macOS x86_64, FreeBSD x86_64, Android Termux), the Windows
      x86_64 `.zip`, the desktop `.deb` and `.rpm` for both Linux arches, the
      Termux-native `.deb`, and the combined `SHA256SUMS`;
-   - the body is the committed notes file — apply it with
-     `gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md` and confirm
+   - the body is the committed notes file — confirm with
      `gh release view vX.Y.Z --json body -q .body | diff - docs/releases/vX.Y.Z.md`
-     is empty (the job itself creates the release with the git-cliff render);
+     (must be empty; the release job used that file verbatim);
    - each asset downloads.
 
 **Gate:** workflow green, release page lists all assets + `SHA256SUMS`,
@@ -723,7 +717,7 @@ Finally, commit any post-release doc/version drift in this repo and push.
 - [ ] `choreo-shared/release-name.txt`: one line with the new name for a major/minor release; left untouched for a patch
 - [ ] Wire/DB versions checked against the previous tag (Phase 1 step 2): `PROTOCOL_VERSION` is `prev + 1` iff the wire changed in the range (exactly one bump — never bump an already-bumped version again), and `SCHEMA_VERSION` is bumped with a migration only for a breaking persisted-record change (additive `#[serde(default)]` fields do not count); any fix committed **before** the bump
 - [ ] `cargo release version <level> -x` (level from Phase 1 step 1) → bump committed with doc updates (Phase 1 step 3)
-- [ ] Release notes authored into `docs/releases/vX.Y.Z.md` (Phase 1 step 4) from the range `just release-notes X.Y.Z` prints, read through, and committed right after the bump — no commit between the bump and the notes
+- [ ] Release notes authored into `docs/releases/vX.Y.Z.md` (Phase 1 step 4) from the range `git log v<last>..HEAD` shows, read through, and committed right after the bump — no commit between the bump and the notes
 - [ ] `cargo release tag -p choreographr -x` → `vX.Y.Z` on HEAD, the notes commit (the explicit `-p` avoids a stray `chor-vX.Y.Z` tag)
 - [ ] Signed in to crates.io (Phase 2 step 0): `just check-crates-io-token` passes, else `cargo login` a token with the publish-new/publish-update scopes
 - [ ] Publish in **two batches** (0.2.0 created 6 new crates > burst 5; the post-0.2.0 `choreo-shared` adds a 19th member, also in Batch 1 — a single `--workspace` is refused): dry-run then `-x` each — Batch 1 (`-p choreo-proto … -p choreo-power-events -p choreo-shared`), wait ≥ 10 min, Batch 2 (`-p choreo-transport … -p choreographr`) → 19 crates on crates.io; `cargo install --locked` verified
