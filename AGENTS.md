@@ -81,7 +81,7 @@ This split is the settled shape, not a migration in progress: `missing_docs` is 
 Each release's GitHub body is a committed file, `docs/releases/vX.Y.Z.md`,
 authored from the commits in the new tag's range rather than rendered
 verbatim. The conductor has choreographr draft it from a prompt and commits it
-before the tag (RELEASE.md → Phase 1 step 3). There is **no hand-maintained
+before the tag (RELEASE.md → Phase 1 step 4). There is **no hand-maintained
 `CHANGELOG.md`**.
 
 - **The file is the body, verbatim.** Keep a Changelog sections (Added / Changed

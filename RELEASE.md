@@ -106,7 +106,7 @@ re-run after the release already exists fails on create — assets are
 immutable once uploaded; delete and re-create per the
 [Hotfix / rollback](#hotfix--rollback) section rather than editing the job.
 The body to publish is the authored `docs/releases/vX.Y.Z.md` when the
-conductor wrote one (Phase 1 step 3): the job creates the release with the
+conductor wrote one (Phase 1 step 4): the job creates the release with the
 git-cliff render above, and Phase 3 replaces the body with the committed file
 via `gh release edit --notes-file`.
 
@@ -135,7 +135,7 @@ channel updates in Phase 4 as before.
   `cargo release` do it (Phase 1).
 - **Tag format:** `vX.Y.Z` (e.g. `v0.1.1`). Release notes are authored into
   `docs/releases/vX.Y.Z.md` from the commits in the new tag's range and
-  committed before the tag (Phase 1 step 3); git-cliff
+  committed before the tag (Phase 1 step 4); git-cliff
   (`scripts/release-notes.sh`, `just release-notes`) renders those commits as
   the notes' source material and as the CI job's own body.
 - **Release names:** a **major or minor** release sets a fun name — a dance
@@ -205,9 +205,49 @@ The individual steps remain available as `just preflight`,
    here — a dance style such as *Lindy*; there is no pre-assigned list, pick
    whatever fits (see [Release names](#versioning--gates)). A **patch** release
    keeps the current name: leave `choreo-shared/release-name.txt` as it is
-   (step 2).
+   (step 3).
 
-2. **Enact the decision** — the command that carries it out is
+2. **Check the wire and DB version numbers** — two constants gate mixed-version
+   peers and on-disk data, and both are release-time decisions:
+   `PROTOCOL_VERSION` in `choreo-proto/src/frame.rs` and `SCHEMA_VERSION` in
+   `choreo-daemon/src/db/migrate.rs`. Compare each against the previous tag
+   (`git grep` searches each revision's whole tree, so a file that moved
+   mid-range still resolves):
+
+   ```nu
+   # Substitute the previous tag; each pair shows the shipped value beside HEAD's.
+   git grep -n 'pub const PROTOCOL_VERSION' v0.2.3 -- choreo-proto/src
+   git grep -n 'pub const PROTOCOL_VERSION' HEAD -- choreo-proto/src
+   git grep -n 'pub const SCHEMA_VERSION' v0.2.3 -- choreo-daemon/src
+   git grep -n 'pub const SCHEMA_VERSION' HEAD -- choreo-daemon/src
+   ```
+
+   - **Wire (`PROTOCOL_VERSION`) — one bump per release that changes the wire.**
+     The policy in `AGENTS.md` and the constant's rustdoc is that variants are
+     added to the *current, unreleased* version in place (the version gate
+     rejects a mismatch either way), and the number moves by **exactly +1**
+     once a version has shipped in a release. So HEAD must equal the previous
+     tag's value when the wire did not change in the range, and `prev + 1` when
+     it did. If the wire changed and the constant still holds the previous
+     value, bump it by one and append the range's wire changes to the new
+     version's changelog block in `frame.rs`; if HEAD is already `prev + 1`,
+     **do not bump again** — the increment is one per release, not one per
+     change.
+   - **Database (`SCHEMA_VERSION`) — bump only for a breaking persisted-record
+     change.** A codec swap, key-type change, table split/merge, or semantic
+     change to a stored field takes `SCHEMA_VERSION + 1` **and** the numbered
+     migration added to `MIGRATIONS` in the same change (the contract every
+     entry satisfies is on `Migration`'s docs). Additive fields that carry
+     `#[serde(default)]` do not bump it. If the range made a breaking change
+     and the constant still equals the previous tag's value, write the
+     migration and bump it before tagging.
+
+   Either constant changing is Rust-source work: run `just pre-commit` and
+   commit it **before the bump commit** — that keeps the bump and the release
+   notes adjacent, with no unrelated commit between them (and it does not
+   ride in a docs-only commit).
+
+3. **Enact the decision** — the command that carries it out is
    `cargo release version <level>`, where `<level>` is replaced with the
    level you decided in step 1 (`patch` / `minor` / `major`). Nothing else
    needs to know the decision: `cargo release publish` takes no level, and
@@ -241,7 +281,10 @@ The individual steps remain available as `just preflight`,
    publishes, and pushes in a single cargo-release-made commit — fine when
    nothing else needs to ride along with the bump.)
 
-3. **Write the release notes** — the GitHub release body is a committed file,
+   The bump commit and the release-notes commit are adjacent by design: do not
+   land any other commit between them.
+
+4. **Write the release notes** — the GitHub release body is a committed file,
    `docs/releases/vX.Y.Z.md`, authored from the commits in the new tag's range
    rather than rendered verbatim. Have choreographr draft it: in a session on
    this repo, send the brief below with the version filled in. A fresh session
@@ -282,12 +325,13 @@ The individual steps remain available as `just preflight`,
    fallback). The release **title** still comes from
    `choreo-shared/release-name.txt`.
 
-4. **Tag name check:** confirm no tag `vX.Y.Z` exists yet:
+5. **Tag name check:** confirm no tag `vX.Y.Z` exists yet:
    `git ls-remote --tags origin | grep vX.Y.Z`.
 
-5. **Tag the bump commit** (cargo-release reads the version back from
+6. **Tag the release commit** (cargo-release reads the version back from
    `Cargo.toml`): `cargo release tag -p choreographr -x` → creates `vX.Y.Z` at
-   HEAD. **Select the root package explicitly with `-p choreographr`:** with no
+   HEAD — the release-notes commit, so the tag covers the bump and the notes.
+   **Select the root package explicitly with `-p choreographr`:** with no
    `-p`/`--workspace`, cargo-release acts on the workspace's
    `default-members = [".", "chor"]`, so a bare `cargo release tag -x`
    also tags the `chor` member as `chor-vX.Y.Z` (a non-root package
@@ -480,7 +524,8 @@ fail on cargo's own refusal).
   the whole publish set — `cargo release version` already rewrote them when
   it bumped. Exact subcommand/flags vary by cargo-release version —
   `cargo release --help` for the installed one.
-- Push the bump commit and the `vX.Y.Z` tag created in Phase 1:
+- Push the release commits (the bump and the release notes) and the `vX.Y.Z`
+  tag created in Phase 1:
   `git push origin master --tags`. **This tag push is also the CI build
   trigger** — see Phase 3.
 - Verify the published suite installs cleanly from source in a scratch
@@ -676,11 +721,13 @@ Finally, commit any post-release doc/version drift in this repo and push.
 - [ ] `just pre-release` green; tree clean; master pulled
 - [ ] MSRV sync: `cargo metadata --format-version 1 | jq -r '[.packages[].rust_version | select(. != null)] | sort_by(split(".") | map(tonumber)) | last'` → update `rust-version` in `[workspace.package]` (with `Cargo.lock`) if changed
 - [ ] `choreo-shared/release-name.txt`: one line with the new name for a major/minor release; left untouched for a patch
-- [ ] Release notes authored into `docs/releases/vX.Y.Z.md` (Phase 1 step 3) from the range `just release-notes X.Y.Z` prints, read through, and committed before the tag
-- [ ] `cargo release version <level> -x` (level from Phase 1) → bump committed with doc updates; `cargo release tag -p choreographr -x` → `vX.Y.Z` (the explicit `-p` avoids a stray `chor-vX.Y.Z` tag)
+- [ ] Wire/DB versions checked against the previous tag (Phase 1 step 2): `PROTOCOL_VERSION` is `prev + 1` iff the wire changed in the range (exactly one bump — never bump an already-bumped version again), and `SCHEMA_VERSION` is bumped with a migration only for a breaking persisted-record change (additive `#[serde(default)]` fields do not count); any fix committed **before** the bump
+- [ ] `cargo release version <level> -x` (level from Phase 1 step 1) → bump committed with doc updates (Phase 1 step 3)
+- [ ] Release notes authored into `docs/releases/vX.Y.Z.md` (Phase 1 step 4) from the range `just release-notes X.Y.Z` prints, read through, and committed right after the bump — no commit between the bump and the notes
+- [ ] `cargo release tag -p choreographr -x` → `vX.Y.Z` on HEAD, the notes commit (the explicit `-p` avoids a stray `chor-vX.Y.Z` tag)
 - [ ] Signed in to crates.io (Phase 2 step 0): `just check-crates-io-token` passes, else `cargo login` a token with the publish-new/publish-update scopes
 - [ ] Publish in **two batches** (0.2.0 created 6 new crates > burst 5; the post-0.2.0 `choreo-shared` adds a 19th member, also in Batch 1 — a single `--workspace` is refused): dry-run then `-x` each — Batch 1 (`-p choreo-proto … -p choreo-power-events -p choreo-shared`), wait ≥ 10 min, Batch 2 (`-p choreo-transport … -p choreographr`) → 19 crates on crates.io; `cargo install --locked` verified
-- [ ] Push the bump commit + `vX.Y.Z` tag → CI builds all platforms and creates the GitHub release; verify the release page lists every asset + `SHA256SUMS` and they download
+- [ ] Push the release commits + `vX.Y.Z` tag → CI builds all platforms and creates the GitHub release; verify the release page lists every asset + `SHA256SUMS` and they download
 - [ ] `gh release download vX.Y.Z -p 'choreographr-*.tar.gz' -D dist/`, then `scripts/update-homebrew-tap.sh --push` (commit the synced `packaging/homebrew/choreographr.rb`); `gh workflow run homebrew-verify.yml -f version=X.Y.Z` green
 - [ ] AUR — **deferred** (no AUR account; registration closed): `packaging/aur/` bumped in-repo but not pushed
 - [ ] choreographr.com: `install.sh`, `/download/vX.Y.Z/` redirects, `/releases/SHA256SUMS`
@@ -801,7 +848,7 @@ let NAME = (open --raw choreo-shared/release-name.txt | str trim)
 let TITLE = if ($NAME | is-empty) { "choreographr X.Y.Z" } else { "choreographr X.Y.Z (" + $NAME + ")" }
 
 # gh needs a real path for --notes-file (nushell has no <(...) substitution):
-# the committed notes file for this release (Phase 1 step 3) IS the body.
+# the committed notes file for this release (Phase 1 step 4) IS the body.
 let NOTES = "docs/releases/vX.Y.Z.md"
 
 # spread the asset paths from a list (no line continuation in nushell)
