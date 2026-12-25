@@ -45,7 +45,7 @@ content = ["choreo-daemon/content"]
 # default so the default/release build stays C-free; it needs a built
 # `libdav1d`, and a source build with `--features avif` enables it for the
 # daemon (read_image / display_image). The TUI's AVIF decode lives on the
-# `choreo-tui` package's own `avif` feature now that the TUI binary is its own
+# `chor` package's own `avif` feature now that the TUI binary is its own
 # crate.
 avif = ["choreo-daemon/avif"]
 # MCP tool group in the daemon (dynamic tools from MCP servers over a stdio
@@ -68,7 +68,7 @@ workspace = true
 name = "choreographr"
 path = "src/bin/choreographr.rs"
 
-# The TUI and the IM/ACP bridges are separate crates now (choreo-tui,
+# The TUI and the IM/ACP bridges are separate crates now (chor,
 # choreo-im, choreo-acp) — each owning its binary and its own mimalloc
 # feature. The root package declares ONLY the daemon binary.
 
@@ -110,7 +110,7 @@ members = [
     "choreo-sanitize",
     "choreo-shared",
     "choreo-sockreg",
-    "choreo-tui",
+    "chor",
     "choreo-gui",
     "choreo-image",
     "choreo-im",
@@ -119,14 +119,14 @@ members = [
 resolver = "3"
 
 # Default-members limits what a bare `cargo build` / `cargo test` at the root
-# touches. `.` keeps the daemon binary and `choreo-tui` keeps producing the
+# touches. `.` keeps the daemon binary and `chor` keeps producing the
 # TUI — exactly the two binaries a plain build produced before the split —
 # while the bridges stay opt-in via `-p choreo-im` / `-p choreo-acp` (and
 # `--workspace` still covers everything). choreo-gui is deliberately
 # EXCLUDED: its Slint/Skia renderer stack is far too heavy to drag into every
 # casual root build (it was already skipped by the old required-features
 # gating shape and by release tooling).
-default-members = [".", "choreo-tui"]
+default-members = [".", "chor"]
 
 # Shared package metadata inherited by every member via `*.workspace = true`.
 # MSRV: the workspace builds and tests on Rust 1.101.0 and newer; keep code
@@ -168,7 +168,7 @@ description = "Agentic coding assistant — daemon, TUI, and bridges"
 # cargo-release config (the publish-set policy that depends on it is RELEASE.md
 # Phase 2).
 # `dependent-version = "fix"` keeps published manifest version requirements
-# (`choreo-tui = "0.1"` etc.) in lockstep across minor/major bumps: when a
+# (`chor = "0.1"` etc.) in lockstep across minor/major bumps: when a
 # dependency's version moves, dependents' requirements are bumped along with
 # it so a `cargo release` of the workspace always leaves mutually-compatible
 # manifests on crates.io.
@@ -359,7 +359,7 @@ opt-level = 3
 # single `encode` call, making that one test the slowest in the whole suite by
 # an order of magnitude. Building the four heifer crates optimized (~20x on the
 # encode) is a one-time dev-build cost that also speeds every HEIC decode test
-# in `choreo-daemon` and `choreo-tui`, which go through the same codec.
+# in `choreo-daemon` and `chor`, which go through the same codec.
 [profile.dev.package.heifer]
 opt-level = 3
 [profile.dev.package.heifer-isobmff]
@@ -478,7 +478,7 @@ anyhow = "1"
 # chained expression replaces a manual Vec + sort/join dance; see AGENTS.md.
 itertools = "0.16"
 thiserror = "2"
-# NOTE: mimalloc is deliberately NOT here — every consumer (root, choreo-tui,
+# NOTE: mimalloc is deliberately NOT here — every consumer (root, chor,
 # choreo-im, choreo-acp) needs it `optional = true` behind its own `mimalloc`
 # feature, and cargo rejects `optional` on workspace.dependencies entries.
 # Each crate therefore declares `mimalloc = { version = "0.1", optional = true }`
@@ -553,7 +553,7 @@ image = { version = "0.25", default-features = false, features = ["bmp", "dds", 
 # nothing here calls — our AVIF support is `image`'s, behind the opt-in `avif`
 # feature.
 # Used by choreo-image (read_image normalisation + display_image), which
-# choreo-daemon and choreo-tui both go through.
+# choreo-daemon and chor both go through.
 heifer = { version = "1.7", default-features = false, features = ["encoder"] }
 # `heifer`'s ISOBMFF container layer, used directly for the header-only HEIC
 # geometry probe: parsing boxes costs microseconds and never decodes pixels, so a

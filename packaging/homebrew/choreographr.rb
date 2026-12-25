@@ -39,7 +39,7 @@ class Choreographr < Formula
     # scripts/release.sh). The IM/ACP bridges are feature-gated and not in the
     # tarball; choreo-mcp is a library-only crate — it ships no binary. Keep this
     # list in lockstep with the release build's binary set.
-    bin.install "choreographr", "choreo-tui"
+    bin.install "choreographr", "chor"
   end
 
   # Homebrew-managed launchd service (`brew services start choreographr`).

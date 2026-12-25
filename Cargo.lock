@@ -2666,6 +2666,46 @@ dependencies = [
 ]
 
 [[package]]
+name = "chor"
+version = "0.2.3"
+dependencies = [
+ "ansi-to-tui",
+ "anyhow",
+ "base64 0.23.1",
+ "choreo-client-core",
+ "choreo-image",
+ "choreo-keystore",
+ "choreo-markdown",
+ "choreo-proto",
+ "choreo-sanitize",
+ "choreo-shared",
+ "choreo-transport",
+ "clap",
+ "crossbeam-channel",
+ "crossterm",
+ "humfmt",
+ "image",
+ "jiff 1.1.1",
+ "lru 0.19.2",
+ "mimalloc",
+ "mio",
+ "nix 0.32.0",
+ "ratatui",
+ "ratatui-image 11.1.0",
+ "ratatui-image 12.0.0",
+ "serde",
+ "signal-hook 0.4.6",
+ "smallvec",
+ "syntect",
+ "tempfile",
+ "tracing",
+ "tui-prompts",
+ "unicode-segmentation",
+ "unicode-width",
+ "zeroize",
+]
+
+[[package]]
 name = "choreo-acp"
 version = "0.2.3"
 dependencies = [
@@ -3050,46 +3090,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "x25519-dalek 3.0.0",
- "zeroize",
-]
-
-[[package]]
-name = "choreo-tui"
-version = "0.2.3"
-dependencies = [
- "ansi-to-tui",
- "anyhow",
- "base64 0.23.1",
- "choreo-client-core",
- "choreo-image",
- "choreo-keystore",
- "choreo-markdown",
- "choreo-proto",
- "choreo-sanitize",
- "choreo-shared",
- "choreo-transport",
- "clap",
- "crossbeam-channel",
- "crossterm",
- "humfmt",
- "image",
- "jiff 1.1.1",
- "lru 0.19.2",
- "mimalloc",
- "mio",
- "nix 0.32.0",
- "ratatui",
- "ratatui-image 11.1.0",
- "ratatui-image 12.0.0",
- "serde",
- "signal-hook 0.4.6",
- "smallvec",
- "syntect",
- "tempfile",
- "tracing",
- "tui-prompts",
- "unicode-segmentation",
- "unicode-width",
  "zeroize",
 ]
 

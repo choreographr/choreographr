@@ -8,7 +8,7 @@
 //! daemon. Each front-end owns only its rendering and the sends.
 //!
 //! What happens *after* the state is judged is per front-end: the TUI stages
-//! the account, model and reasoning choice itself (`choreo-tui`'s
+//! the account, model and reasoning choice itself (`chor`'s
 //! `state::setup_flow`) and commits them in one write, so it needs no
 //! cross-stage bookkeeping here.
 

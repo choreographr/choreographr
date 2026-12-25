@@ -2,7 +2,7 @@
 //! for `read_image`, and `display_image`) and the TUI (client display decode).
 //!
 //! Centralizes the decode paths that would otherwise be duplicated between
-//! `choreo-daemon` and `choreo-tui`, so a security guard or a colour fix lands in
+//! `choreo-daemon` and `chor`, so a security guard or a colour fix lands in
 //! the model path and the UI path together and they cannot drift:
 //!
 //! - [`raster`] — the `image`-crate decode with EXIF orientation baked in

@@ -13,7 +13,7 @@
 #   - dist-profile artifacts in the bindir — produced by scripts/release.sh
 #     (glibc 2.28 build at target/<TARGET>/dist) or, for the standalone
 #     default, `./scripts/build-stable.sh zigbuild --profile dist ...` staging
-#     into target/dist (binaries: choreographr choreo-tui)
+#     into target/dist (binaries: choreographr chor)
 #   - packaging/choreographr.service
 #   - dpkg-deb (install on Arch with: pacman -S dpkg)
 #
@@ -31,7 +31,7 @@ BINDIR="${1:-$(release_bindir "$REPO_ROOT")}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 [ -n "$VERSION" ] || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
 
-BINARIES=(choreographr choreo-tui)
+BINARIES=(choreographr chor)
 
 # Host arch → the two arch spellings this package needs. DEB_ARCH is Debian's
 # control-file tag (amd64/arm64); PKG_ARCH is the filename tag, matching the

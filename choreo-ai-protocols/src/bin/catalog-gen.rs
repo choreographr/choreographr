@@ -31,7 +31,7 @@
 //! S3 checklist: run twice, diff).
 //!
 //! The binary also prints the merged provider list (`slug` + `display_name`)
-//! in the exact `ProviderInfo { slug, display_name }` format `choreo-tui`'s
+//! in the exact `ProviderInfo { slug, display_name }` format `chor`'s
 //! `PROVIDER_OPTIONS` table uses, so the hardcoded TUI list can be
 //! regenerated from the catalog it actually ships with. The human-readable
 //! summary goes through `tracing` (the fmt subscriber is initialized here) so
@@ -184,7 +184,7 @@ fn main() -> Result<()> {
     );
 
     // Print the merged provider list in the TUI's `ProviderInfo` literal
-    // format, so `choreo-tui/src/state.rs` `PROVIDER_OPTIONS` can be pasted
+    // format, so `chor/src/state.rs` `PROVIDER_OPTIONS` can be pasted
     // straight in. The list reflects the catalog the daemon actually loads
     // (base + bundled overlay), in catalog order. This stdout block is the
     // tool's output contract — keep it stable.

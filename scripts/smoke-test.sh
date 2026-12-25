@@ -47,7 +47,7 @@ VERSION="${VERSION:-0.1.0}"
 # check on the artifact it produced).
 source "$REPO_ROOT/scripts/lib/glibc-floor.sh"
 
-BINARIES=(choreographr choreo-tui)
+BINARIES=(choreographr chor)
 FAIL=0
 
 # ── Termux .deb path (structural only — see the header comment) ──────────────

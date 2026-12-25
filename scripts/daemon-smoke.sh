@@ -31,7 +31,7 @@
 #     the resolver and reads $HOME directly (Windows has no equivalent knob).
 #
 # Scope of the "prove serve" check (deliberate, not laziness): the shipped
-# artifact set is the daemon (a server) and choreo-tui — and the TUI has NO
+# artifact set is the daemon (a server) and chor — and the TUI has NO
 # non-interactive mode. Its CLI only takes TCP flags (--tcp-addr/
 # --server-pubkey/--trust-pubkey, which are for the Noise XX first-contact
 # flow), and after that flow it enters crossterm raw mode, which cannot run

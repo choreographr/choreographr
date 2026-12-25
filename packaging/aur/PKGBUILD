@@ -43,5 +43,5 @@ package() {
     # and not in the tarball; choreo-mcp is a library-only crate (no binary).
     cd "$srcdir"
     install -Dm755 choreographr "$pkgdir/usr/bin/choreographr"
-    install -Dm755 choreo-tui      "$pkgdir/usr/bin/choreo-tui"
+    install -Dm755 chor      "$pkgdir/usr/bin/chor"
 }

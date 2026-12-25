@@ -10,7 +10,7 @@ edition = "2024"
 rust-version.workspace = true
 # Shared image decode helpers (EXIF-orientation baking, HEIC/HEIF via heifer
 # with a decompression-bomb guard). Used by both choreo-daemon (vision
-# normalization, read_image / display_image) and choreo-tui (client display
+# normalization, read_image / display_image) and chor (client display
 # decode). Keeping them in one leaf crate means the decode-once orientation path
 # — and the HEIC allocation guard — is applied everywhere at once and cannot
 # drift between the model path and the UI path.

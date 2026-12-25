@@ -26,7 +26,7 @@
 //!   set instead of two hand-kept copies.
 //!
 //! Consumers: `choreo-daemon` (sanitizers + streaming caps + shell/exec env
-//! stripping), `choreo-mcp` (stdio child env stripping), `choreo-tui`
+//! stripping), `choreo-mcp` (stdio child env stripping), `chor`
 //! (terminal render filter), `choreo-blockchain` (node-output sanitizer),
 //! `choreo-client-core` (live streaming cap).
 

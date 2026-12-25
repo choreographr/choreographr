@@ -611,7 +611,7 @@ daemon args="": _require-zig
 
 # Run the terminal UI client (its own crate — owns its binary)
 tui args="": _require-zig
-    cargo run {{ CARGO_FLAGS }} --profile "{{ profile }}" -p choreo-tui -- {{ args }}
+    cargo run {{ CARGO_FLAGS }} --profile "{{ profile }}" -p chor -- {{ args }}
 
 # Run the desktop GUI client (its own crate — owns its binary)
 gui args="": _require-zig

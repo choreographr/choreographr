@@ -34,7 +34,7 @@ BASE="${CHOREOGRAPHR_BASE_URL%/}" # normalize: no trailing slash
 # The release binaries (must match scripts/release.sh). The IM/ACP bridges
 # are feature-gated and not part of the shipped set; choreo-mcp is a
 # library-only crate (no binary).
-BINARIES="choreographr choreo-tui"
+BINARIES="choreographr chor"
 
 usage() {
     cat <<EOF

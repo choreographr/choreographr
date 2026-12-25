@@ -82,7 +82,7 @@ struct Cli {
     log_file: Option<String>,
 
     /// Exit automatically when the last client disconnects (used by
-    /// choreo-tui, which spawns a private daemon); without this flag the
+    /// chor, which spawns a private daemon); without this flag the
     /// daemon runs until interrupted. A daemon with this flag that has never
     /// had a client still runs forever — there is no idle timeout.
     #[arg(long = "auto-exit")]

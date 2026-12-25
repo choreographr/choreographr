@@ -188,10 +188,10 @@ esac
 # The release binaries (must match scripts/install.sh and the formula). The
 # IM and ACP bridges are feature-gated (`im` / `acp`) and NOT built for
 # release — release binaries ship only the daemon + TUI suite.
-BINARIES=(choreographr choreo-tui)
+BINARIES=(choreographr chor)
 
 # Build only the shipped binaries, from their two owning packages: the daemon
-# (root package `choreographr`) and the TUI (the `choreo-tui` crate) are now
+# (root package `choreographr`) and the TUI (the `chor` crate) are now
 # SEPARATE packages (binary-split refactor), so a single `-p choreographr` no
 # longer produces the TUI binary — both packages must be selected explicitly.
 # Neither package is choreo-gui (its Slint/Skia stack is not shipped
@@ -280,7 +280,7 @@ if [ "$TARGET" = "x86_64-unknown-linux-gnu" ] && wants "$TARGET"; then
     # exact mechanism with a different value.
     # The versioned target (`${TARGET}.${GLIBC_FLOOR}`) pins the glibc floor;
     # the artifacts land in the unversioned `target/${TARGET}/dist`.
-    RUSTFLAGS="-C target-cpu=x86-64-v2" ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p choreo-tui --target "${TARGET}.${GLIBC_FLOOR}" --features choreographr/metrics,choreographr/blockchain
+    RUSTFLAGS="-C target-cpu=x86-64-v2" ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p chor --target "${TARGET}.${GLIBC_FLOOR}" --features choreographr/metrics,choreographr/blockchain
     TARBALL_JOBS+=("$TARGET target/$TARGET/dist")
     # Expected, benign output of this link (once per binary): "warning: linker
     # stderr: ignoring deprecated linker optimization setting '1'"
@@ -301,7 +301,7 @@ elif [ "$TARGET" = "aarch64-unknown-linux-gnu" ] && wants "$TARGET"; then
     # AArch64), so there is no x86-style v1/v2/v3 tier split to aim at and the
     # target default is the correct, fleet-safe choice — the same reasoning as
     # the Darwin-arm64 arm below.
-    ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p choreo-tui --target "${TARGET}.${GLIBC_FLOOR}" --features choreographr/metrics,choreographr/blockchain
+    ./scripts/build-stable.sh zigbuild --locked --profile dist -p choreographr -p chor --target "${TARGET}.${GLIBC_FLOOR}" --features choreographr/metrics,choreographr/blockchain
     TARBALL_JOBS+=("$TARGET target/$TARGET/dist")
 elif [ "$TARGET" = "x86_64-unknown-freebsd" ] && wants "$TARGET"; then
     echo "==> building release binaries (daemon + TUI packages)"
@@ -311,7 +311,7 @@ elif [ "$TARGET" = "x86_64-unknown-freebsd" ] && wants "$TARGET"; then
     # never target-cpu=native, so the tarball runs on every amd64 FreeBSD host. The
     # C deps (aws-lc-sys, ring, onig_sys, secp256k1-sys, zlob/zig) compile with
     # base clang — validated by `just check-freebsd` and a full link.
-    RUSTFLAGS="-C target-cpu=x86-64" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target x86_64-unknown-freebsd --features choreographr/metrics,choreographr/blockchain
+    RUSTFLAGS="-C target-cpu=x86-64" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p chor --target x86_64-unknown-freebsd --features choreographr/metrics,choreographr/blockchain
     TARBALL_JOBS+=("x86_64-unknown-freebsd target/x86_64-unknown-freebsd/dist")
 else
     # Only the darwin branch can build MORE than one triple, so it is the only
@@ -324,7 +324,7 @@ else
         # spec already defaults to apple-a14 (Apple-Silicon-tuned), and the
         # fleet is homogeneous by definition, so the target default is the right
         # answer here.
-        ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target aarch64-apple-darwin --features choreographr/metrics,choreographr/blockchain
+        ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p chor --target aarch64-apple-darwin --features choreographr/metrics,choreographr/blockchain
         TARBALL_JOBS+=("aarch64-apple-darwin target/aarch64-apple-darwin/dist")
     fi
 
@@ -352,7 +352,7 @@ else
         # (build-stable.sh resolves `stable`; this installs for the same
         # toolchain the build actually uses).
         rustup target add x86_64-apple-darwin --toolchain stable
-        RUSTFLAGS="-C target-cpu=x86-64-v3" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --target x86_64-apple-darwin --features choreographr/metrics,choreographr/blockchain
+        RUSTFLAGS="-C target-cpu=x86-64-v3" ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p chor --target x86_64-apple-darwin --features choreographr/metrics,choreographr/blockchain
         TARBALL_JOBS+=("x86_64-apple-darwin target/x86_64-apple-darwin/dist")
     fi
 fi

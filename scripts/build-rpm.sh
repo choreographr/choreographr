@@ -36,7 +36,7 @@ BINDIR="${1:-$(release_bindir "$REPO_ROOT")}"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 [ -n "$VERSION" ] || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
 
-BINARIES=(choreographr choreo-tui)
+BINARIES=(choreographr chor)
 
 # Host arch → the package arch tag, matching the tarballs (x86_64/aarch64).
 # Passed to the spec as the `pkg_arch` macro (the spec's BuildArch uses it) so

@@ -57,7 +57,7 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$REPO_ROOT/Cargo.toml" | head -n1)"
 [ -n "$VERSION" ] || { echo "error: could not read version from Cargo.toml" >&2; exit 1; }
 
-BINARIES=(choreographr choreo-tui)
+BINARIES=(choreographr chor)
 # Termux's architecture tag. NOT Debian's `arm64` — dpkg compares this string
 # against Termux's own dpkg architecture and rejects any other spelling.
 ARCH="aarch64"
@@ -211,7 +211,7 @@ while IFS= read -r entry; do
     # The archive path is the entry's last whitespace-separated field.
     case "${entry##* }" in
         ./|./data/|./data/data/|./data/data/com.termux/|./data/data/com.termux/files/|./data/data/com.termux/files/usr/|./data/data/com.termux/files/usr/bin/) ;;
-        ./data/data/com.termux/files/usr/bin/choreographr|./data/data/com.termux/files/usr/bin/choreo-tui) ;;
+        ./data/data/com.termux/files/usr/bin/choreographr|./data/data/com.termux/files/usr/bin/chor) ;;
         *) STRAY_OK=0 ;;
     esac
 done <<<"$CONTENTS"

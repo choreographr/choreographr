@@ -44,12 +44,12 @@ Requires:       glibc >= 2.28
 
 %description
 Choreographr is an agentic coding assistant: a local daemon (choreographr)
-with a terminal UI (choreo-tui). This package ships the prebuilt
+with a terminal UI (chor). This package ships the prebuilt
 %{pkg_version} binaries and the systemd user unit (installed, never auto-enabled).
 
 %files
 /usr/bin/choreographr
-/usr/bin/choreo-tui
+/usr/bin/chor
 /usr/lib/systemd/user/choreographr.service
 
 %changelog

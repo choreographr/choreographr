@@ -83,7 +83,7 @@ path = "tests/fixtures/fixture_server_main.rs"
 # `@modelcontextprotocol/conformance` suite runs against each scenario server
 # (see `scripts/mcp-conformance.sh`). A test fixture like the one above — never
 # shipped, and not built by release packaging (which selects only the root and
-# `choreo-tui` packages).
+# `chor` packages).
 [[bin]]
 name = "mcp-conformance-client"
 path = "tests/fixtures/conformance_client.rs"

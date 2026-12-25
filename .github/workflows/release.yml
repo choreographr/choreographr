@@ -472,19 +472,19 @@ jobs:
           # a future per-CPU-level Windows artifact reuses this mechanism with
           # a different value.
           export RUSTFLAGS="-C target-cpu=x86-64-v2"
-          ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p choreo-tui --features choreographr/metrics,choreographr/blockchain
+          ./scripts/build-stable.sh build --locked --profile dist -p choreographr -p chor --features choreographr/metrics,choreographr/blockchain
 
       - name: Stage, smoke-test, and zip
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           STAGE="$(mktemp -d)"
-          for b in choreographr choreo-tui; do
+          for b in choreographr chor; do
               cp "target/dist/$b.exe" "$STAGE/$b.exe"
           done
           # Smoke (mirrors scripts/smoke-test.sh): the TUI client
           # cannot run fully headless, but --version must print the release
           # version and exit 0 — never hang or crash.
-          for b in choreographr choreo-tui; do
+          for b in choreographr chor; do
               "$STAGE/$b.exe" --version
           done
           mkdir -p dist
@@ -580,7 +580,7 @@ jobs:
           # only stages tarballs, so create it explicitly before packaging.
           mkdir -p dist
           tar czf "dist/choreographr-${VERSION}-aarch64-linux-android.tar.gz" \
-              -C target/android/arm64-v8a choreographr choreo-tui
+              -C target/android/arm64-v8a choreographr chor
 
       - name: Package the Termux .deb (no rebuild)
         run: |
@@ -686,7 +686,7 @@ jobs:
           # release" check). timeout(1) is the HOST's coreutils — the guards
           # work natively here, unlike inside a container.
           timeout 60 qemu-aarch64-static -L "$ROOTFS" "$PREFIX/bin/choreographr" --version | grep -q "$VERSION"
-          timeout 60 qemu-aarch64-static -L "$ROOTFS" "$PREFIX/bin/choreo-tui" --version
+          timeout 60 qemu-aarch64-static -L "$ROOTFS" "$PREFIX/bin/chor" --version
           # --help exercises the full clap parser construction (more
           # code paths than --version) and must exit 0.
           timeout 60 qemu-aarch64-static -L "$ROOTFS" "$PREFIX/bin/choreographr" --help >/dev/null

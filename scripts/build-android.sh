@@ -2,7 +2,7 @@
 # scripts/build-android.sh — cross-build the suite binaries for Android
 # (Termux) via cargo-ndk.
 #
-# The shipped suite binaries (choreographr, choreo-tui). The IM/ACP bridges
+# The shipped suite binaries (choreographr, chor). The IM/ACP bridges
 # are feature-gated (`im` / `acp`) and are NOT part of the release set.
 # are the Termux runtime targets: they run as plain executables inside a Termux
 # shell, so they are built as regular cargo binaries against the Android NDK's
@@ -206,16 +206,16 @@ TARGETS="arm64-v8a"
 [ "$EMULATOR" = 1 ] && TARGETS="$TARGETS x86_64"
 
 # The shipped suite binaries: the daemon (root package `choreographr`) and
-# the TUI (the `choreo-tui` crate) — SEPARATE packages since the binary-split
+# the TUI (the `chor` crate) — SEPARATE packages since the binary-split
 # refactor, so both must be selected explicitly at build time. The
 # feature-gated bridge binaries (choreo-im / choreo-acp) are excluded.
-BINS="choreographr choreo-tui"
+BINS="choreographr chor"
 
 # Package-scoped form of the caller's --features list: with TWO packages
 # selected, bare feature names rely on cargo's ambiguity resolution (a name
 # found in exactly one selected package) — the shipped features (metrics,
 # blockchain) belong to the daemon package, so each comma item is prefixed
-# with `choreographr/` to stay unambiguous even if choreo-tui ever grows a
+# with `choreographr/` to stay unambiguous even if chor ever grows a
 # same-named feature (same rationale as scripts/release.sh).
 SCOPED_FEATURES=""
 [ -n "$FEATURES" ] && SCOPED_FEATURES="$(echo "$FEATURES" | tr ',' '\n' | sed 's/^/choreographr\//' | paste -sd,)"
@@ -230,9 +230,9 @@ if [ "$CHECK" = 1 ]; then
         # cdylibs anyway; the binaries are staged explicitly afterwards).
         log "  cargo ndk -t $abi -- build --locked --profile dist \\"
         [ -n "$FEATURES" ] && log "      --features $SCOPED_FEATURES \\"
-        log "      -p choreographr -p choreo-tui"
+        log "      -p choreographr -p chor"
     done
-    log "staging layout: target/android/<abi>/{choreographr,choreo-tui}"
+    log "staging layout: target/android/<abi>/{choreographr,chor}"
     exit 0
 fi
 
@@ -356,10 +356,10 @@ for abi in $TARGETS; do
     # cargo ndk syntax verified against `cargo ndk --help` (cargo-ndk 3.x):
     # `-t` takes the Android ABI name, cargo args follow after `--`. The two
     # shipped bins live in two SEPARATE packages (daemon = root `choreographr`,
-    # TUI = `choreo-tui` crate), so both packages are selected explicitly and
+    # TUI = `chor` crate), so both packages are selected explicitly and
     # no `--bin` filter is needed — each package owns exactly one binary.
     # One invocation per ABI builds them against shared artifacts.
-    PKG_ARGS=("-p" choreographr "-p" choreo-tui)
+    PKG_ARGS=("-p" choreographr "-p" chor)
     # --locked mirrors scripts/release.sh: the committed Cargo.lock is
     # authoritative for release artifacts (supply-chain control — a silent
     # lockfile regeneration must never repick semver-compatible versions).
@@ -421,6 +421,6 @@ cat <<EOF
   adb push target/android/arm64-v8a/* /sdcard/choreo/
   # then inside the Termux shell:
   cp /sdcard/choreo/* \$PREFIX/bin/ && chmod +x \
-    \$PREFIX/bin/choreographr \$PREFIX/bin/choreo-tui
+    \$PREFIX/bin/choreographr \$PREFIX/bin/chor
 EOF
 log "done"
