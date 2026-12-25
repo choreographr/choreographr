@@ -67,7 +67,7 @@ the Termux session.
 
 ## Release tarball
 
-`scripts/release.sh` packs the shipped binaries — `choreographr choreo-tui`
+`scripts/release.sh` packs the shipped binaries — `choreographr chor`
 — plus the service files (systemd unit, launchd agent, FreeBSD `rc.d` script)
 into
 `dist/choreographr-<version>-<target>.tar.gz`, with the binaries at the **top

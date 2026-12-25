@@ -18,7 +18,7 @@ giving complete security and observability.
 - **Client / server** — one daemon runs your sessions; clients attach over a
   local Unix socket or a Noise-encrypted TCP connection (IK, or XX for first
   contact) and can disconnect freely. The primary client is the fullscreen
-  terminal UI `choreo-tui`; a desktop/Android/iOS GUI (`choreo-gui`), a Telegram
+  terminal UI `chor`; a desktop/Android/iOS GUI (`choreo-gui`), a Telegram
   bridge (`choreo-im`) and an ACP editor bridge (`choreo-acp`) live in the same
   workspace.
 - **Sandboxed RISC-V VM** — the model can write Rust snippets (or supply
@@ -46,7 +46,7 @@ giving complete security and observability.
 ## Install
 
 Prebuilt releases ship two binaries — `choreographr` (the daemon) and
-`choreo-tui` (the terminal client) — for Linux (x86_64 and aarch64, glibc 2.28),
+`chor` (the terminal client) — for Linux (x86_64 and aarch64, glibc 2.28),
 macOS (Apple Silicon and Intel), FreeBSD (x86_64), Windows (x86_64), and
 Android/Termux (aarch64). No Rust or Zig toolchain is required.
 
@@ -69,12 +69,12 @@ Linux also has `.deb` and `.rpm` packages, Termux has a `.deb`, Windows has a
 [releases page](https://github.com/choreographr/choreographr/releases) and the
 [installation guide](https://choreographr.com/agent/docs/installation/) for
 every route. Installing from source needs Rust 1.101+ and Zig; run
-`cargo install choreographr choreo-tui choreo-im choreo-acp`.
+`cargo install choreographr chor choreo-im choreo-acp`.
 
 Installers place the user service but never enable it. Start the daemon with
 `systemctl --user enable --now choreographr` (Linux), `brew services start
 choreographr` (macOS), or just run `choreographr` in a terminal — then start
-`choreo-tui`.
+`chor`.
 
 ## Documentation
 

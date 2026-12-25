@@ -7,7 +7,7 @@ A release ships three things:
 
 1. **19 crates to crates.io** (every workspace member except `choreo-gui`, in
    dependency order) — enables
-   `cargo install choreographr choreo-tui` / `cargo binstall`.
+   `cargo install choreographr chor` / `cargo binstall`.
 2. **GitHub release `vX.Y.Z`** on `choreographr/choreographr` with prebuilt
    artifacts (Linux x86_64 + arm64 glibc tarballs, macOS arm64 + x86_64
    tarballs, the FreeBSD x86_64 tarball, the Windows x86_64 `.zip`, desktop
@@ -110,7 +110,7 @@ conductor wrote one (Phase 1 step 3): the job creates the release with the
 git-cliff render above, and Phase 3 replaces the body with the committed file
 via `gh release edit --notes-file`.
 
-Every job builds the same shipped binaries (`choreographr choreo-tui` — the
+Every job builds the same shipped binaries (`choreographr chor` — the
 `choreo-im`/`choreo-acp` bridges live in their own packages and are not built
 for release) with the package-scoped
 `--features choreographr/metrics,choreographr/blockchain` on the **stable**
@@ -289,8 +289,8 @@ The individual steps remain available as `just preflight`,
    `Cargo.toml`): `cargo release tag -p choreographr -x` → creates `vX.Y.Z` at
    HEAD. **Select the root package explicitly with `-p choreographr`:** with no
    `-p`/`--workspace`, cargo-release acts on the workspace's
-   `default-members = [".", "choreo-tui"]`, so a bare `cargo release tag -x`
-   also tags the `choreo-tui` member as `choreo-tui-vX.Y.Z` (a non-root package
+   `default-members = [".", "chor"]`, so a bare `cargo release tag -x`
+   also tags the `chor` member as `chor-vX.Y.Z` (a non-root package
    gets a `<crate-name>-` tag prefix). That stray tag lands on the same commit
    but is not the release tag and does not match the CI `v*` trigger. The tag
    is pushed together with the commit once Phase 2 has published. First
@@ -409,7 +409,7 @@ let b2 = ["publish"
   "-p" "choreo-transport" "-p" "choreo-ai-protocols"
   "-p" "choreo-acp" "-p" "choreo-blockchain"
   "-p" "choreo-content" "-p" "choreo-client-core"
-  "-p" "choreo-im" "-p" "choreo-tui"
+  "-p" "choreo-im" "-p" "chor"
   "-p" "choreo-daemon" "-p" "choreographr"]
 ./scripts/publish-stable.sh ...$b2        # dry-run; must end `aborting release due to dry run`
 ./scripts/publish-stable.sh ...$b2 -x     # execute
@@ -476,7 +476,7 @@ wrapper's derived `--exclude` flag — cargo-release 1.1.5 does *not* honor
 fail on cargo's own refusal).
 
 - `[workspace.metadata.release]` sets `dependent-version = "fix"`, so
-  cross-crate requirements (`choreo-tui = "0.1"`, …) stay in lockstep across
+  cross-crate requirements (`chor = "0.1"`, …) stay in lockstep across
   the whole publish set — `cargo release version` already rewrote them when
   it bumped. Exact subcommand/flags vary by cargo-release version —
   `cargo release --help` for the installed one.
@@ -488,12 +488,12 @@ fail on cargo's own refusal).
 
 ```nu
 $env.CARGO_HOME = (mktemp -d)
-cargo install choreographr choreo-tui --locked
+cargo install choreographr chor --locked
 ^$"($env.CARGO_HOME)/bin/choreographr" --version    # must print X.Y.Z
-^$"($env.CARGO_HOME)/bin/choreo-tui" --version      # the TUI is its own package now
+^$"($env.CARGO_HOME)/bin/chor" --version      # the TUI is its own package now
 ```
 
-**Gate:** 19 crates published, `cargo install choreographr choreo-tui --locked`
+**Gate:** 19 crates published, `cargo install choreographr chor --locked`
 works in a scratch CARGO_HOME, tag `vX.Y.Z` pushed.
 
 ---
@@ -638,8 +638,8 @@ Exercise every install route from a clean environment:
 
 | Route | Command | Expect |
 |---|---|---|
-| crates.io (source) | `cargo install choreographr choreo-tui --locked` (with zig) | builds, `--version` = X.Y.Z |
-| binstall (prebuilt) | `cargo binstall choreographr choreo-tui` | fetches tarball, no toolchain |
+| crates.io (source) | `cargo install choreographr chor --locked` (with zig) | builds, `--version` = X.Y.Z |
+| binstall (prebuilt) | `cargo binstall choreographr chor` | fetches tarball, no toolchain |
 | Homebrew | `brew tap choreographr/choreographr` then `brew install choreographr` | no quarantine friction |
 | AUR | `choreographr-bin` | **deferred** — no AUR account yet (registration closed) |
 | curl installer | `curl -fsSL https://choreographr.com/install.sh \| sh` | sha256-verified extract |
@@ -677,7 +677,7 @@ Finally, commit any post-release doc/version drift in this repo and push.
 - [ ] MSRV sync: `cargo metadata --format-version 1 | jq -r '[.packages[].rust_version | select(. != null)] | sort_by(split(".") | map(tonumber)) | last'` → update `rust-version` in `[workspace.package]` (with `Cargo.lock`) if changed
 - [ ] `choreo-shared/release-name.txt`: one line with the new name for a major/minor release; left untouched for a patch
 - [ ] Release notes authored into `docs/releases/vX.Y.Z.md` (Phase 1 step 3) from the range `just release-notes X.Y.Z` prints, read through, and committed before the tag
-- [ ] `cargo release version <level> -x` (level from Phase 1) → bump committed with doc updates; `cargo release tag -p choreographr -x` → `vX.Y.Z` (the explicit `-p` avoids a stray `choreo-tui-vX.Y.Z` tag)
+- [ ] `cargo release version <level> -x` (level from Phase 1) → bump committed with doc updates; `cargo release tag -p choreographr -x` → `vX.Y.Z` (the explicit `-p` avoids a stray `chor-vX.Y.Z` tag)
 - [ ] Signed in to crates.io (Phase 2 step 0): `just check-crates-io-token` passes, else `cargo login` a token with the publish-new/publish-update scopes
 - [ ] Publish in **two batches** (0.2.0 created 6 new crates > burst 5; the post-0.2.0 `choreo-shared` adds a 19th member, also in Batch 1 — a single `--workspace` is refused): dry-run then `-x` each — Batch 1 (`-p choreo-proto … -p choreo-power-events -p choreo-shared`), wait ≥ 10 min, Batch 2 (`-p choreo-transport … -p choreographr`) → 19 crates on crates.io; `cargo install --locked` verified
 - [ ] Push the bump commit + `vX.Y.Z` tag → CI builds all platforms and creates the GitHub release; verify the release page lists every asset + `SHA256SUMS` and they download
@@ -769,7 +769,7 @@ Then the **manual daemon smoke test** (the tarball smoke test only checks
    set) and keystore initialize.
 2. Load the bundled `com.choreographr.daemon.plist` in a throwaway launch
    agents dir; confirm the daemon starts and logs to `/tmp/choreographr.log`.
-3. Run `./choreo-tui` and complete one round-trip with a configured account.
+3. Run `./chor` and complete one round-trip with a configured account.
 
 ### Assemble & upload (Linux box)
 

@@ -9,7 +9,7 @@ over a Unix domain socket (or a Noise-encrypted TCP connection for remote peers)
 
 ```
 ┌──────────────┐    Unix socket     ┌──────────────┐    HTTP/SSE     ┌──────────────────────┐
-│   choreo-tui     │◄──────────────────►│              │◄──────────────►│  OpenAI API          │
+│       chor       │◄──────────────────►│              │◄──────────────►│  OpenAI API          │
 │  (terminal)  │                    │              │                ├──────────────────────┤
 ├──────────────┤                    │  choreographr  │◄──────────────►│  Anthropic Messages   │
 │ choreo-gui       │◄──────────────────►│              │                ├──────────────────────┤
@@ -134,7 +134,7 @@ and the transport's staging buffer, and the atomic publish of the transport
 secret (a sibling temp file, fsync, rename — `choreo-shared`'s `atomic_write`,
 the same writer the catalog artifacts use) — is documented in-source
 (`choreo-daemon`'s `server/acl`, `choreo-transport`'s `key` and `noise`,
-`choreo-client-core`'s `known_servers` and `connection`, `choreo-tui`'s
+`choreo-client-core`'s `known_servers` and `connection`, `chor`'s
 `lib`).
 
 The client↔daemon TCP/Noise sockets carry one socket policy, applied at both
@@ -581,7 +581,7 @@ one Unicode policy and one byte budget so they cannot drift. `choreo-sanitize`
 owns those shared primitives; each layer's per-tool application, including the
 ordering rule that keeps a critical tail alive through the transcript's
 post-sanitize re-cap, is documented where it lives (`choreo-daemon`'s
-`tools/sanitize.rs` and its transcript choke point, `choreo-tui`'s
+`tools/sanitize.rs` and its transcript choke point, `chor`'s
 `text_filter`).
 
 **Content is capped; delivery is bounded separately.** The byte budget caps one
@@ -685,7 +685,7 @@ child's assistant text. Its contract is in-source (`choreo-daemon`'s
 `tools/subsession.rs`). The daemon tracks the parent→child relationship
 (`DaemonState::children`) so a parent's cancellation, exit, or deletion also
 stops its children — see `cancel_children_of` and the cascade-deletion docs —
-and the TUI's navigation round trip is documented in `choreo-tui`'s
+and the TUI's navigation round trip is documented in `chor`'s
 `state/subsession.rs`.
 
 ---
@@ -902,7 +902,7 @@ AGENTS.md with its rationale on its own type docs.
 
 5. **Markdown as the intermediate format** — all text (tool output, assistant
    text, error messages) is treated as markdown and rendered as markdown
-   styling in the GUI or shaped to terminal output (`choreo-tui`), so one
+   styling in the GUI or shaped to terminal output (`chor`), so one
    rendering layer serves every client.
 
 6. **One canonical message history, many wire shapes** — both OpenAI Chat
