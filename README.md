@@ -68,7 +68,7 @@ Linux also has `.deb` and `.rpm` packages, Termux has a `.deb`, Windows has a
 `.zip`, and `cargo binstall choreographr` fetches the prebuilt tarball — see the
 [releases page](https://github.com/choreographr/choreographr/releases) and the
 [installation guide](https://choreographr.com/agent/docs/installation/) for
-every route. Installing from source needs Rust 1.100+ and Zig; run
+every route. Installing from source needs Rust 1.101+ and Zig; run
 `cargo install choreographr choreo-tui choreo-im choreo-acp`.
 
 Installers place the user service but never enable it. Start the daemon with

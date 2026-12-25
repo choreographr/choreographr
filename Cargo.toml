@@ -129,20 +129,21 @@ resolver = "3"
 default-members = [".", "choreo-tui"]
 
 # Shared package metadata inherited by every member via `*.workspace = true`.
-# MSRV: the workspace builds and tests on Rust 1.100.0 and newer; keep code
+# MSRV: the workspace builds and tests on Rust 1.101.0 and newer; keep code
 # and dependencies within this floor.
 #
 # The floor has two sources, and the higher one wins: the resolved dependency
-# tree's high-water mark, and any newly stabilized std API the workspace has
-# chosen to adopt (an adopted API is the true build floor even when no
-# dependency demands it). Today the binding source is the adopted-API side —
-# `str::trim_prefix` / `str::trim_suffix` and `core::mem::DropGuard` (1.100),
-# beneath them `String::from_utf8_lossy_owned` and `Option::map_or_default`
-# (1.96–1.99). The highest *dependency* demand is ckb-vm 0.24.15
-# (choreo-daemon's RISC-V VM) at 1.95.0, so there is deliberate headroom:
-# adopting a std API, not a dependency, is what moves this number. The 1.100
-# release also stabilized the `[T]` and `Path` `trim_*` methods; only the `str`
-# forms are adopted here, so they set no part of the floor.
+# tree's high-water mark, and any newly stabilized std API (or Cargo manifest
+# key) the workspace has chosen to adopt — an adopted API is the true build
+# floor even when no dependency demands it. Today the binding source is the
+# adopted side: `Vec::try_remove` (1.101, choreo-sockreg) and the `trim-paths`
+# Cargo profile key (1.101) that sanitizes absolute source paths out of the
+# shipped binaries (see [profile.dist]). Beneath them sit the 1.100 APIs
+# (`str::trim_prefix` / `str::trim_suffix`, `core::mem::DropGuard`) and the
+# 1.96–1.99 ones (`String::from_utf8_lossy_owned`, `Option::map_or_default`).
+# The highest *dependency* demand is ckb-vm 0.24.15 (choreo-daemon's RISC-V VM)
+# at 1.95.0, so there is deliberate headroom: adopting a std API, not a
+# dependency, is what moves this number.
 #
 # `just msrv` verifies that this declared floor actually builds (it compiles
 # the workspace on exactly this toolchain, and the CI `msrv` job runs the same
@@ -156,7 +157,7 @@ default-members = [".", "choreo-tui"]
 # private members opt out with `publish = false`. `readme` is resolved
 # relative to the workspace root (the file that lives at ./README.md).
 [workspace.package]
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 version = "0.2.3"
 license = "Apache-2.0"
 repository = "https://github.com/choreographr/choreographr"
@@ -435,6 +436,15 @@ codegen-units = 1
 # No symbol table (~22% smaller binaries, ~10% smaller tarballs). The RPM spec
 # disables brp post-install stripping so rpm never re-processes these.
 strip = "symbols"
+# Sanitize absolute source paths embedded in the binary. Without this, panic
+# location strings compiled in from dependencies and std carry the builder's
+# home directory (`/home/<user>/.cargo/registry/...`, `.../.rustup/...`), which
+# leaks the builder's username and defeats reproducible builds. "object"
+# remaps the `macro` scope (the `std::file!()` strings in embedded panic
+# messages) plus debuginfo/coverage — the latter two do not exist here
+# (debug = false, strip = "symbols"), and with no debuginfo Cargo writes no
+# `.trim-paths.json` unremap file beside the artifact.
+trim-paths = "object"
 # No debuginfo, no overflow checks, no debug assertions — the shipped-surface
 # versions of the release defaults, pinned for the same leak-proofing reason
 # as opt-level.
