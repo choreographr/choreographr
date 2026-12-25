@@ -76,13 +76,41 @@ If you find `ARCHITECTURE.md` restating module detail, that is a defect: put the
 
 This split is the settled shape, not a migration in progress: `missing_docs` is a workspace lint (`[workspace.lints.rust]` in the root `Cargo.toml`, inherited by every member through `[lints] workspace = true`), `clippy-strict`'s `-D warnings` makes an undocumented public item a build failure, and `doc-check` runs rustdoc over `--workspace` so no crate escapes the gate. A crate that joins the workspace is held to both on arrival — there is no per-crate enrolment step. Keep the rustdoc of a crate you touch complete and warning-free.
 
-### Release notes via commits
+### Release notes
 
-There is **no hand-maintained `CHANGELOG.md`** — the release notes are generated from the commit messages by [git-cliff](https://git-cliff.org) (`cliff.toml`, via `scripts/release-notes.sh`). The CI `release` job renders the pushed tag's section and uses it verbatim as the GitHub release body. **The commit message is therefore the release note**, and writing it is part of every non-trivial change (a new feature, fix, refactor, dependency update, or behavior change — anything a reviewer would mention in a commit summary). Trivial changes (typo fixes, comment-only edits, test-only tweaks) need nothing extra.
+Each release's GitHub body is a committed file, `docs/releases/vX.Y.Z.md`,
+authored from the commits in the new tag's range rather than rendered
+verbatim. The conductor has choreographr draft it from a prompt and commits it
+before the tag (RELEASE.md → Phase 1 step 3). There is **no hand-maintained
+`CHANGELOG.md`**.
 
-- **Write the commit for the release page.** The subject becomes the bullet (its Conventional `type(scope):` prefix is stripped) and the body becomes that bullet's indented paragraph: user-facing prose, not a scratchpad — no TODOs, no internal scaffolding, no "see commit …". One commit per release-note paragraph; avoid nested `- ` sub-bullets (render them as prose).
-- **Types that appear on the release page:** `feat` → **Added**, `fix` → **Fixed**, `perf`/`refactor` → **Changed**, plus two deliberate non-standard types that map 1:1 to their Keep a Changelog headings because they cannot be inferred: **`remove`** → Removed and **`security`** → Security. Housekeeping types — `chore` (except `chore(deps)`, which stays under Changed), `docs`, `ci`, `test`, `style`, `build` — are omitted from the notes. The mapping lives in `cliff.toml`; keep this list and that file in sync.
-- **Release metadata.** A major/minor release sets a new dance-style **name**, a patch keeps the current one — the machine source of truth is `choreo-shared/release-name.txt` (a single line, edited on major/minor only), compiled into the binaries and read by the CI release job for the release title. See [RELEASE.md](./RELEASE.md) Phase 1.
+- **The file is the body, verbatim.** Keep a Changelog sections (Added / Changed
+  / Fixed / Removed / Security), one-line bullets stating the user-visible
+  outcome, related commits collapsed into one bullet, internal-only work
+  dropped, the `**Full Changelog**` compare link last, and no `## [X.Y.Z] -
+  DATE` heading (the release title already carries the version and codename).
+  Every bullet must trace to a commit in the range.
+- **Commit messages are the source material.** [git-cliff](https://git-cliff.org)
+  (`cliff.toml`, via `scripts/release-notes.sh` — `just release-notes X.Y.Z`)
+  renders the range grouped by Conventional Commit type; that render is the
+  notes' input and the body the CI `release` job still creates the release
+  with. Write the commit for that reader: the subject is the one-line summary
+  (its `type(scope):` prefix is stripped) and the body the explanation of what
+  changed and what a user can now do — user-facing prose, not a scratchpad (no
+  TODOs, no internal scaffolding, no "see commit …"). Trivial changes (typo
+  fixes, comment-only edits, test-only tweaks) need nothing extra.
+- **Types that appear on the release page:** `feat` → **Added**, `fix` →
+  **Fixed**, `perf`/`refactor` → **Changed**, plus two deliberate non-standard
+  types that map 1:1 to their Keep a Changelog headings because they cannot be
+  inferred: **`remove`** → Removed and **`security`** → Security. Housekeeping
+  types — `chore` (except `chore(deps)`, which stays under Changed), `docs`,
+  `ci`, `test`, `style`, `build` — are omitted from the notes. The mapping
+  lives in `cliff.toml`; keep this list and that file in sync.
+- **Release metadata.** A major/minor release sets a new dance-style **name**, a
+  patch keeps the current one — the machine source of truth is
+  `choreo-shared/release-name.txt` (a single line, edited on major/minor only),
+  compiled into the binaries and read by the CI release job for the release
+  title. See [RELEASE.md](./RELEASE.md) Phase 1.
 
 ## Wire Protocol
 
@@ -225,7 +253,7 @@ When a run is ready to verify, run **`just pre-commit`** as the one and only gat
 
 Some changes cannot be affected by any step of the gate and may be committed **without** running `just pre-commit`:
 
-- **Documentation-only changes** — Markdown and other non-Rust text (`README.md`, `ARCHITECTURE.md`, `RELEASE.md`, `AGENTS.md`, `docs/`, `packaging/` service/PKGBUILD files, `.github/workflows/*.yml`, …). `clippy`/`test-all`/`fmt` operate on Rust sources and cannot be affected by them, and no other gate step reads non-Rust text — so these need no gate run. (The release notes are generated from commit messages by git-cliff in CI, so there is no changelog to guard locally; see [Release notes via commits](#release-notes-via-commits).)
+- **Documentation-only changes** — Markdown and other non-Rust text (`README.md`, `ARCHITECTURE.md`, `RELEASE.md`, `AGENTS.md`, `docs/`, `packaging/` service/PKGBUILD files, `.github/workflows/*.yml`, …). `clippy`/`test-all`/`fmt` operate on Rust sources and cannot be affected by them, and no other gate step reads non-Rust text — so these need no gate run. (There is no hand-maintained changelog to guard: each release's notes file is committed as docs and the CI body is rendered from commit messages — see [Release notes](#release-notes).)
 
 Anything that touches Rust source, `Cargo.toml`/`Cargo.lock`, build scripts, or the `.cargo` config still requires the full gate. A mixed change (docs **and** code) takes the strictest applicable rule — run the full gate. When in doubt, run it: it is cheap next to a broken commit.
 
@@ -244,7 +272,7 @@ If any step fails, fix the cause and re-run `just pre-commit` from the top — a
 
 ### Documentation (part of the run, before committing)
 
-Put the documentation where its scope lives (see [Documentation](#documentation)): describe the change in-source (rustdoc + comments) by default, and touch `ARCHITECTURE.md` only when it crosses a crate boundary — a concise update to the existing section, never a new per-feature essay — or `README.md` when it changes the user-facing overview. Then write the commit message as the release note (see [Release notes via commits](#release-notes-via-commits)).
+Put the documentation where its scope lives (see [Documentation](#documentation)): describe the change in-source (rustdoc + comments) by default, and touch `ARCHITECTURE.md` only when it crosses a crate boundary — a concise update to the existing section, never a new per-feature essay — or `README.md` when it changes the user-facing overview. Then write the commit message as release-note source material (see [Release notes](#release-notes)).
 
 ### Commit
 

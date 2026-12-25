@@ -105,6 +105,10 @@ file yields the bare `choreographr X.Y.Z`). A
 re-run after the release already exists fails on create — assets are
 immutable once uploaded; delete and re-create per the
 [Hotfix / rollback](#hotfix--rollback) section rather than editing the job.
+The body to publish is the authored `docs/releases/vX.Y.Z.md` when the
+conductor wrote one (Phase 1 step 3): the job creates the release with the
+git-cliff render above, and Phase 3 replaces the body with the committed file
+via `gh release edit --notes-file`.
 
 Every job builds the same shipped binaries (`choreographr choreo-tui` — the
 `choreo-im`/`choreo-acp` bridges live in their own packages and are not built
@@ -129,9 +133,11 @@ channel updates in Phase 4 as before.
   `Cargo.toml`. `scripts/release.sh`, the Homebrew formula, and the AUR
   PKGBUILD all mirror it — do not edit them by hand for a version bump; let
   `cargo release` do it (Phase 1).
-- **Tag format:** `vX.Y.Z` (e.g. `v0.1.1`). Release notes are generated from
-  the commit messages of the new tag's range by git-cliff
-  (`scripts/release-notes.sh`).
+- **Tag format:** `vX.Y.Z` (e.g. `v0.1.1`). Release notes are authored into
+  `docs/releases/vX.Y.Z.md` from the commits in the new tag's range and
+  committed before the tag (Phase 1 step 3); git-cliff
+  (`scripts/release-notes.sh`, `just release-notes`) renders those commits as
+  the notes' source material and as the CI job's own body.
 - **Release names:** a **major or minor** release sets a fun name — a dance
   style, e.g. *Lindy* — chosen by the conductor at release time (there is no
   pre-assigned list; pick whatever fits). **Patch releases keep the current
@@ -178,8 +184,8 @@ The individual steps remain available as `just preflight`,
 1. **Decide the level** — the release conductor's judgment call, made before
    any tooling runs. There are only three options; which one applies is
    determined by what changed since the last tag (`git log v<last>..HEAD` — the
-   commit messages are the release notes; preview the rendered result with
-   `just release-notes X.Y.Z`):
+   commit messages are the source material for the release notes; preview the
+   rendered range with `just release-notes X.Y.Z`):
 
    | Level | Bump | When to pick it |
    |---|---|---|
@@ -235,18 +241,51 @@ The individual steps remain available as `just preflight`,
    publishes, and pushes in a single cargo-release-made commit — fine when
    nothing else needs to ride along with the bump.)
 
-3. **Tag name check:** confirm no tag `vX.Y.Z` exists yet:
+3. **Write the release notes** — the GitHub release body is a committed file,
+   `docs/releases/vX.Y.Z.md`, authored from the commits in the new tag's range
+   rather than rendered verbatim. Have choreographr draft it: in a session on
+   this repo, send the brief below with the version filled in. A fresh session
+   sees no conversation history, so the prompt carries the whole task.
+
+   ```
+   Generate the release notes for v0.2.4 and write them to
+   docs/releases/v0.2.4.md.
+
+   Range: v0.2.3..HEAD (previous tag v0.2.3) — `just release-notes 0.2.4`
+   prints that range grouped by section. Read the commit subjects and bodies,
+   and the diff where a message is ambiguous.
+
+   Style: match the previous release body (gh release view v0.2.3 --json body
+   -q .body). Keep the Keep a Changelog sections (Added / Changed / Fixed /
+   Removed / Security); one-line bullets stating the user-visible outcome;
+   collapse related commits into one bullet; drop internal-only work; trace
+   every bullet to a commit in the range. End with
+   **Full Changelog**: https://github.com/choreographr/choreographr/compare/v0.2.3...v0.2.4
+   ```
+
+   The file is the body **verbatim**: no `## [X.Y.Z] - DATE` heading (the
+   release title carries the version and codename) and the `**Full Changelog**`
+   line is written into it, not appended later. Read the draft and edit it by
+   hand or re-prompt until it reads right. Commit it on its own — docs-only, so
+   no gate run is needed:
+
+   ```nu
+   git add docs/releases/vX.Y.Z.md
+   git commit -m "docs(releases): add vX.Y.Z release notes"
+   ```
+
+   The CI `release` job still creates the release with a git-cliff render of
+   the commit messages (`scripts/release-notes.sh` / `cliff.toml`), so publish
+   this file by hand in Phase 3:
+   `gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md` (or create the
+   release yourself with `gh release create … --notes-file …` in the manual
+   fallback). The release **title** still comes from
+   `choreo-shared/release-name.txt`.
+
+4. **Tag name check:** confirm no tag `vX.Y.Z` exists yet:
    `git ls-remote --tags origin | grep vX.Y.Z`.
 
-   > **How the release notes are produced:** at the tag, the CI `release` job
-   > runs git-cliff over the commits in the new tag's range (`cliff.toml`, via
-   > `scripts/release-notes.sh`) and ships the result as the release body — the
-   > commit messages ARE the release notes, so write them for the release page
-   > (see AGENTS.md → Release notes via commits). The release **title** comes
-   > from `choreo-shared/release-name.txt`. Preview the notes locally with
-   > `just release-notes X.Y.Z`.
-
-4. **Tag the bump commit** (cargo-release reads the version back from
+5. **Tag the bump commit** (cargo-release reads the version back from
    `Cargo.toml`): `cargo release tag -p choreographr -x` → creates `vX.Y.Z` at
    HEAD. **Select the root package explicitly with `-p choreographr`:** with no
    `-p`/`--workspace`, cargo-release acts on the workspace's
@@ -481,6 +520,10 @@ Conductor duties while the workflow runs:
      macOS arm64, macOS x86_64, FreeBSD x86_64, Android Termux), the Windows
      x86_64 `.zip`, the desktop `.deb` and `.rpm` for both Linux arches, the
      Termux-native `.deb`, and the combined `SHA256SUMS`;
+   - the body is the committed notes file — apply it with
+     `gh release edit vX.Y.Z --notes-file docs/releases/vX.Y.Z.md` and confirm
+     `gh release view vX.Y.Z --json body -q .body | diff - docs/releases/vX.Y.Z.md`
+     is empty (the job itself creates the release with the git-cliff render);
    - each asset downloads.
 
 **Gate:** workflow green, release page lists all assets + `SHA256SUMS`,
@@ -633,7 +676,7 @@ Finally, commit any post-release doc/version drift in this repo and push.
 - [ ] `just pre-release` green; tree clean; master pulled
 - [ ] MSRV sync: `cargo metadata --format-version 1 | jq -r '[.packages[].rust_version | select(. != null)] | sort_by(split(".") | map(tonumber)) | last'` → update `rust-version` in `[workspace.package]` (with `Cargo.lock`) if changed
 - [ ] `choreo-shared/release-name.txt`: one line with the new name for a major/minor release; left untouched for a patch
-- [ ] Release notes preview: `just release-notes X.Y.Z` reads as a proper release page (they are generated from the commit messages at tag time by git-cliff)
+- [ ] Release notes authored into `docs/releases/vX.Y.Z.md` (Phase 1 step 3) from the range `just release-notes X.Y.Z` prints, read through, and committed before the tag
 - [ ] `cargo release version <level> -x` (level from Phase 1) → bump committed with doc updates; `cargo release tag -p choreographr -x` → `vX.Y.Z` (the explicit `-p` avoids a stray `choreo-tui-vX.Y.Z` tag)
 - [ ] Signed in to crates.io (Phase 2 step 0): `just check-crates-io-token` passes, else `cargo login` a token with the publish-new/publish-update scopes
 - [ ] Publish in **two batches** (0.2.0 created 6 new crates > burst 5; the post-0.2.0 `choreo-shared` adds a 19th member, also in Batch 1 — a single `--workspace` is refused): dry-run then `-x` each — Batch 1 (`-p choreo-proto … -p choreo-power-events -p choreo-shared`), wait ≥ 10 min, Batch 2 (`-p choreo-transport … -p choreographr`) → 19 crates on crates.io; `cargo install --locked` verified
@@ -758,9 +801,8 @@ let NAME = (open --raw choreo-shared/release-name.txt | str trim)
 let TITLE = if ($NAME | is-empty) { "choreographr X.Y.Z" } else { "choreographr X.Y.Z (" + $NAME + ")" }
 
 # gh needs a real path for --notes-file (nushell has no <(...) substitution):
-# generate the release notes from the commit messages into a temp file.
-let NOTES = (mktemp)
-^./scripts/release-notes.sh X.Y.Z | save -f $NOTES
+# the committed notes file for this release (Phase 1 step 3) IS the body.
+let NOTES = "docs/releases/vX.Y.Z.md"
 
 # spread the asset paths from a list (no line continuation in nushell)
 let assets = [
