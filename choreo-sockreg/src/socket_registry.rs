@@ -151,9 +151,12 @@ impl SocketRegistry {
             .sockets
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match sockets.iter().position(|e| e.id == id) {
-            Some(pos) => {
-                let entry = sockets.remove(pos);
+        let position = sockets.iter().position(|e| e.id == id);
+        // `try_remove` carries the `position` result as an `Option` instead of a
+        // panicking index, so the "found => in bounds" step is checked rather
+        // than an argument the removal path has to trust.
+        match position.and_then(|pos| sockets.try_remove(pos)) {
+            Some(entry) => {
                 tracing::debug!(remaining = sockets.len(), "socket unregistered (RAII drop)");
                 // Removing the entry above is what transfers close ownership
                 // to this function; close our dup exactly once, logging any
@@ -351,13 +354,13 @@ fn prune_locked(sockets: &mut Vec<Entry>) -> usize {
     use std::os::fd::AsFd;
 
     let before = sockets.len();
-    // The loop walks by index because sockets.remove(i) shifts later entries
+    // The loop walks by index because removing an entry shifts later entries
     // down — a straightforward `retain`-style iterator cannot express the
-    // explicit per-entry close (which must happen in this order). Using
-    // `.get(i)` instead of `sockets[i]` keeps the loop panic-free as required
-    // by the workspace clippy deny on indexing; `.get` returning None is
-    // unreachable here since `i` never exceeds `len` (the loop exits before
-    // then, and `remove` always leaves i < len when shrinking happens).
+    // explicit per-entry close (which must happen in this order). `get(i)`
+    // gates the loop and `try_remove(i)` performs the removal, so neither the
+    // read nor the remove is a panicking index. The `None` arm of `try_remove`
+    // is unreachable (the `get(i)` just succeeded, so `i` is in bounds) and
+    // breaks rather than re-indexing.
     let mut i = 0;
     while let Some(entry) = sockets.get(i) {
         let alive = probe_alive(entry.sock.as_fd());
@@ -373,7 +376,9 @@ fn prune_locked(sockets: &mut Vec<Entry>) -> usize {
         // on it. The explicit path turns that into a logged EBADF. Removing
         // the entry first is also what makes a later unregister of this id a
         // no-op (the ownership-transfer invariant).
-        let entry = sockets.remove(i);
+        let Some(entry) = sockets.try_remove(i) else {
+            break;
+        };
         close_logged(entry.sock);
     }
     let pruned = before - sockets.len();
@@ -402,8 +407,11 @@ fn prune_locked(sockets: &mut Vec<Entry>) -> usize {
             continue;
         }
         // Remove then close explicitly (ownership transfer), so a later
-        // unregister of this id is a no-op and the handle is closed once.
-        let entry = sockets.remove(i);
+        // unregister of this id is a no-op and the handle is closed once. The
+        // `get(i)` gate just succeeded, so `try_remove(i)` cannot return None.
+        let Some(entry) = sockets.try_remove(i) else {
+            break;
+        };
         close_logged(entry.sock);
     }
     let pruned = before - sockets.len();
