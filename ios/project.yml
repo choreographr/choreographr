@@ -24,7 +24,8 @@
 # EventLoop::run_app does that itself and asserts sharedApplication is still
 # nil, so main.m hands control to the Rust staticlib, which creates the Slint
 # window (see the header comment in main.m for the full rationale). The link
-# is CI-verified (ios-build job); runtime boot still needs a Mac/device.
+# is CI-verified (the macos job's non-blocking iOS gate); runtime boot still
+# needs a Mac/device.
 
 name: Choreographr
 options:

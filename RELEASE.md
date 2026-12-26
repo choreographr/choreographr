@@ -44,7 +44,8 @@ verbatim)
 and `scripts/build-android.sh`, so build flags, `--locked`, feature selection,
 artifact naming, and smoke tests stay in the scripts — the workflow only adds
 per-runner toolchain setup and artifact plumbing. `choreo-gui` is not part of
-the release set (the `ios-build` job only compile-checks it).
+the release set (the `macos` job's non-blocking iOS gate only compile-checks and
+links it).
 
 **Triggers** (deliberately narrow — full multi-platform builds are expensive):
 
@@ -67,12 +68,10 @@ the release set (the `ios-build` job only compile-checks it).
 |---|---|---|
 | `linux-x86_64` | ubuntu-latest | glibc 2.28 `x86_64-unknown-linux-gnu` tarball + `.deb` + `.rpm` from the same build (via `scripts/release.sh`; `rpmbuild` is apt-installed in the job, since it is not preinstalled) |
 | `linux-arm64` | ubuntu-24.04-arm | glibc 2.28 `aarch64-unknown-linux-gnu` tarball + arm64 `.deb` + `.rpm` from the same build (via `scripts/release.sh` on a NATIVE arm64 runner, so its smoke tests execute the arm64 binaries on real arm64 hardware) |
-| `macos-arm64` | macos-latest | native `aarch64-apple-darwin` tarball (via `scripts/release.sh --only aarch64-apple-darwin`) |
-| `macos-x86_64` | macos-latest | cross-built `x86_64-apple-darwin` tarball (via `scripts/release.sh --only x86_64-apple-darwin`; the Intel slice is smoke-tested under Rosetta and verified by construction downstream — no free x64 macOS runner exists). One job per darwin triple: the two builds are independent cargo invocations, so splitting them halves the critical path instead of running them back to back |
+| `macos` | macos-latest | ONE macOS runner does all Apple work in sequence: `scripts/release.sh` builds BOTH darwin tarballs in one pass (native `aarch64-apple-darwin` + cross-built `x86_64-apple-darwin`; the Intel slice is smoke-tested under Rosetta and verified by construction downstream — no free x64 macOS runner exists), then the non-blocking `choreo-gui` iOS gate runs (compile check for both iOS targets, the real Xcode app link via the `ios/` scaffold, a `continue-on-error` simulator boot smoke; no artifacts — `choreo-gui` is a stub and never ships). One job = one runner acquisition instead of three, because GitHub's hosted macOS pool is capacity-constrained; an iOS-only failure is surfaced in the log but cannot block the release |
 | `freebsd-x86_64` | FreeBSD VM (vmactions) | native `x86_64-unknown-freebsd` tarball (via `scripts/release.sh`; there is no hosted FreeBSD runner, so the build runs in a VM and both smoke suites execute natively there) |
 | `windows-msvc` | windows-latest | `x86_64-pc-windows-msvc` zip of the shipped `.exe` files — built, smoke-tested, and published with the release (the `release` job downloads it and folds it into the combined `SHA256SUMS`) |
 | `android-termux` | ubuntu-latest + NDK | `aarch64-linux-android` Termux tarball (via `scripts/build-android.sh --features metrics,blockchain`) + the Termux-native `.deb` (via `scripts/build-deb-termux.sh`, structural smoke-test on the runner; the packaged binaries are then extracted with Termux's own dpkg-deb under qemu-user and executed against an unpacked Termux aarch64 rootfs — see the workflow's qemu step) |
-| `ios-build` | macos-latest | **none** — `choreo-gui` (the only crate that ships to iOS) compile check for both iOS targets, the real Xcode app link via the `ios/` scaffold, and a non-blocking simulator boot smoke (`continue-on-error` until the plumbing has proven stable). Deliberately not part of the release; a failing link is diagnosed from the log |
 
 Every build job smoke-tests its own artifact beyond the clap surface: the
 desktop jobs (both Linux arches, both macOS triples, FreeBSD) run
@@ -81,7 +80,7 @@ desktop jobs (both Linux arches, both macOS triples, FreeBSD) run
 hermetically — one scratch base dir, `CHOREOGRAPHR_BASE_DIR`, holding config,
 state, socket, and logs — and proves the listener comes
 up); the arm64 Linux job runs both smoke suites NATIVELY on real arm64
-hardware; the `macos-x86_64` job runs the Intel tarball's smoke suites under
+hardware; the `macos` job runs the Intel tarball's smoke suites under
 Rosetta (an approximation, not native execution — no free x64 macOS runner
 exists; see the release.yml comments); the FreeBSD job runs both suites inside
 the VM; and the android job **executes** its
@@ -92,7 +91,7 @@ no docker), closing the "never executed before release" gap.
 The `release` job runs on every tag push **and** on `workflow_dispatch` (only
 the final `gh release create` step is push-gated, so a dispatch runs every other
 check). It downloads the six shipping platforms' build artifacts
-(`linux-x86_64`, `linux-arm64`, `macos-arm64`, `freebsd-x86_64`, `windows-msvc`,
+(`linux-x86_64`, `linux-arm64`, `macos`, `freebsd-x86_64`, `windows-msvc`,
 `android-termux`),
 generates one combined `SHA256SUMS`
 over everything, installs `cargo-deny`, runs the supply-chain guard, then on a
@@ -551,11 +550,11 @@ details in [CI builds](#ci-builds-github-actions)).
 Conductor duties while the workflow runs:
 
 1. **Watch the run** (`gh run watch` on the `release` workflow) — every
-   shipping job (`linux-x86_64`, `linux-arm64`, `macos-arm64`,
+   shipping job (`linux-x86_64`, `linux-arm64`, `macos`,
    `freebsd-x86_64`, `windows-msvc`, `android-termux`) must go green; all of
-   them are in the release job's `needs`. The `ios-build` job may report its
-   (non-blocking) smoke result; investigate a failure in its log, but it does
-   not hold the release.
+   them are in the release job's `needs`. The `macos` job's iOS gate steps are
+   `continue-on-error` (non-blocking); investigate a failure in their log, but
+   they do not hold the release.
 2. **Verify the release page** once the `release` job completes:
    - the tag on the release matches `vX.Y.Z` and the manifest version
      (the job guards this too — a guard failure means a Phase 1/2 mistake);
