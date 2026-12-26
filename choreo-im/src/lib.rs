@@ -197,23 +197,26 @@ pub fn establish_keystore<R: std::io::Read, W: std::io::Write>(
     // One-time unlock-key migration for the default-socket-path change: the
     // key is stored under the socket path, so a key recorded under the legacy
     // default path is re-addressed here before the auto-unlock lookup below.
-    match choreo_client_core::migrate_legacy_unlock_key_addr() {
+    // The helper skips the migration for a non-unix dial (TCP, embedded).
+    match choreo_client_core::migrate_legacy_unlock_key_addr(addr) {
         Ok(true) => info!("migrated known_servers unlock key to the current socket path"),
         Ok(false) => {}
         Err(error) => {
             tracing::warn!(%error, "known-servers unlock-key migration failed");
         }
     }
-    if let Some(private_key) = choreo_client_core::try_auto_unlock_key(addr) {
+    if let Some(unlock) = choreo_client_core::prepare_auto_unlock(addr) {
         info!("unlocking daemon with stored unlock key");
-        write_message(
-            writer,
-            &ClientMessage::request(0, ClientMessageType::Unlock { private_key }),
-        )
-        .context("failed to send unlock message")?;
+        write_message(writer, &ClientMessage::request(0, unlock.message))
+            .context("failed to send unlock message")?;
         writer.flush().context("failed to flush unlock message")?;
         match read_message::<_, DaemonMessage>(&mut *reader).map(|m| m.inner) {
             Ok(DaemonMessageType::Unlocked) => {
+                // Confirm-and-record: the daemon accepted the presented key, so
+                // persist it per-daemon. This is what moves a legacy
+                // identity.pk fallback into known_servers.toml.
+                choreo_client_core::record_unlock_key(addr, &unlock.key)
+                    .context("failed to record the confirmed unlock key")?;
                 info!("daemon unlocked");
             }
             Ok(DaemonMessageType::KeystoreUnbound { error }) => {

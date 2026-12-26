@@ -226,6 +226,50 @@ fn unlock_rejected_yields_repair_guidance() {
     assert!(err.contains("re-pair"), "missing re-pair guidance: {err}");
 }
 
+/// A legacy `identity.pk` fallback is presented as an `Unlock` and, once the
+/// daemon answers `Unlocked`, recorded into known_servers — the confirm-then-
+/// record half of the flow (nothing is written before the daemon accepts it).
+#[ignore = "integration"]
+#[test]
+fn legacy_identity_pk_unlock_is_recorded_on_confirmation() {
+    let (_dir, _guard) = isolated_config();
+    let legacy_key: [u8; 32] = [3u8; 32];
+    std::fs::write(_dir.path().join("choreographr/identity.pk"), legacy_key).unwrap();
+    let ((reader, writer), (mut d_reader, mut d_writer)) = socket_pair();
+
+    let handle = run_client(_dir.path().to_path_buf(), reader, writer);
+
+    match read_message::<_, ClientMessage>(&mut d_reader)
+        .unwrap()
+        .inner
+    {
+        ClientMessageType::Unlock { private_key } => {
+            assert_eq!(private_key, legacy_key.to_vec());
+        }
+        other => panic!("expected Unlock, got {other:?}"),
+    }
+    // Not recorded until the daemon confirms the presented key.
+    assert_eq!(
+        KnownServers::load().unwrap().unlock_key(ADDR).unwrap(),
+        None
+    );
+
+    write_message(
+        &mut d_writer,
+        &DaemonMessage::broadcast(DaemonMessageType::Unlocked),
+    )
+    .unwrap();
+    flush(&mut d_writer);
+
+    handle.join().unwrap().unwrap();
+    let store = KnownServers::load().unwrap();
+    assert_eq!(
+        store.unlock_key(ADDR).unwrap(),
+        Some(legacy_key),
+        "the confirmed legacy key must be recorded into known_servers"
+    );
+}
+
 /// Weird case: the probe bind is answered with `KeystoreUnbound` (i.e. the
 // daemon claims it is still unbound but rejected the binding) → Err.
 #[ignore = "integration"]

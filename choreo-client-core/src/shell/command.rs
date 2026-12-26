@@ -9,8 +9,11 @@ use choreo_proto::ClientMessageType;
 pub enum UnlockMethod {
     /// Unlock with the key ALREADY associated with this daemon: the stored
     /// `known_servers` `unlock_key`, falling back to the legacy raw `identity.pk`
-    /// file (which is then COPIED into `known_servers.toml` so the store becomes
-    /// the single source of truth).
+    /// file. The legacy fallback is READ-ONLY here: the key is presented to the
+    /// daemon and recorded into `known_servers.toml` (by
+    /// `choreo_client_core::record_unlock_key`) only AFTER the daemon CONFIRMS
+    /// it (`Unlocked`), so the store becomes the single source of truth without
+    /// ever recording a key the daemon rejected.
     Raw,
     /// Unlock with the base64-encoded 32-byte key given by the user. The key
     /// is WRITE-FREE here: it is decoded, validated, and sent as an `Unlock`,

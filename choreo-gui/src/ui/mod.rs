@@ -325,10 +325,15 @@ pub(crate) fn run() {
     // does not auto-register TCP clients as summary subscribers, so the GUI
     // opts in explicitly at connect — same as the TUI does on the Unix path.
     handle.send(choreo_proto::ClientMessageType::SubscribeSessionsSummary);
+    // The address that keys this daemon's unlock key in known_servers; derived
+    // once so the migration check, the auto-unlock lookup, and the confirm-time
+    // record all use the same address.
+    let keystore_addr = crate::client::connection_addr();
     // One-time unlock-key migration for the default-socket-path change: the
     // key is stored under the socket path, so a key recorded under the legacy
     // default path is re-addressed here before the auto-unlock lookup below.
-    match choreo_client_core::migrate_legacy_unlock_key_addr() {
+    // The helper skips the migration for a non-unix dial (TCP, embedded).
+    match choreo_client_core::migrate_legacy_unlock_key_addr(&keystore_addr) {
         Ok(true) => {
             tracing::info!("migrated known_servers unlock key to the current socket path");
         }
@@ -344,10 +349,13 @@ pub(crate) fn run() {
     // overwrite) and stays locked until the real key is supplied. The probe
     // key is recorded into known_servers PRE-SEND by `bind_fresh_daemon`, so a
     // lost confirmation cannot orphan it.
-    let keystore_addr = crate::client::connection_addr();
-    match choreo_client_core::try_auto_unlock_key(&keystore_addr) {
-        Some(private_key) => {
-            handle.send(choreo_proto::ClientMessageType::Unlock { private_key });
+    match choreo_client_core::prepare_auto_unlock(&keystore_addr) {
+        Some(unlock) => {
+            // Hold the key pending: the `Unlocked`/`Bound` reply records it
+            // per-daemon (`pending_unlock_key`), so a legacy identity.pk
+            // fallback is persisted only after the daemon accepts it.
+            state.pending_unlock_key = Some(unlock.key);
+            handle.send(unlock.message);
         }
         None => match choreo_client_core::bind_fresh_daemon(&keystore_addr) {
             Ok((_key, msg)) => {

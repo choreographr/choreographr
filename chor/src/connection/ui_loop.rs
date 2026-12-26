@@ -472,7 +472,7 @@ pub(crate) fn run_app(mode: ConnectionMode, attach: Option<u64>) -> io::Result<(
     // no longer asks for. Re-address it on disk before the auto-unlock below.
     // A failure must not block the TUI — the daemon simply stays locked, as
     // it would without a key.
-    match choreo_client_core::migrate_legacy_unlock_key_addr() {
+    match choreo_client_core::migrate_legacy_unlock_key_addr(&app.connection_addr) {
         Ok(true) => {
             tracing::info!("[chor] migrated known_servers unlock key to the current socket path");
         }
@@ -489,19 +489,14 @@ pub(crate) fn run_app(mode: ConnectionMode, attach: Option<u64>) -> io::Result<(
     // operations (create, browse, delete) still work; only inference
     // requires unlocking. The key is held pending and recorded once the
     // daemon CONFIRMS (`Unlocked`), so a rejected key is never persisted.
-    if let Some(private_key) = choreo_client_core::try_auto_unlock_key(&app.connection_addr) {
+    if let Some(unlock) = choreo_client_core::prepare_auto_unlock(&app.connection_addr) {
         tracing::info!("[chor] auto-unlocking daemon on connect");
         // The key rides the request's pending context so the daemon's reply
         // (`Unlocked`/`KeystoreUnbound`/`LockedError`) resolves it and records
         // or discards it — one confirm flow for every sender.
-        let id = app.pending.send(
-            &client_tx,
-            ClientMessageType::Unlock {
-                private_key: private_key.clone(),
-            },
-        );
+        let id = app.pending.send(&client_tx, unlock.message);
         app.pending
-            .set_context(id, PendingContext::UnlockKey(private_key));
+            .set_context(id, PendingContext::UnlockKey(unlock.key));
     } else {
         tracing::info!("[chor] no unlock key available — awaiting keystore status");
         // Neutral startup feedback while the daemon's authoritative keystore

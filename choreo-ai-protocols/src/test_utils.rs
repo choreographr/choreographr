@@ -61,7 +61,7 @@ impl CapturedRequest {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers
             .iter()
-            .find(|(k, _)| k == &name.to_ascii_lowercase())
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| v.as_str())
     }
 
@@ -226,6 +226,7 @@ impl MockProvider {
     ///
     /// Panics if the TCP listener cannot be bound or configured; the mock
     /// provider has no non-panicking fallback.
+    #[must_use]
     pub fn start_responding<F>(respond: F) -> Self
     where
         F: Fn(&CapturedRequest) -> MockResponse + Send + Sync + 'static,

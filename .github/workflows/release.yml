@@ -1023,17 +1023,23 @@ jobs:
       - name: Prepare the release notes
         # The release body is the authored docs/releases/vX.Y.Z.md, committed
         # before the tag (RELEASE.md Phase 1 step 4) — the body verbatim, so it
-        # is used as-is. The file is required: by the time a tag is pushed it
-        # must exist, and a dispatch run happens before the next release's bump
-        # (Cargo.toml still holds the last released version, whose notes file
-        # exists), so this check is exercised on both triggers. Validation is
-        # what keeps a malformed or silently-empty body from shipping.
+        # is used as-is. On a tag push the file is REQUIRED: a missing or
+        # malformed file fails the job instead of silently shipping a machine
+        # render. The workflow_dispatch dry run happens before the next
+        # release's bump, while Cargo.toml still holds the last released
+        # version — whose notes file may predate the authored-notes scheme (the
+        # current 0.2.3 has none) — so a missing file is tolerated there and
+        # reported, while an existing file is still validated.
         run: |
           VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           AUTHORED="docs/releases/v${VERSION}.md"
           if [ ! -f "$AUTHORED" ]; then
-              echo "error: missing $AUTHORED — the authored release notes are required before tagging (RELEASE.md Phase 1 step 4)" >&2
-              exit 1
+              if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+                  echo "error: missing $AUTHORED — the authored release notes are required before tagging (RELEASE.md Phase 1 step 4)" >&2
+                  exit 1
+              fi
+              echo "note: $AUTHORED does not exist yet; skipping the release-notes validation (dry run)"
+              exit 0
           fi
           # The committed file is the body verbatim: no `## [X.Y.Z] - DATE`
           # heading (the release title carries version and codename).

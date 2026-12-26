@@ -55,7 +55,9 @@ the release set (the `ios-build` job only compile-checks it).
   malformed file fails the job), and creates the release with all artifacts
   and one combined `SHA256SUMS`.
 - **`workflow_dispatch`** — identical builds **and the same release-job checks**
-  (the supply-chain gate and the authored release-notes validation), but
+  (the supply-chain gate and the authored release-notes validation, the latter
+  whenever the last released version's notes file exists — it is required on
+  a tag push), but
   **no release is created** (only the final `gh release create` step is
   push-gated); artifacts attach to the workflow run (default 90-day retention).
   This is how the *whole* pipeline — builds **and** the release job — is tested
@@ -165,7 +167,8 @@ never see, so a platform break fails fast before the pushed dry run), and the
 crates.io credential check. **As its final step it pushes `master` and kicks the
 release workflow** (`gh workflow run release.yml`) — a `workflow_dispatch` dry
 run that builds every platform AND runs the release job's checks (the
-supply-chain gate and the authored release-notes validation) exactly like a tag
+supply-chain gate and the authored release-notes validation when the current
+version's notes file exists) exactly like a tag
 does, but creates **no** GitHub release, so the *whole* pipeline is proven on
 GitHub before you ever tag (watch it with `gh run watch`). That push is why
 `master` must be clean and up to date before you start.

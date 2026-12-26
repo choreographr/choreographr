@@ -105,6 +105,8 @@ pub fn fetch_modelsdev(
 /// rejection) is identical to [`fetch_modelsdev`]; parameterising the URL is
 /// what lets tests exercise a conditional GET — `If-None-Match`, `304 Not
 /// Modified`, `ETag` — against a loopback mock instead of the live endpoint.
+/// This is an integration-test seam, not part of the crate's stable API
+/// surface (`#[doc(hidden)]`; production callers use [`fetch_modelsdev`]).
 ///
 /// * `url` — the absolute snapshot endpoint to request.
 /// * `current_etag` — the cached etag, sent as `If-None-Match` (skipped when
@@ -120,6 +122,7 @@ pub fn fetch_modelsdev(
 /// normal outcome, not an error: it resolves to
 /// [`RefreshOutcome::NotModified`], while a 200 resolves to
 /// [`RefreshOutcome::Fetched`].
+#[doc(hidden)]
 pub fn fetch_modelsdev_from(
     url: &str,
     current_etag: Option<&str>,

@@ -51,7 +51,7 @@ pub fn resolve_private_key(method: &UnlockMethod, addr: &str) -> Result<Vec<u8>,
     match method {
         UnlockMethod::Raw => {
             info!(addr, "resolving stored unlock key for addr");
-            stored_or_adopted_unlock_key(addr)?
+            resolve_unlock_key(addr)?
                 .map(|k| k.to_vec())
                 .ok_or_else(|| ClientError::NoUnlockKey(addr.to_string()))
         }
@@ -126,7 +126,7 @@ fn stored_unlock_key(addr: &str) -> Option<[u8; 32]> {
 /// a key the daemon never accepted — exactly how a bogus entry lands under a
 /// fresh address (a moved socket path). `Ok(None)` when neither source has
 /// a usable key (daemon stays locked; all session operations still work).
-fn stored_or_adopted_unlock_key(addr: &str) -> Result<Option<[u8; 32]>, ClientError> {
+fn resolve_unlock_key(addr: &str) -> Result<Option<[u8; 32]>, ClientError> {
     if let Some(key) = stored_unlock_key(addr) {
         return Ok(Some(key));
     }
@@ -165,7 +165,7 @@ fn stored_or_adopted_unlock_key(addr: &str) -> Result<Option<[u8; 32]>, ClientEr
 /// starts locked but all session operations (create, browse, delete) work
 /// without unlocking.  Only inference (`RunInput`) requires credentials.
 pub fn try_auto_unlock_key(addr: &str) -> Option<Vec<u8>> {
-    match stored_or_adopted_unlock_key(addr) {
+    match resolve_unlock_key(addr) {
         Ok(Some(key)) => Some(key.to_vec()),
         Ok(None) => {
             debug!(
@@ -179,6 +179,45 @@ pub fn try_auto_unlock_key(addr: &str) -> Option<Vec<u8>> {
             None
         }
     }
+}
+
+/// A resolved connect-time auto-unlock: the `Unlock` message to send and the
+/// key it presents.
+///
+/// Frontends MUST hold [`AutoUnlock::key`] pending and persist it with
+/// [`record_unlock_key`] only after the daemon confirms (`Unlocked` /
+/// `Bound`) — a rejected key must never be recorded, and an accepted one
+/// must be, or a legacy `identity.pk` fallback would be re-read on every
+/// connection instead of migrating into `known_servers`.
+#[derive(Debug)]
+pub struct AutoUnlock {
+    /// The raw 32-byte key carried by [`AutoUnlock::message`]; hold it pending
+    /// until the daemon's `Unlocked`/`Bound` reply, then pass it to
+    /// [`record_unlock_key`].
+    pub key: Vec<u8>,
+    /// The `Unlock` message to send as-is.
+    pub message: ClientMessageType,
+}
+
+/// Resolve the key already associated with `addr` and build the connect-time
+/// `Unlock` message for it.
+///
+/// This is the one shared entry point for the connect-time auto-unlock so no
+/// frontend can send the message while forgetting the key it must hold
+/// pending (the confirm-then-record half of the TOFU contract).
+///
+/// Returns `None` when no key resolves (neither a stored `known_servers`
+/// `unlock_key` nor the legacy `identity.pk` file): the daemon stays locked
+/// and session operations still work. The caller must send
+/// [`AutoUnlock::message`] and, on the daemon's confirmation, persist
+/// [`AutoUnlock::key`] with [`record_unlock_key`] — see [`AutoUnlock`].
+#[must_use]
+pub fn prepare_auto_unlock(addr: &str) -> Option<AutoUnlock> {
+    let key = try_auto_unlock_key(addr)?;
+    let message = ClientMessageType::Unlock {
+        private_key: key.clone(),
+    };
+    Some(AutoUnlock { key, message })
 }
 
 /// Persist the per-daemon unlock key for `addr` into the `known_servers`
@@ -624,6 +663,58 @@ mod tests {
             try_auto_unlock_key("daemon-b:9443"),
             Some(legacy_sk.to_vec())
         );
+    }
+
+    /// The shared connect-time helper pairs the resolved key with the `Unlock`
+    /// message that carries it, so a frontend cannot send the message while
+    /// dropping the key it must hold pending for the confirm-then-record step.
+    #[test]
+    fn prepare_auto_unlock_pairs_the_key_and_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard =
+            choreo_keystore::paths::TestConfigGuard::set_root(Some(dir.path().to_path_buf()));
+        std::fs::create_dir_all(dir.path().join("choreographr")).unwrap();
+
+        let (_, legacy_sk) = choreo_keystore::crypto::generate_keypair();
+        std::fs::write(dir.path().join("choreographr/identity.pk"), legacy_sk).unwrap();
+
+        let unlock = prepare_auto_unlock("daemon-a:9443").expect("legacy key resolves");
+        assert_eq!(unlock.key, legacy_sk.to_vec());
+        match unlock.message {
+            ClientMessageType::Unlock { private_key } => {
+                assert_eq!(private_key, legacy_sk.to_vec());
+            }
+            other => panic!("expected Unlock, got {other:?}"),
+        }
+        // The helper itself is READ-ONLY: recording is the caller's half, once
+        // the daemon confirms the presented key.
+        assert_eq!(
+            KnownServers::load()
+                .unwrap()
+                .unlock_key("daemon-a:9443")
+                .unwrap(),
+            None
+        );
+        record_unlock_key("daemon-a:9443", &unlock.key).unwrap();
+        assert_eq!(
+            KnownServers::load()
+                .unwrap()
+                .unlock_key("daemon-a:9443")
+                .unwrap(),
+            Some(legacy_sk)
+        );
+    }
+
+    /// With neither a stored key nor a legacy `identity.pk`, there is nothing
+    /// to auto-unlock with — the daemon stays locked.
+    #[test]
+    fn prepare_auto_unlock_is_none_without_a_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let _guard =
+            choreo_keystore::paths::TestConfigGuard::set_root(Some(dir.path().to_path_buf()));
+        std::fs::create_dir_all(dir.path().join("choreographr")).unwrap();
+
+        assert!(prepare_auto_unlock("daemon-a:9443").is_none());
     }
 
     // ── resolve_private_key tests ──────────────────────────────────
