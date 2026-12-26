@@ -45,6 +45,14 @@
 //! 32-byte X25519 private key for the daemon at `addr`. Unix-socket
 //! connections have no transport key to pin, so their entries exist purely
 //! to carry the unlock key (`pubkey = None`).
+//!
+//! Because that key is keyed by the socket path, a change to the default
+//! socket path would orphan it: the default is
+//! `$XDG_RUNTIME_DIR/choreographr.sock` (else a per-uid temp subdirectory),
+//! while an existing store may carry the key under the legacy default
+//! `temp_dir()/choreographr.sock`. Clients run
+//! [`migrate_legacy_unlock_key_addr`] once at startup, before the
+//! connect-time auto-unlock, to re-address that entry.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -319,6 +327,97 @@ impl KnownServers {
         Ok(true)
     }
 
+    /// Move the per-daemon unlock key recorded against a *previous* default
+    /// socket path to the path the daemon is using now.
+    ///
+    /// `legacy` is the socket path the entry was recorded under; `current` is
+    /// the path in use now. The store is rewritten in one persisted pass:
+    ///
+    /// - no entry at `legacy`, or it carries no `unlock_key` → no-op (`false`);
+    /// - `legacy` has key `K`, `current` has no key → the entry is re-addressed
+    ///   (`addr = current`, `K` verbatim): the legacy entry goes away but its
+    ///   key survives unchanged under the current path;
+    /// - `legacy` has `K` and `current` already holds the same `K` → the legacy
+    ///   entry is a duplicate and is removed (the key remains at `current`);
+    /// - `legacy` has `K` and `current` holds a DIFFERENT key → nothing is
+    ///   touched (removing or overwriting either would destroy key material
+    ///   that may be the live one) and a warning is logged.
+    ///
+    /// An `unlock_key` is never dropped unless an identical copy exists at
+    /// `current`, and `current == legacy` is a no-op (so the caller can pass
+    /// any pair without the "duplicate" branch deleting the only entry).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ClientError::Io`] if the rewritten store cannot be persisted.
+    pub fn migrate_unlock_key_addr(
+        &mut self,
+        current: &str,
+        legacy: &str,
+    ) -> Result<bool, ClientError> {
+        if current == legacy {
+            return Ok(false);
+        }
+        let Some(legacy_idx) = self.entries.iter().position(|e| e.addr == legacy) else {
+            return Ok(false);
+        };
+        let Some(key) = self
+            .entries
+            .get(legacy_idx)
+            .and_then(|e| e.unlock_key.clone())
+        else {
+            return Ok(false);
+        };
+        match self.entries.iter().position(|e| e.addr == current) {
+            None => {
+                if let Some(entry) = self.entries.get_mut(legacy_idx) {
+                    entry.addr = current.to_string();
+                }
+                self.persist()?;
+                info!(
+                    current,
+                    legacy, "re-addressed the per-daemon unlock key to the current socket path"
+                );
+                Ok(true)
+            }
+            Some(idx) => {
+                let current_key = self.entries.get(idx).and_then(|e| e.unlock_key.clone());
+                match current_key {
+                    None => {
+                        if let Some(entry) = self.entries.get_mut(idx) {
+                            entry.unlock_key = Some(key);
+                        }
+                        self.entries.remove(legacy_idx);
+                        self.persist()?;
+                        info!(
+                            current,
+                            legacy, "moved the per-daemon unlock key to the current socket path"
+                        );
+                        Ok(true)
+                    }
+                    Some(existing) if existing == key => {
+                        self.entries.remove(legacy_idx);
+                        self.persist()?;
+                        info!(
+                            current,
+                            legacy, "removed the duplicate legacy unlock-key entry"
+                        );
+                        Ok(true)
+                    }
+                    Some(_) => {
+                        warn!(
+                            current,
+                            legacy,
+                            "known_servers.toml holds different unlock keys for the current socket \
+                             path and the legacy path; leaving both entries untouched"
+                        );
+                        Ok(false)
+                    }
+                }
+            }
+        }
+    }
+
     /// All entries (read-only view — for UIs listing known daemons).
     #[must_use]
     ///
@@ -425,6 +524,58 @@ impl KnownServers {
         debug!(path = %self.path.display(), entries = self.entries.len(), "persisted known servers");
         Ok(())
     }
+}
+
+/// The legacy default Unix-socket path: `choreographr.sock` directly under
+/// the platform temp dir — where a store from the older path layout keeps its
+/// unlock-key entry.
+fn legacy_default_socket_path() -> String {
+    std::env::temp_dir()
+        .join("choreographr.sock")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// One-time on-disk migration of the per-daemon unlock key to the current
+/// default socket path.
+///
+/// The default socket lives under `$XDG_RUNTIME_DIR` (or a per-uid temp
+/// subdirectory), so an unlock key recorded under the legacy default
+/// `temp_dir()/choreographr.sock` is no longer found by the connect-time
+/// auto-unlock (the lookup is keyed by the socket path as `addr`). This moves
+/// that entry to the current path on disk — [`KnownServers::migrate_unlock_key_addr`]
+/// has the exact rules, including that an `unlock_key` is only ever removed
+/// when an identical copy exists under the current path.
+///
+/// Only the *default* path moving is what this migration is about: a socket
+/// path the user chose (`CHOREOGRAPHR_SOCKET_PATH`) or a `--base-dir` instance
+/// has no legacy default to map onto its path, so both are left alone.
+/// Running it again after a migration (or with nothing to migrate) is a no-op.
+///
+/// Returns `Ok(true)` when the store file was rewritten.
+///
+/// # Errors
+///
+/// Returns [`ClientError::Io`] if the store exists but cannot be read or
+/// written.
+pub fn migrate_legacy_unlock_key_addr() -> Result<bool, ClientError> {
+    if std::env::var(choreo_proto::SOCKET_PATH_ENV).is_ok() {
+        debug!(
+            "known-servers unlock-key migration skipped: a socket path is set in the environment"
+        );
+        return Ok(false);
+    }
+    if choreo_shared::paths::base_dir().is_some() {
+        debug!("known-servers unlock-key migration skipped: a base dir is in use");
+        return Ok(false);
+    }
+    let current = choreo_proto::socket_path();
+    let legacy = legacy_default_socket_path();
+    if current == legacy {
+        return Ok(false);
+    }
+    let mut store = KnownServers::load()?;
+    store.migrate_unlock_key_addr(&current, &legacy)
 }
 
 /// Read the store text, hardened against a symlink or a foreign-owned file.
@@ -829,6 +980,254 @@ mod tests {
         assert!(
             store.lookup("host:9443").expect("lookup").is_none(),
             "no pin may be injected through a symlinked store"
+        );
+    }
+
+    // ── migrate_unlock_key_addr ──────────────────────────────────
+
+    /// A legacy socket-path entry is re-addressed to the current path: the
+    /// legacy entry disappears but its key lives on verbatim under the new
+    /// addr, and a second run is a no-op.
+    #[test]
+    fn migrate_readdresses_the_legacy_socket_key_to_the_current_path() {
+        let (_temp, _guard, dir) = use_temp_config_root();
+        let path = dir.join("choreographr").join("known_servers.toml");
+        let legacy = "/tmp/choreographr.sock";
+        let current = "/run/user/1000/choreographr.sock";
+        let key = [7u8; 32];
+        let mut store = KnownServers::load_from(&path).expect("load");
+        store.set_unlock_key(legacy, &key).expect("seed key");
+
+        assert!(
+            store
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("migrate"),
+            "the legacy entry must be re-addressed"
+        );
+        let reloaded = KnownServers::load_from(&path).expect("reload");
+        assert_eq!(
+            reloaded.entries().len(),
+            1,
+            "the legacy entry is gone and no extra entry was created"
+        );
+        assert_eq!(
+            reloaded.unlock_key(current).expect("current key"),
+            Some(key),
+            "the key must survive verbatim under the current socket path"
+        );
+        assert!(
+            reloaded.unlock_key(legacy).expect("legacy key").is_none(),
+            "nothing may remain under the legacy path"
+        );
+
+        let mut again = KnownServers::load_from(&path).expect("reload");
+        assert!(
+            !again
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("second migrate"),
+            "a second run must be a no-op"
+        );
+    }
+
+    /// The same key recorded under both paths is a duplicate: the legacy entry
+    /// is removed and the key stays under the current path.
+    #[test]
+    fn migrate_removes_a_duplicate_legacy_entry() {
+        let (_temp, _guard, dir) = use_temp_config_root();
+        let path = dir.join("choreographr").join("known_servers.toml");
+        let legacy = "/tmp/choreographr.sock";
+        let current = "/run/user/1000/choreographr.sock";
+        let key = [7u8; 32];
+        let mut store = KnownServers::load_from(&path).expect("load");
+        store.set_unlock_key(legacy, &key).expect("seed legacy");
+        store.set_unlock_key(current, &key).expect("seed current");
+
+        assert!(
+            store
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("migrate"),
+            "the duplicate legacy entry must be dropped"
+        );
+        let reloaded = KnownServers::load_from(&path).expect("reload");
+        assert_eq!(
+            reloaded.entries().len(),
+            1,
+            "only the current-path entry remains"
+        );
+        assert_eq!(
+            reloaded.unlock_key(current).expect("current key"),
+            Some(key)
+        );
+    }
+
+    /// Two DIFFERENT keys are never resolved by the migration: either choice
+    /// could destroy the live key, so both entries are left untouched.
+    #[test]
+    fn migrate_keeps_two_different_keys_untouched() {
+        let (_temp, _guard, dir) = use_temp_config_root();
+        let path = dir.join("choreographr").join("known_servers.toml");
+        let legacy = "/tmp/choreographr.sock";
+        let current = "/run/user/1000/choreographr.sock";
+        let legacy_key = [1u8; 32];
+        let current_key = [2u8; 32];
+        let mut store = KnownServers::load_from(&path).expect("load");
+        store
+            .set_unlock_key(legacy, &legacy_key)
+            .expect("seed legacy");
+        store
+            .set_unlock_key(current, &current_key)
+            .expect("seed current");
+
+        assert!(
+            !store
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("migrate"),
+            "differing keys must leave the store unchanged"
+        );
+        let reloaded = KnownServers::load_from(&path).expect("reload");
+        assert_eq!(reloaded.entries().len(), 2, "both entries survive");
+        assert_eq!(
+            reloaded.unlock_key(legacy).expect("legacy key"),
+            Some(legacy_key)
+        );
+        assert_eq!(
+            reloaded.unlock_key(current).expect("current key"),
+            Some(current_key)
+        );
+    }
+
+    /// No legacy entry (or one with no key) → the store is not rewritten.
+    #[test]
+    fn migrate_is_a_noop_without_a_legacy_key() {
+        let (_temp, _guard, dir) = use_temp_config_root();
+        let path = dir.join("choreographr").join("known_servers.toml");
+        let legacy = "/tmp/choreographr.sock";
+        let current = "/run/user/1000/choreographr.sock";
+        let mut store = KnownServers::load_from(&path).expect("load");
+        store.pin("host:9443", &[3u8; 32]).expect("seed tcp pin");
+        let before = std::fs::read(&path).expect("read store");
+
+        assert!(
+            !store
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("migrate"),
+            "nothing to migrate → no-op"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("read store"),
+            before,
+            "a no-op must not rewrite the file"
+        );
+
+        // A legacy entry that carries only a pin (no unlock key) is not a
+        // migration source either.
+        store.pin(legacy, &[4u8; 32]).expect("seed keyless legacy");
+        assert!(
+            !store
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("migrate"),
+            "a keyless legacy entry must not be migrated"
+        );
+    }
+
+    /// A current-path entry that exists without a key (e.g. only a pin) takes
+    /// the legacy entry's key, and the legacy entry goes away.
+    #[test]
+    fn migrate_fills_a_keyless_current_entry_and_drops_the_legacy_one() {
+        let (_temp, _guard, dir) = use_temp_config_root();
+        let path = dir.join("choreographr").join("known_servers.toml");
+        let legacy = "/tmp/choreographr.sock";
+        let current = "/run/user/1000/choreographr.sock";
+        let key = [7u8; 32];
+        let pk = [5u8; 32];
+        let mut store = KnownServers::load_from(&path).expect("load");
+        store.set_unlock_key(legacy, &key).expect("seed legacy");
+        store.pin(current, &pk).expect("seed keyless current");
+
+        assert!(
+            store
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("migrate"),
+            "the key must move onto the current entry"
+        );
+        let reloaded = KnownServers::load_from(&path).expect("reload");
+        assert_eq!(reloaded.entries().len(), 1, "the legacy entry is gone");
+        assert_eq!(
+            reloaded.unlock_key(current).expect("current key"),
+            Some(key)
+        );
+        assert_eq!(
+            reloaded.lookup(current).expect("current pin"),
+            Some(pk),
+            "the existing entry's pin must be preserved"
+        );
+    }
+
+    /// `current == legacy` must never take the "duplicate" branch (it would
+    /// delete the only entry).
+    #[test]
+    fn migrate_is_a_noop_when_current_equals_legacy() {
+        let (_temp, _guard, dir) = use_temp_config_root();
+        let path = dir.join("choreographr").join("known_servers.toml");
+        let sock = "/tmp/choreographr.sock";
+        let key = [7u8; 32];
+        let mut store = KnownServers::load_from(&path).expect("load");
+        store.set_unlock_key(sock, &key).expect("seed");
+
+        assert!(
+            !store.migrate_unlock_key_addr(sock, sock).expect("migrate"),
+            "equal paths are a no-op"
+        );
+        let reloaded = KnownServers::load_from(&path).expect("reload");
+        assert_eq!(
+            reloaded.unlock_key(sock).expect("key"),
+            Some(key),
+            "the key must never be deleted by the equal-path case"
+        );
+    }
+
+    /// TCP entries (pin and/or unlock key) are untouched by the migration.
+    #[test]
+    fn migrate_leaves_tcp_entries_untouched() {
+        let (_temp, _guard, dir) = use_temp_config_root();
+        let path = dir.join("choreographr").join("known_servers.toml");
+        let legacy = "/tmp/choreographr.sock";
+        let current = "/run/user/1000/choreographr.sock";
+        let key = [7u8; 32];
+        let tcp_pin = [6u8; 32];
+        let tcp_key = [8u8; 32];
+        let mut store = KnownServers::load_from(&path).expect("load");
+        store.pin("host:9443", &tcp_pin).expect("pin tcp");
+        store
+            .set_unlock_key("host:9443", &tcp_key)
+            .expect("tcp key");
+        store.set_unlock_key(legacy, &key).expect("seed legacy");
+
+        assert!(
+            store
+                .migrate_unlock_key_addr(current, legacy)
+                .expect("migrate")
+        );
+        let reloaded = KnownServers::load_from(&path).expect("reload");
+        assert_eq!(reloaded.entries().len(), 2, "current entry + tcp entry");
+        assert_eq!(
+            reloaded.lookup("host:9443").expect("tcp pin"),
+            Some(tcp_pin)
+        );
+        assert_eq!(
+            reloaded.unlock_key("host:9443").expect("tcp key"),
+            Some(tcp_key)
+        );
+    }
+
+    #[test]
+    fn legacy_default_socket_path_is_the_temp_dir_sock() {
+        assert_eq!(
+            legacy_default_socket_path(),
+            std::env::temp_dir()
+                .join("choreographr.sock")
+                .to_string_lossy()
+                .into_owned()
         );
     }
 }

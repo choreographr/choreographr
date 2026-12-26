@@ -179,7 +179,8 @@ pub fn establish_keystore<R: std::io::Read, W: std::io::Write>(
 ) -> anyhow::Result<()> {
     // Auto-unlock with the key ALREADY associated with this daemon: the
     // stored known_servers unlock_key (falling back to the legacy raw
-    // identity.pk file, which is copied into the store). There is no
+    // identity.pk file, whose key is presented but recorded only once the
+    // daemon confirms). There is no
     // passphrase unlock here — identity.pk.enc decryption was removed.
     //
     // Unlock is VERIFY-ONLY: on an unbound daemon it answers
@@ -193,6 +194,16 @@ pub fn establish_keystore<R: std::io::Read, W: std::io::Write>(
     // with `LockedError`, the binding is never overwritten), so this is safe
     // — it only ever creates a binding that did not exist, and pre-send
     // recording cannot clobber a key that does not resolve anyway.
+    // One-time unlock-key migration for the default-socket-path change: the
+    // key is stored under the socket path, so a key recorded under the legacy
+    // default path is re-addressed here before the auto-unlock lookup below.
+    match choreo_client_core::migrate_legacy_unlock_key_addr() {
+        Ok(true) => info!("migrated known_servers unlock key to the current socket path"),
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(%error, "known-servers unlock-key migration failed");
+        }
+    }
     if let Some(private_key) = choreo_client_core::try_auto_unlock_key(addr) {
         info!("unlocking daemon with stored unlock key");
         write_message(

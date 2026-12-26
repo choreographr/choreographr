@@ -325,6 +325,16 @@ pub(crate) fn run() {
     // does not auto-register TCP clients as summary subscribers, so the GUI
     // opts in explicitly at connect — same as the TUI does on the Unix path.
     handle.send(choreo_proto::ClientMessageType::SubscribeSessionsSummary);
+    // One-time unlock-key migration for the default-socket-path change: the
+    // key is stored under the socket path, so a key recorded under the legacy
+    // default path is re-addressed here before the auto-unlock lookup below.
+    match choreo_client_core::migrate_legacy_unlock_key_addr() {
+        Ok(true) => {
+            tracing::info!("migrated known_servers unlock key to the current socket path");
+        }
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "known-servers unlock-key migration failed"),
+    }
     // Connect-time keystore bootstrap. The GUI does not subscribe to the
     // all-activity bus, so it never receives the daemon's authoritative
     // `Keystore` status push; it drives the keystore itself. If a stored/legacy

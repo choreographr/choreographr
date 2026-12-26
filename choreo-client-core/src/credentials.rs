@@ -31,10 +31,10 @@ use crate::shell::UnlockMethod;
 ///
 /// For `UnlockMethod::Raw`, unlock with the key ALREADY associated with this
 /// daemon: the stored `known_servers` `unlock_key`, falling back to the legacy
-/// raw `identity.pk` file — which is then COPIED into `known_servers.toml` so
-/// the store becomes the single source of truth (the legacy file is never
-/// deleted, merely superseded). Errors with [`ClientError::NoUnlockKey`] when
-/// neither source has a key.
+/// raw `identity.pk` file. The legacy fallback is READ-ONLY: the key is
+/// presented to the daemon but not recorded — [`record_unlock_key`] persists
+/// it only after the daemon confirms (`Unlocked`). Errors with
+/// [`ClientError::NoUnlockKey`] when neither source has a key.
 ///
 /// For `UnlockMethod::Key(key)`, the argument IS the unlock key (base64 of
 /// the 32 raw bytes): it is decoded, validated, and returned — WRITE-FREE.
@@ -119,9 +119,12 @@ fn stored_unlock_key(addr: &str) -> Option<[u8; 32]> {
 
 /// Resolve the unlock key ALREADY associated with `addr`: the stored
 /// `known_servers` `unlock_key`, falling back to the legacy raw `identity.pk`
-/// file. A legacy hit is COPIED into the store (best-effort) so that
-/// `known_servers.toml` becomes the single source of truth — the legacy file
-/// is NEVER deleted, merely superseded. `Ok(None)` when neither source has
+/// file. Resolution is READ-ONLY: nothing is written to the store here. The
+/// legacy file's key is only presented to the daemon — [`record_unlock_key`]
+/// persists it (so `known_servers.toml` becomes the single source of truth)
+/// after the daemon confirms (`Unlocked`). Writing it before that would record
+/// a key the daemon never accepted — exactly how a bogus entry lands under a
+/// fresh address (a moved socket path). `Ok(None)` when neither source has
 /// a usable key (daemon stays locked; all session operations still work).
 fn stored_or_adopted_unlock_key(addr: &str) -> Result<Option<[u8; 32]>, ClientError> {
     if let Some(key) = stored_unlock_key(addr) {
@@ -135,18 +138,8 @@ fn stored_or_adopted_unlock_key(addr: &str) -> Result<Option<[u8; 32]>, ClientEr
                 .map_err(|_| ClientError::PrivateKeyInvalid)?;
             info!(
                 addr,
-                "using legacy raw private key; copying into known_servers.toml"
+                "using the legacy raw private key (recorded only once the daemon confirms)"
             );
-            // Best-effort copy: if the store cannot be written the unlock
-            // still proceeds with the legacy key, and the daemon-confirmed
-            // `record_unlock_key` persists it later.
-            if let Err(e) = KnownServers::load().and_then(|mut s| s.set_unlock_key(addr, &key)) {
-                warn!(
-                    addr,
-                    error = %e,
-                    "could not copy legacy unlock key into known_servers; it will be recorded on daemon confirmation"
-                );
-            }
             Ok(Some(key))
         }
         Err(ClientError::PrivateKeyInvalid) => {
@@ -165,8 +158,8 @@ fn stored_or_adopted_unlock_key(addr: &str) -> Result<Option<[u8; 32]>, ClientEr
 ///
 /// Resolution order (per-daemon keystore TOFU design):
 /// 1. The stored `unlock_key` from the `known_servers` entry for `addr`.
-/// 2. LEGACY fallback: the raw `identity.pk` file, COPIED into
-///    `known_servers.toml` on first use (the legacy file is never deleted).
+/// 2. LEGACY fallback: the raw `identity.pk` file. It is read-only here — the
+///    key is recorded only on the daemon's `Unlocked` confirmation.
 ///
 /// Returns `None` if no key can be resolved, which is fine — the daemon
 /// starts locked but all session operations (create, browse, delete) work
@@ -583,10 +576,13 @@ mod tests {
 
         assert_eq!(try_auto_unlock_key("local.sock"), Some(sk.to_vec()));
 
-        // The legacy raw key is COPIED into known_servers.toml on first use
-        // (the store becomes the single source of truth; the file stays).
+        // Resolution is READ-ONLY: the legacy key is presented to the daemon
+        // but not written to known_servers.toml — only the daemon-confirmed
+        // `record_unlock_key` persists it (a pre-confirmation write would
+        // record a key the daemon may reject, e.g. under a moved socket path).
         let store = KnownServers::load().unwrap();
-        assert_eq!(store.unlock_key("local.sock").unwrap(), Some(sk));
+        assert_eq!(store.unlock_key("local.sock").unwrap(), None);
+        assert_eq!(store.entries(), &[] as &[crate::KnownServerEntry]);
         assert!(dir.path().join("choreographr/identity.pk").exists());
     }
 

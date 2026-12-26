@@ -76,7 +76,9 @@ pub use diff::{DiffHunk, DiffLine, DiffLineKind, FileDiff};
 pub use dispatch::{SessionStateData, ToolCallEvent, TurnEventHandler, dispatch_daemon_message};
 pub use error::{ClientError, broken_pipe};
 pub use history::SessionView;
-pub use known_servers::{KnownServerEntry, KnownServers, known_servers_path};
+pub use known_servers::{
+    KnownServerEntry, KnownServers, known_servers_path, migrate_legacy_unlock_key_addr,
+};
 pub use oauth::{
     LoginEvent, LoginOptions, LoginSession, McpLoginInfo, McpLoginOptions, OAuthLoginError,
     start_login, start_mcp_login,

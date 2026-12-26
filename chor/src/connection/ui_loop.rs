@@ -463,6 +463,23 @@ pub(crate) fn run_app(mode: ConnectionMode, attach: Option<u64>) -> io::Result<(
         tracing::debug!("no --attach given; opening the default startup session");
     }
 
+    // ── One-time unlock-key migration for the default-socket-path change ──
+    //
+    // The per-daemon unlock key is stored under the socket path (`addr`). The
+    // default path is `$XDG_RUNTIME_DIR/choreographr.sock` (else a per-uid
+    // temp subdirectory), so a store written under the legacy default
+    // (`temp_dir()/choreographr.sock`) keeps the key under a path the lookup
+    // no longer asks for. Re-address it on disk before the auto-unlock below.
+    // A failure must not block the TUI — the daemon simply stays locked, as
+    // it would without a key.
+    match choreo_client_core::migrate_legacy_unlock_key_addr() {
+        Ok(true) => {
+            tracing::info!("[chor] migrated known_servers unlock key to the current socket path");
+        }
+        Ok(false) => {}
+        Err(e) => tracing::warn!(%e, "[chor] known-servers unlock-key migration failed"),
+    }
+
     // ── Auto-unlock the daemon on connect ──────────────────────────
     //
     // Resolve the per-daemon unlock key (stored key, else the legacy local
