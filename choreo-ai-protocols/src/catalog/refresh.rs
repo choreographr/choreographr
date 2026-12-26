@@ -76,7 +76,8 @@ pub enum RefreshError {
     BodyTooLarge,
 }
 
-/// Fetch the models.dev snapshot with a conditional GET.
+/// Fetch the models.dev snapshot from [`MODELSDEV_URL`] with a conditional
+/// GET.
 ///
 /// * `current_etag` — the cached etag, sent as `If-None-Match` (skipped when
 ///   `None`, and always skipped when `force` is set).
@@ -95,6 +96,35 @@ pub fn fetch_modelsdev(
     current_etag: Option<&str>,
     force: bool,
 ) -> Result<RefreshOutcome, RefreshError> {
+    fetch_modelsdev_from(MODELSDEV_URL, current_etag, force)
+}
+
+/// Fetch a models.dev-shaped snapshot from `url` with a conditional GET.
+///
+/// The wire behaviour (request headers, status handling, body cap, empty-body
+/// rejection) is identical to [`fetch_modelsdev`]; parameterising the URL is
+/// what lets tests exercise a conditional GET — `If-None-Match`, `304 Not
+/// Modified`, `ETag` — against a loopback mock instead of the live endpoint.
+///
+/// * `url` — the absolute snapshot endpoint to request.
+/// * `current_etag` — the cached etag, sent as `If-None-Match` (skipped when
+///   `None`, and always skipped when `force` is set).
+/// * `force` — send `Cache-Control: no-cache` and bypass the etag so the
+///   server returns a fresh 200 even if nothing changed.
+///
+/// # Errors
+///
+/// Returns [`RefreshError`] on network failure, non-200/304 status, or body
+/// parsing failures, and [`RefreshError::InvalidUtf8`] /
+/// [`RefreshError::BodyTooLarge`] when the body is not usable. A 304 is a
+/// normal outcome, not an error: it resolves to
+/// [`RefreshOutcome::NotModified`], while a 200 resolves to
+/// [`RefreshOutcome::Fetched`].
+pub fn fetch_modelsdev_from(
+    url: &str,
+    current_etag: Option<&str>,
+    force: bool,
+) -> Result<RefreshOutcome, RefreshError> {
     // Status-match enum used below; hoisted per clippy::items_after_statements.
     use ureq::http::StatusCode;
 
@@ -107,7 +137,7 @@ pub fn fetch_modelsdev(
             .build(),
     );
 
-    let mut request = agent.get(MODELSDEV_URL);
+    let mut request = agent.get(url);
     if force {
         // `--force`: tell any intermediate cache to revalidate too, and do
         // not send If-None-Match so the origin must produce a fresh body.

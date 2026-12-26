@@ -22,6 +22,12 @@
 //! that rejects a specific request shape, say) uses
 //! [`MockProvider::start_responding`] instead of a script, so one mock covers
 //! both the permissive and the refusing case.
+//!
+//! Replies come in two shapes. The tuple [`MockResponse`] is a status, content
+//! type and body; [`MockReply`] additionally carries arbitrary response headers
+//! and a proper status reason phrase, so a conditional-GET test can script an
+//! `ETag` on a 200 and a `304 Not Modified` with an empty body. Both shapes
+//! drive the same serve loop.
 
 // Test-only mock-provider infrastructure, compiled solely under the
 // `test-utils` feature (see the module docs above). Clippy's test allowances
@@ -73,19 +79,62 @@ impl CapturedRequest {
 /// One HTTP response: `(status, content type, body)`.
 pub type MockResponse = (u16, &'static str, String);
 
+/// One HTTP response with arbitrary headers and a status-matched reason phrase.
+///
+/// A [`MockResponse`] tuple is the common case; this type exists for wire
+/// shapes a tuple cannot express — a conditional-GET reply carrying an
+/// `ETag` on a 200 and a `304 Not Modified` with `Content-Length: 0`.
+#[derive(Debug, Clone)]
+pub struct MockReply {
+    status: u16,
+    content_type: &'static str,
+    body: String,
+    headers: Vec<(String, String)>,
+}
+
+impl MockReply {
+    /// Create a reply with the given status, content type and body.
+    #[must_use]
+    pub fn new(status: u16, content_type: &'static str, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            content_type,
+            body: body.into(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// Attach an extra response header (`name: value`) to the reply.
+    #[must_use]
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+impl From<MockResponse> for MockReply {
+    fn from((status, content_type, body): MockResponse) -> Self {
+        Self::new(status, content_type, body)
+    }
+}
+
 /// A per-request responder: given the request just recorded, the response to
 /// send. Lets a mock model a backend that answers by *what it was asked* (a
 /// 400 for a request shape it refuses, a different turn per conversation
 /// state) instead of by a fixed order.
 pub type MockResponder = dyn Fn(&CapturedRequest) -> MockResponse + Send + Sync;
 
+/// A header-capable per-request responder (the [`MockReply`] counterpart of
+/// [`MockResponder`]).
+pub type MockReplyResponder = dyn Fn(&CapturedRequest) -> MockReply + Send + Sync;
+
 /// What the serve thread replies with.
 enum Script {
     /// Serve these responses in order; the last one repeats for any excess
     /// request.
-    Sequence(Arc<Mutex<VecDeque<MockResponse>>>),
+    Sequence(Arc<Mutex<VecDeque<MockReply>>>),
     /// Decide every response from its own request.
-    PerRequest(Arc<MockResponder>),
+    PerRequest(Arc<MockReplyResponder>),
 }
 
 /// A tiny scripted HTTP provider: serves one canned response per request, in
@@ -124,6 +173,20 @@ impl MockProvider {
         Self::start_scripted(move |_| responses)
     }
 
+    /// Like [`MockProvider::start`], with header-capable replies served in
+    /// order; the last entry repeats for any excess requests.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the TCP listener cannot be bound or configured; the mock
+    /// provider has no non-panicking fallback.
+    #[must_use]
+    pub fn start_replies(responses: Vec<MockReply>) -> Self {
+        let (listener, addr) = bind_mock_listener();
+        let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
+        Self::start_with(listener, addr, Script::Sequence(responses))
+    }
+
     /// Like [`MockProvider::start`], but the script is built AFTER the bind
     /// and receives the bound base root (`http://<addr>`) so a response body
     /// can embed a URL pointing back at this very server (the z.ai adapter
@@ -141,7 +204,11 @@ impl MockProvider {
         // THEN build them — the serve thread is spawned below, so the script
         // is complete before any traffic arrives.
         let (listener, addr) = bind_mock_listener();
-        let responses = Arc::new(Mutex::new(VecDeque::from(make(&format!("http://{addr}")))));
+        let responses = Arc::new(Mutex::new(VecDeque::from_iter(
+            make(&format!("http://{addr}"))
+                .into_iter()
+                .map(MockReply::from),
+        )));
         Self::start_with(listener, addr, Script::Sequence(responses))
     }
 
@@ -162,6 +229,24 @@ impl MockProvider {
     pub fn start_responding<F>(respond: F) -> Self
     where
         F: Fn(&CapturedRequest) -> MockResponse + Send + Sync + 'static,
+    {
+        let (listener, addr) = bind_mock_listener();
+        let responder = move |request: &CapturedRequest| MockReply::from(respond(request));
+        Self::start_with(listener, addr, Script::PerRequest(Arc::new(responder)))
+    }
+
+    /// Serve whatever `respond` decides for each request, with header-capable
+    /// replies (the [`MockReply`] counterpart of
+    /// [`MockProvider::start_responding`]).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the TCP listener cannot be bound or configured; the mock
+    /// provider has no non-panicking fallback.
+    #[must_use]
+    pub fn start_responding_replies<F>(respond: F) -> Self
+    where
+        F: Fn(&CapturedRequest) -> MockReply + Send + Sync + 'static,
     {
         let (listener, addr) = bind_mock_listener();
         Self::start_with(listener, addr, Script::PerRequest(Arc::new(respond)))
@@ -282,7 +367,7 @@ impl MockProvider {
                 // only for the pop/peek — holding it across the blocking reads
                 // above would let an in-flight request stall `requests()` from
                 // the test thread.
-                let (status, content_type, response_body) = match &*script_thread {
+                let reply = match &*script_thread {
                     Script::Sequence(responses) => {
                         let mut responses = responses
                             .lock()
@@ -306,11 +391,38 @@ impl MockProvider {
                         respond(&request)
                     }
                 };
-                let reason = if status == 200 { "OK" } else { "Error" };
-                let head = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                let MockReply {
+                    status,
+                    content_type,
+                    body: response_body,
+                    headers,
+                } = reply;
+                // A 304 carries no body by definition; force the length to 0
+                // even if the script supplied one so the wire frame matches
+                // the status.
+                let response_body = if status == 304 {
+                    String::new()
+                } else {
+                    response_body
+                };
+                // `304 Not Modified` must be parseable as such by the client,
+                // which matches on the canonical reason phrase.
+                let reason = match status {
+                    200 => "OK",
+                    304 => "Not Modified",
+                    _ => "Error",
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n",
                     response_body.len()
                 );
+                for (name, value) in &headers {
+                    head.push_str(name);
+                    head.push_str(": ");
+                    head.push_str(value);
+                    head.push_str("\r\n");
+                }
+                head.push_str("\r\n");
                 stream.write_all(head.as_bytes()).unwrap_or_default();
                 stream
                     .write_all(response_body.as_bytes())
