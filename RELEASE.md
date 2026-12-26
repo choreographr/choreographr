@@ -287,8 +287,8 @@ The individual steps remain available as `just preflight`,
    sees no conversation history, so the prompt carries the whole task.
 
    ```
-   Generate the release notes for v0.2.4 and write them to
-   docs/releases/v0.2.4.md.
+   Generate the release notes for v0.2.5 and write them to
+   docs/releases/v0.2.5.md.
 
    Range: v0.2.3..HEAD (previous tag v0.2.3). Read the commit subjects and
    bodies with `git log v0.2.3..HEAD`, and the diff where a message is
@@ -301,7 +301,7 @@ The individual steps remain available as `just preflight`,
    Removed / Security); one-line bullets stating the user-visible outcome;
    collapse related commits into one bullet; drop internal-only work; trace
    every bullet to a commit in the range. End with
-   **Full Changelog**: https://github.com/choreographr/choreographr/compare/v0.2.3...v0.2.4
+   **Full Changelog**: https://github.com/choreographr/choreographr/compare/v0.2.3...v0.2.5
    ```
 
    The file is the body **verbatim**: no `## [X.Y.Z] - DATE` heading (the
