@@ -3,7 +3,7 @@
 //! [`main`] is the binary's entry point — it parses the command line, installs
 //! logging, opens the daemon state, and then either runs the server (the
 //! default, no-subcommand case) or dispatches one of the offline utility
-//! subcommands (`acl-add`, `pubkey`, `migrate`, `mcp`). The serve flags
+//! subcommands (`acl-add`, `pubkey`, `migrate`, `mcp`, `db`). The serve flags
 //! (base-dir, listeners, log destination, auto-exit) live on the parent command
 //! so `choreographr --tcp-addr …` keeps working without a subcommand.
 //!
@@ -12,10 +12,12 @@
 //! a shell script can consume stdout directly.
 //!
 //! The utility implementations live in sibling modules by concern — `acl` for
-//! `acl-add`, `mcp` for the `mcp` group, and `util` for `pubkey` and
-//! `migrate` — so this module stays the argument surface and the serve path.
+//! `acl-add`, `db` for the `db` group, `mcp` for the `mcp` group, and `util`
+//! for `pubkey` and `migrate` — so this module stays the argument surface and
+//! the serve path.
 
 mod acl;
+mod db;
 mod mcp;
 mod util;
 
@@ -56,6 +58,13 @@ struct Cli {
     /// (no subcommand), and the utility subcommands alike.
     #[arg(long = "base-dir", value_name = "PATH", global = true)]
     base_dir: Option<PathBuf>,
+
+    /// Cap on the daemon's in-memory database page cache (redb). Accepts a byte
+    /// size such as "64MiB" or "512kB" (IEC and SI suffixes); 0 disables the
+    /// userspace cache. Default 64 MiB; `CHOREOGRAPHR_DB_CACHE_SIZE` is used when
+    /// the flag is absent.
+    #[arg(long = "db-cache-size", value_name = "SIZE", global = true, value_parser = parse_cache_size)]
+    db_cache_size: Option<usize>,
 
     /// Enable Prometheus metrics HTTP server on this socket address
     /// (e.g. 127.0.0.1:9464).  When absent no metrics server is started.
@@ -134,6 +143,52 @@ enum Command {
         #[command(subcommand)]
         command: McpCliCommand,
     },
+    /// Inspect or compact the database file offline (the daemon must be stopped).
+    Db {
+        #[command(subcommand)]
+        command: DbCliCommand,
+    },
+}
+
+/// The `db` subcommand group: offline maintenance on the redb store.
+#[derive(clap::Subcommand)]
+pub(super) enum DbCliCommand {
+    /// Compact the database file, reclaiming free space (the daemon must be stopped).
+    Compact {
+        /// Which compaction mode to use.
+        #[arg(long, value_enum, default_value_t = CompactionModeArg::Balanced)]
+        mode: CompactionModeArg,
+    },
+    /// Report the database's size and per-table row and byte statistics (the daemon must be stopped).
+    Stats,
+}
+
+/// The `--mode` choice of `db compact`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub(super) enum CompactionModeArg {
+    /// Move pages and truncate the free tail; keeps page contents.
+    Balanced,
+    /// Also pack entries into fewer pages (worth it for many small rows).
+    Maximum,
+}
+
+impl CompactionModeArg {
+    /// The lowercase name used in the compact report and in logs.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::Maximum => "maximum",
+        }
+    }
+}
+
+impl From<CompactionModeArg> for redb::CompactionMode {
+    fn from(mode: CompactionModeArg) -> Self {
+        match mode {
+            CompactionModeArg::Balanced => redb::CompactionMode::Balanced,
+            CompactionModeArg::Maximum => redb::CompactionMode::Maximum,
+        }
+    }
 }
 
 /// The `mcp` subcommand group.
@@ -213,6 +268,64 @@ fn parse_max_turns_env(val: &str) -> anyhow::Result<u32> {
         .map_err(|e| anyhow::anyhow!("CHOREOGRAPHR_MAX_TURNS={val:?} is not a valid u32: {e}"))
 }
 
+/// Parse a `--db-cache-size` value: a byte size such as `64MiB` or `512kB`.
+///
+/// The shared quantity parser owns the grammar (bare bytes, decimal SI and IEC
+/// binary suffixes, case-insensitive, optional space), so the flag accepts the
+/// same forms as every other byte setting in the workspace; only the `usize`
+/// conversion is ours.
+///
+/// # Errors
+///
+/// Returns the text clap shows when the value is not a byte size or exceeds
+/// `usize` on this platform, naming the forms that are accepted.
+fn parse_cache_size(s: &str) -> Result<usize, String> {
+    const ACCEPTED: &str = "expected a byte size such as \"64MiB\" or \"512kB\"; \
+                          IEC (KiB/MiB/GiB) and SI (kB/MB/GB) suffixes are accepted, 0 disables the cache";
+    let bytes = choreo_shared::quantity::parse_bytes(s)
+        .map_err(|e| format!("invalid database cache size {s:?}: {e}; {ACCEPTED}"))?;
+    usize::try_from(bytes)
+        .map_err(|_| format!("database cache size {s:?} is too large for this platform"))
+}
+
+/// Parse the `CHOREOGRAPHR_DB_CACHE_SIZE` value with the same grammar as the
+/// flag. Kept pure so the env handling is unit-testable without touching
+/// process-global state.
+///
+/// # Errors
+///
+/// Returns Err naming the variable and the parse error when the value is not a
+/// byte size or does not fit `usize`.
+fn parse_db_cache_size_env(val: &str) -> anyhow::Result<usize> {
+    let bytes = choreo_shared::quantity::parse_bytes(val).map_err(|e| {
+        anyhow::anyhow!("CHOREOGRAPHR_DB_CACHE_SIZE={val:?} is not a valid byte size: {e}")
+    })?;
+    usize::try_from(bytes).map_err(|_| {
+        anyhow::anyhow!("CHOREOGRAPHR_DB_CACHE_SIZE={val:?} is too large for this platform")
+    })
+}
+
+/// Resolve the database page-cache budget: `--db-cache-size` → environment →
+/// default.
+///
+/// The flag wins over the environment (a command-line override beats an
+/// inherited setting); `env` is the raw `CHOREOGRAPHR_DB_CACHE_SIZE` value when
+/// set; with neither, the daemon's [`crate::db::DEFAULT_DB_CACHE_SIZE`] applies.
+///
+/// # Errors
+///
+/// Returns Err when an environment value is present but not a valid byte size —
+/// a configured cap that silently fell back to the default would hide a typo.
+fn resolve_db_cache_size(flag: Option<usize>, env: Option<&str>) -> anyhow::Result<usize> {
+    if let Some(bytes) = flag {
+        return Ok(bytes);
+    }
+    if let Some(raw) = env {
+        return parse_db_cache_size_env(raw);
+    }
+    Ok(crate::db::DEFAULT_DB_CACHE_SIZE)
+}
+
 /// Daemon entry point: parse CLI args, initialize logging, and run the
 /// daemon.
 ///
@@ -249,8 +362,17 @@ pub fn main() -> anyhow::Result<()> {
         extra_directives: &[],
     });
 
+    // Resolve the redb page-cache budget before any dispatch so the serve path
+    // and the offline `db` group open the store with the same cap. A bad
+    // environment value is an error here, not a silent fallback.
+    let db_cache_size = resolve_db_cache_size(
+        cli.db_cache_size,
+        std::env::var("CHOREOGRAPHR_DB_CACHE_SIZE").ok().as_deref(),
+    )
+    .context("failed to resolve the database page-cache budget")?;
+
     // Utility subcommands exit early — they are one-shot file operations and
-    // never touch the DB, providers, or listeners below.
+    // never touch the providers or listeners below.
     match &cli.command {
         Some(Command::AclAdd { pubkey }) => {
             let path = choreo_keystore::paths::authorized_clients_path()
@@ -274,6 +396,7 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::Mcp { command }) => {
             return mcp::run_mcp_cli(command);
         }
+        Some(Command::Db { command }) => return db::run_db_cli(command, db_cache_size),
         None => {}
     }
 
@@ -330,6 +453,7 @@ pub fn main() -> anyhow::Result<()> {
     let max_turns =
         resolve_max_turns(&daemon_config).context("failed to resolve tool-loop iteration limit")?;
     info!(max_turns, "tool loop iteration limit");
+    info!(db_cache_size, "database page cache cap");
     // The release name (choreo-shared/release-name.txt) is part of the startup
     // banner alongside the crate version, so logs identify the exact series.
     info!(
@@ -339,7 +463,7 @@ pub fn main() -> anyhow::Result<()> {
 
     let state = DaemonState::open(crate::daemon::OpenOptions {
         db_path: crate::db::db_path().context("failed to resolve database path")?,
-        db_cache_size: crate::db::DEFAULT_DB_CACHE_SIZE,
+        db_cache_size,
         accounts_path: crate::accounts::accounts_config_path()
             .context("failed to resolve accounts config path")?,
         catalog_paths: crate::catalog::CatalogPaths::from_dirs(),
@@ -387,6 +511,86 @@ pub fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_parses_db_cache_size_with_iec_and_si_suffixes() {
+        let cli = Cli::try_parse_from(["choreographr", "--db-cache-size", "64MiB"]).unwrap();
+        assert_eq!(cli.db_cache_size, Some(67_108_864));
+
+        let cli = Cli::try_parse_from(["choreographr", "--db-cache-size", "512kB"]).unwrap();
+        assert_eq!(cli.db_cache_size, Some(512_000));
+
+        // The flag is global, so it also reaches `choreographr db stats`.
+        let cli =
+            Cli::try_parse_from(["choreographr", "db", "stats", "--db-cache-size", "0"]).unwrap();
+        assert_eq!(cli.db_cache_size, Some(0));
+    }
+
+    #[test]
+    fn cli_rejects_an_unparseable_db_cache_size() {
+        assert!(Cli::try_parse_from(["choreographr", "--db-cache-size", "lots"]).is_err());
+    }
+
+    #[test]
+    fn cli_parses_db_compact_and_stats() {
+        let cli = Cli::try_parse_from(["choreographr", "db", "compact"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Db {
+                command: DbCliCommand::Compact {
+                    mode: CompactionModeArg::Balanced
+                }
+            })
+        ));
+
+        let cli =
+            Cli::try_parse_from(["choreographr", "db", "compact", "--mode", "maximum"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Db {
+                command: DbCliCommand::Compact {
+                    mode: CompactionModeArg::Maximum
+                }
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["choreographr", "db", "stats"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Db {
+                command: DbCliCommand::Stats
+            })
+        ));
+    }
+
+    #[test]
+    fn resolve_db_cache_size_prefers_the_flag_over_the_env() {
+        let resolved = resolve_db_cache_size(Some(1024), Some("1GiB")).unwrap();
+        assert_eq!(resolved, 1024);
+    }
+
+    #[test]
+    fn resolve_db_cache_size_uses_the_env_when_the_flag_is_absent() {
+        let resolved = resolve_db_cache_size(None, Some("1GiB")).unwrap();
+        assert_eq!(resolved, 1_073_741_824);
+    }
+
+    #[test]
+    fn resolve_db_cache_size_rejects_an_invalid_env_value() {
+        let err = resolve_db_cache_size(None, Some("many")).unwrap_err();
+        assert!(
+            err.to_string().contains("CHOREOGRAPHR_DB_CACHE_SIZE"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_db_cache_size_falls_back_to_the_default() {
+        assert_eq!(
+            resolve_db_cache_size(None, None).unwrap(),
+            crate::db::DEFAULT_DB_CACHE_SIZE
+        );
+    }
 
     #[test]
     fn parse_max_turns_env_accepts_positive() {
