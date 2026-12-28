@@ -17,11 +17,12 @@
 //! [`ToolExecError`] when no Substrate credential is present. The read tools
 //! need no credential and ignore it.
 
-use super::{Tool, ToolExecError, human_size, truncate_tool_output};
+use super::{Tool, ToolExecError, truncate_tool_output};
 use choreo_content::chain::ChainAccount;
 use choreo_content::encode::{ContentInput, bytes_to_hex, hex_to_bytes};
 use choreo_content::indexer::QueryKey;
 use choreo_keystore::ServiceCredential;
+use choreo_shared::quantity::format_bytes;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -643,7 +644,7 @@ impl super::Tool for CoordImage {
             img.cid,
             prep.width,
             prep.height,
-            human_size(byte_len as u64),
+            format_bytes(byte_len as u64, None),
         ));
         tracing::info!(
             item_id = %args.item_id,

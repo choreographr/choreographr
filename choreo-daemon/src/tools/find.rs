@@ -1,9 +1,10 @@
 use super::{
     MAX_TOOL_OUTPUT_BYTES, Tool, ToolExecError, context::ToolContext, finish_tool_output,
-    human_size, sanitize_name, symlink_target_label, truncation_marker,
+    sanitize_name, symlink_target_label, truncation_marker,
 };
 use choreo_keystore::ServiceCredential;
 use choreo_sanitize::TRUNCATION_SUFFIX;
+use choreo_shared::quantity::format_bytes;
 use crossbeam_channel;
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -215,7 +216,7 @@ fn run_find_walk(
                 // the entry is a directory, matching common ls/find conventions.
                 WalkEntryKind::Dir => format!("{rel}/"),
                 WalkEntryKind::File => match entry.size() {
-                    Some(size) => format!("{rel}  {}", human_size(size)),
+                    Some(size) => format!("{rel}  {}", format_bytes(size, None)),
                     None => rel,
                 },
                 // Symlinks (not followed under RECOMMENDED flags) render their

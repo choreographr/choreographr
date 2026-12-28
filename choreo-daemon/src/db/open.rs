@@ -48,26 +48,30 @@ pub(super) enum ExistingOpenError {
     Other(String),
 }
 
-/// Open an existing database file without creating, stamping or migrating it.
+/// Open an existing database file without creating, stamping or migrating it,
+/// returning the opened handle and the metadata read before the open.
 ///
 /// The open policy the offline maintenance commands (`db compact`, `db stats`)
 /// share: a missing file is reported as [`ExistingOpenError::NotFound`] rather
 /// than created, a database already held open (the running daemon's exclusive
 /// lock) is reported as [`ExistingOpenError::AlreadyOpen`], and everything else
-/// is an opaque error.
+/// is an opaque error. The file's mode is tightened to owner-only like every
+/// other open path, so an install that predates the hardening is fixed even by
+/// a maintenance command.
 pub(super) fn open_existing_db(
     path: &Path,
     cache_bytes: usize,
-) -> Result<redb::Database, ExistingOpenError> {
+) -> Result<(redb::Database, fs::Metadata), ExistingOpenError> {
     // Check the file first so a missing store is never handed to redb (whose
     // open error would otherwise be the only evidence) and stays distinguishable
-    // from a genuine open failure.
-    match fs::metadata(path) {
-        Ok(_) => {}
+    // from a genuine open failure. The metadata is returned so `db stats` can
+    // report the file length without a second `stat`.
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ExistingOpenError::NotFound),
         Err(e) => return Err(ExistingOpenError::Other(e.to_string())),
-    }
-    database_builder(cache_bytes)
+    };
+    let db = database_builder(cache_bytes)
         .open(path)
         .map_err(|e| match e {
             redb::DatabaseError::DatabaseAlreadyOpen => ExistingOpenError::AlreadyOpen,
@@ -77,7 +81,9 @@ pub(super) fn open_existing_db(
                 ExistingOpenError::NotFound
             }
             other => ExistingOpenError::Other(other.to_string()),
-        })
+        })?;
+    make_owner_only(path);
+    Ok((db, metadata))
 }
 
 /// Open (or create) the database file. The file is created when missing or

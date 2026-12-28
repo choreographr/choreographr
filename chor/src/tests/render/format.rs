@@ -38,7 +38,7 @@ fn format_status_retrying_second() {
 #[test]
 fn status_token_readout_small_counts_pass_through() {
     // Below the 1_000 compact threshold the shared count formatter renders
-    // verbatim, so small sessions read exactly like the raw counts used to.
+    // verbatim, so small sessions show their exact token counts.
     let usage = TokenUsage {
         input_tokens: 847,
         output_tokens: 23,

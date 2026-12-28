@@ -23,10 +23,11 @@
 //!
 //! v1 accepts local file paths only. URLs / clipboard paste are future work.
 
-use super::{ToolExecError, human_size, truncate_tool_output};
+use super::{ToolExecError, truncate_tool_output};
 use crate::image_prep::{self, CropRegion};
 use choreo_keystore::ServiceCredential;
 use choreo_proto::ImageReference;
+use choreo_shared::quantity::format_bytes;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -226,7 +227,7 @@ impl super::Tool for ReadImage {
             prep.width,
             prep.height,
             prep.mime_type,
-            human_size(byte_len as u64),
+            format_bytes(byte_len as u64, None),
         ));
         info!(
             path = %resolved.display(),

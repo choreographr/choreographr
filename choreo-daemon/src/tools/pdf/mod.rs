@@ -36,6 +36,7 @@ pub use markdown::{PdfToMarkdownArgs, execute_pdf_to_markdown};
 mod test_fixtures;
 
 use crate::tools::{ToolExecError, resolve_path, sanitize_name};
+use choreo_shared::quantity::format_bytes;
 use std::io::Read;
 use std::path::Path;
 use tracing::warn;
@@ -152,7 +153,7 @@ fn read_validated_pdf(path: &str, working_dir: Option<&Path>) -> Result<Vec<u8>,
         return Err(ToolExecError(format!(
             "PDF '{}' is {} — exceeds the {} MiB size cap",
             resolved.display(),
-            super::human_size(meta.len()),
+            format_bytes(meta.len(), None),
             MAX_PDF_BYTES / (1024 * 1024),
         )));
     }
@@ -175,7 +176,7 @@ fn read_validated_pdf(path: &str, working_dir: Option<&Path>) -> Result<Vec<u8>,
         return Err(ToolExecError(format!(
             "PDF '{}' is {} — exceeds the {} MiB size cap",
             resolved.display(),
-            super::human_size(bytes.len() as u64),
+            format_bytes(bytes.len() as u64, None),
             MAX_PDF_BYTES / (1024 * 1024),
         )));
     }
@@ -282,7 +283,7 @@ fn enforce_decompress_budget(markdown_len: usize) -> Result<(), ToolExecError> {
         Err(ToolExecError(format!(
             "extracted text is {} — exceeds the {} MiB post-decompress budget; \
              this PDF is likely a decompression bomb. Route to OCR/external processing.",
-            super::human_size(markdown_len as u64),
+            format_bytes(markdown_len as u64, None),
             MAX_PDF_DECOMPRESSED_BYTES / (1024 * 1024),
         )))
     } else {

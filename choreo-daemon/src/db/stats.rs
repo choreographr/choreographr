@@ -14,7 +14,6 @@
 //! per-table figures come from one read transaction over
 //! `ReadTransaction::list_tables()`.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use redb::{ReadableDatabase, ReadableTableMetadata, TableHandle};
@@ -58,12 +57,10 @@ pub struct DbStats {
 impl DbStats {
     /// The allocated size of the store in bytes: allocated pages × page size.
     ///
-    /// Returns 0 on overflow rather than wrapping.
+    /// Saturates at `u64::MAX` on overflow rather than wrapping.
     #[must_use]
     pub fn allocated_bytes(&self) -> u64 {
-        self.allocated_pages
-            .checked_mul(self.page_size)
-            .unwrap_or(0)
+        allocated_size(self.allocated_pages, self.page_size)
     }
 }
 
@@ -98,21 +95,15 @@ pub enum StatsError {
 /// [`StatsError::Open`] for any other open failure, and [`StatsError::Stats`]
 /// if a transaction or table statistic cannot be read.
 pub fn database_stats(path: &Path, cache_bytes: usize) -> Result<DbStats, StatsError> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StatsError::NotFound(path.to_path_buf()));
-        }
-        Err(e) => return Err(StatsError::Open(e.to_string())),
-    };
-
-    let db = open_existing_db(path, cache_bytes).map_err(|e| match e {
+    // `open_existing_db` performs the existence check and hands back the
+    // metadata it already read, so the report needs no second `stat`.
+    let (db, metadata) = open_existing_db(path, cache_bytes).map_err(|e| match e {
         ExistingOpenError::NotFound => StatsError::NotFound(path.to_path_buf()),
         ExistingOpenError::AlreadyOpen => StatsError::AlreadyOpen(path.to_path_buf()),
         ExistingOpenError::Other(msg) => StatsError::Open(msg),
     })?;
 
-    let database_stats = stats_of(&db)?;
+    let database_stats = stats_snapshot(&db).map_err(StatsError::Stats)?;
 
     // One read transaction covers the per-table pass; `list_tables` borrows
     // the transaction, so collect the handles before opening each in turn.
@@ -145,7 +136,7 @@ pub fn database_stats(path: &Path, cache_bytes: usize) -> Result<DbStats, StatsE
     Ok(DbStats {
         path: path.to_path_buf(),
         file_len: metadata.len(),
-        page_size: u64::try_from(database_stats.page_size()).unwrap_or(0),
+        page_size: page_size_bytes(&database_stats),
         allocated_pages: database_stats.allocated_pages(),
         stored_bytes: database_stats.stored_bytes(),
         metadata_bytes: database_stats.metadata_bytes(),
@@ -157,12 +148,29 @@ pub fn database_stats(path: &Path, cache_bytes: usize) -> Result<DbStats, StatsE
 /// Read the database-level statistics from a short write transaction.
 ///
 /// `DatabaseStats::stats()` lives on `WriteTransaction` in redb 5.0.1; the
-/// transaction is dropped (rolled back, empty) immediately after the read.
-fn stats_of(db: &redb::Database) -> Result<redb::DatabaseStats, StatsError> {
-    let txn = db
-        .begin_write()
-        .map_err(|e| StatsError::Stats(e.to_string()))?;
-    let stats = txn.stats().map_err(|e| StatsError::Stats(e.to_string()))?;
+/// transaction is dropped (rolled back, empty) immediately after the read. The
+/// error is a plain string so both offline callers (`db stats` and `db compact`)
+/// share this snapshot without coupling their error enums.
+pub(super) fn stats_snapshot(db: &redb::Database) -> Result<redb::DatabaseStats, String> {
+    let txn = db.begin_write().map_err(|e| e.to_string())?;
+    let stats = txn.stats().map_err(|e| e.to_string())?;
     drop(txn);
     Ok(stats)
+}
+
+/// `redb`'s page size as `u64`, or 0 if it cannot fit (unreachable in practice).
+pub(super) fn page_size_bytes(stats: &redb::DatabaseStats) -> u64 {
+    u64::try_from(stats.page_size()).unwrap_or(0)
+}
+
+/// Allocated bytes for `allocated_pages` pages of `page_size` bytes, saturating
+/// at `u64::MAX` rather than wrapping. Shared by the statistics report and the
+/// compaction before/after figures so the two cannot disagree.
+pub(super) fn allocated_size(allocated_pages: u64, page_size: u64) -> u64 {
+    allocated_pages.saturating_mul(page_size)
+}
+
+/// Allocated bytes from a raw `redb` statistics snapshot.
+pub(super) fn database_allocated_bytes(stats: &redb::DatabaseStats) -> u64 {
+    allocated_size(stats.allocated_pages(), page_size_bytes(stats))
 }

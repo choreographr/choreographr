@@ -15,7 +15,7 @@
 //! without touching a real database.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use choreo_shared::quantity::format_bytes;
@@ -50,7 +50,7 @@ pub(super) fn run_db_cli(command: &DbCliCommand, cache_bytes: usize) -> anyhow::
                 "compacting database offline"
             );
             let outcome = compact_file(&path, (*mode).into(), cache_bytes)
-                .map_err(|e| compact_error(&path, e))?;
+                .map_err(|e| DbFailure::from(e).into_error(&path))?;
             let name = file_label(&path);
             println!("{}", render_compact(&name, *mode, &outcome));
             Ok(())
@@ -61,40 +61,57 @@ pub(super) fn run_db_cli(command: &DbCliCommand, cache_bytes: usize) -> anyhow::
                 cache_bytes,
                 "reading database statistics offline"
             );
-            let stats = database_stats(&path, cache_bytes).map_err(|e| stats_error(&path, e))?;
+            let stats = database_stats(&path, cache_bytes)
+                .map_err(|e| DbFailure::from(e).into_error(&path))?;
             println!("{}", render_stats(&stats));
             Ok(())
         }
     }
 }
 
-/// Turn a [`CompactError`] into the operator-facing error.
-///
-/// `NotFound` and `AlreadyOpen` carry the path themselves and get the exact
-/// messages the command promises; the remaining variants (which carry only the
-/// underlying detail) get the path prepended so the operator knows which file
-/// failed.
-fn compact_error(path: &Path, err: CompactError) -> anyhow::Error {
-    match err {
-        CompactError::NotFound(p) => anyhow::anyhow!("no database at {}", p.display()),
-        CompactError::AlreadyOpen(p) => anyhow::anyhow!(
-            "{}: the daemon is running and holds the database lock — stop it and retry",
-            p.display()
-        ),
-        other => anyhow::Error::new(other).context(path.display().to_string()),
+/// The shared classification of an offline-command failure: the two
+/// open-policy refusals get bespoke operator messages, and anything else is
+/// wrapped with the database path as context.
+enum DbFailure<E> {
+    NotFound(PathBuf),
+    AlreadyOpen(PathBuf),
+    Other(E),
+}
+
+impl<E> DbFailure<E>
+where
+    E: std::error::Error + Send + Sync + 'static,
+{
+    /// Render the operator-facing error for `path`.
+    fn into_error(self, path: &Path) -> anyhow::Error {
+        match self {
+            Self::NotFound(p) => anyhow::anyhow!("no database at {}", p.display()),
+            Self::AlreadyOpen(p) => anyhow::anyhow!(
+                "{}: the daemon is running and holds the database lock — stop it and retry",
+                p.display()
+            ),
+            Self::Other(err) => anyhow::Error::new(err).context(path.display().to_string()),
+        }
     }
 }
 
-/// Turn a [`StatsError`] into the operator-facing error, mirroring
-/// [`compact_error`].
-fn stats_error(path: &Path, err: StatsError) -> anyhow::Error {
-    match err {
-        StatsError::NotFound(p) => anyhow::anyhow!("no database at {}", p.display()),
-        StatsError::AlreadyOpen(p) => anyhow::anyhow!(
-            "{}: the daemon is running and holds the database lock — stop it and retry",
-            p.display()
-        ),
-        other => anyhow::Error::new(other).context(path.display().to_string()),
+impl From<CompactError> for DbFailure<CompactError> {
+    fn from(err: CompactError) -> Self {
+        match err {
+            CompactError::NotFound(p) => Self::NotFound(p),
+            CompactError::AlreadyOpen(p) => Self::AlreadyOpen(p),
+            other => Self::Other(other),
+        }
+    }
+}
+
+impl From<StatsError> for DbFailure<StatsError> {
+    fn from(err: StatsError) -> Self {
+        match err {
+            StatsError::NotFound(p) => Self::NotFound(p),
+            StatsError::AlreadyOpen(p) => Self::AlreadyOpen(p),
+            other => Self::Other(other),
+        }
     }
 }
 
@@ -185,9 +202,19 @@ fn render_stats(stats: &DbStats) -> String {
         .max()
         .unwrap_or(0);
     for table in &stats.tables {
+        // Per-table fragmentation is reported only when it is nonzero so the
+        // common clean table stays a single compact line.
+        let fragmented = if table.fragmented_bytes == 0 {
+            String::new()
+        } else {
+            format!(
+                " ({} fragmented)",
+                format_bytes(table.fragmented_bytes, None)
+            )
+        };
         let _ = writeln!(
             out,
-            "  {:<name_width$}  {:>rows_width$} rows  {}",
+            "  {:<name_width$}  {:>rows_width$} rows  {}{fragmented}",
             table.name,
             table.rows,
             format_bytes(table.stored_bytes, None),
@@ -224,7 +251,7 @@ mod tests {
                     name: "session_attachments".to_string(),
                     rows: 1362,
                     stored_bytes: 400 * 1024 * 1024,
-                    fragmented_bytes: 0,
+                    fragmented_bytes: 12 * 1024 * 1024,
                 },
                 TableRow {
                     name: "session_turns".to_string(),
@@ -250,7 +277,7 @@ file:        1.16 GiB (1240207360 bytes)
 allocated:   1.15 GiB (302712 pages x 4 KiB)
 stored:      806 MiB (373 MiB fragmented, 3.7 MiB metadata)
 tables:
-  session_attachments    1362 rows  400 MiB
+  session_attachments    1362 rows  400 MiB (12 MiB fragmented)
   session_turns        126888 rows  405 MiB
   sessions               1923 rows  1.5 MiB";
         assert_eq!(render_stats(&fabricated_stats()), expected);
@@ -262,7 +289,6 @@ tables:
             performed: true,
             allocated_before: 1_240_207_360,
             allocated_after: 800 * 1024 * 1024,
-            page_size: 4096,
         };
         assert_eq!(
             render_compact("state.redb", CompactionModeArg::Balanced, &outcome),
@@ -276,7 +302,6 @@ tables:
             performed: false,
             allocated_before: 64 * 1024 * 1024,
             allocated_after: 64 * 1024 * 1024,
-            page_size: 4096,
         };
         assert_eq!(
             render_compact("state.redb", CompactionModeArg::Maximum, &outcome),

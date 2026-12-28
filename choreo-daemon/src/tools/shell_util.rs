@@ -394,10 +394,10 @@ pub(crate) fn format_shell_output(
     stop: Option<Stop>,
 ) -> String {
     match stop {
-        // The timeout text is a stable part of the record: clients and tests
-        // match on it, so its wording and byte layout do not change. The
-        // duration itself is rendered through the shared quantity formatter,
-        // so a 5000 ms budget reads `5 s` rather than `5000ms`.
+        // The `[command timed out after …]` record is a stable part of the
+        // output that clients and tests match on, so its wording and byte
+        // layout stay fixed. The duration is rendered with the shared quantity
+        // formatter, so a 5000 ms budget reads `5 s`.
         Some(Stop::TimedOut) => {
             return finish_tool_output_sanitized(
                 &format!("$ {display_cmd}"),

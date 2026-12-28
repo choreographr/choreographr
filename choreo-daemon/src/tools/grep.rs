@@ -1,11 +1,11 @@
 use super::glob_util::GlobFilter;
 use super::{
     MAX_LINE_DISPLAY_BYTES, MAX_TOOL_OUTPUT_BYTES, Tool, ToolExecError, context::ToolContext,
-    finish_tool_output, human_size, sanitize_content, sanitize_name, sanitize_text_len,
-    truncation_marker,
+    finish_tool_output, sanitize_content, sanitize_name, sanitize_text_len, truncation_marker,
 };
 use choreo_keystore::ServiceCredential;
 use choreo_sanitize::TRUNCATION_SUFFIX;
+use choreo_shared::quantity::format_bytes;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use grep_searcher::{
     BinaryDetection, Searcher, SearcherBuilder, Sink, SinkContext, SinkContextKind, SinkMatch,
@@ -1018,7 +1018,7 @@ fn finish_grep(sink: &GrepSink, pattern: &str, regex: bool) -> String {
     if sink.stop == Some(StopReason::ByteBudget) && result_count == 0 {
         return format!(
             "...[truncated: matches exceed the {} output budget]",
-            human_size(MAX_TOOL_OUTPUT_BYTES as u64)
+            format_bytes(MAX_TOOL_OUTPUT_BYTES as u64, None)
         );
     }
     if result_count == 0 {

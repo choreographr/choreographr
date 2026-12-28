@@ -2,9 +2,9 @@
 //!
 //! Every path-taking tool needs the same steps, and each has exactly one
 //! implementation here: turning a model-supplied path into a real one
-//! ([`expand_tilde`] then [`resolve_path`]), giving the result the label tool
-//! output prints ([`display_path_label`], [`symlink_target_label`]), and
-//! rendering a byte count for a human ([`human_size`]). [`sha256_hex`] belongs
+//! ([`expand_tilde`] then [`resolve_path`]) and giving the result the label tool
+//! output prints ([`display_path_label`], [`symlink_target_label`]).
+//! [`sha256_hex`] belongs
 //! with them as the same kind of shared primitive — the content identity the
 //! read/edit tools compare and the wire layer derives a call id from.
 //!
@@ -95,16 +95,6 @@ pub(crate) fn display_path_label(path: &std::path::Path, root: Option<&std::path
 pub(crate) fn sha256_hex(content: &str) -> String {
     let digest = Sha256::digest(content.as_bytes());
     hex::encode(digest)
-}
-
-/// Human-readable byte size: `"512 B"`, `"1.5 KiB"`, `"100 MiB"`. Delegates
-/// to the shared [`choreo_shared::quantity::format_bytes`] formatter: IEC
-/// binary units with a separating space, rounding to at most two decimals and
-/// trimming trailing zeros (`1.0 KiB` renders as `1 KiB`, keeping columns
-/// compact). Using the shared formatter keeps the daemon's rendering in step
-/// with the CLI's byte parser.
-pub(crate) fn human_size(bytes: u64) -> String {
-    choreo_shared::quantity::format_bytes(bytes, None)
 }
 
 /// Render a symlink's target for `name -> target` display, appending `/`
@@ -202,18 +192,6 @@ mod tests {
             "{expanded} must stay inside {}",
             home.display()
         );
-    }
-
-    #[test]
-    fn human_size_formats() {
-        assert_eq!(human_size(0), "0 B");
-        assert_eq!(human_size(512), "512 B");
-        assert_eq!(human_size(1024), "1 KiB");
-        // 1500 / 1024 = 1.46484375, rounded to at most two decimals.
-        assert_eq!(human_size(1500), "1.46 KiB");
-        assert_eq!(human_size(1024 * 1024), "1 MiB");
-        assert_eq!(human_size(5 * 1024 * 1024), "5 MiB");
-        assert_eq!(human_size(100 * 1024 * 1024), "100 MiB");
     }
 
     #[cfg(unix)]

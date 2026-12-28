@@ -1,7 +1,7 @@
 use crate::tools::{
-    ToolExecError, human_size, resolve_path, sanitize_name, symlink_target_label,
-    truncate_tool_output,
+    ToolExecError, resolve_path, sanitize_name, symlink_target_label, truncate_tool_output,
 };
+use choreo_shared::quantity::format_bytes;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use std::fmt::Write as _;
@@ -218,7 +218,7 @@ pub fn execute_list_files_tool(
         let name_col = format!("{:<width$}", record.name);
         match &record.detail {
             EntryDetail::Size(bytes) => {
-                let _ = writeln!(out, "{name_col} {}", human_size(*bytes));
+                let _ = writeln!(out, "{name_col} {}", format_bytes(*bytes, None));
             }
             EntryDetail::Note(note) => {
                 let _ = writeln!(out, "{name_col} {note}");

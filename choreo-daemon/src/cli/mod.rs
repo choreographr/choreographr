@@ -326,6 +326,17 @@ fn resolve_db_cache_size(flag: Option<usize>, env: Option<&str>) -> anyhow::Resu
     Ok(crate::db::DEFAULT_DB_CACHE_SIZE)
 }
 
+/// Resolve the page-cache budget from the flag and the process environment,
+/// attaching the command-level context. Shared by the serve path and the `db`
+/// subcommand group so the two cannot diverge.
+fn resolve_db_cache_size_for_cli(flag: Option<usize>) -> anyhow::Result<usize> {
+    resolve_db_cache_size(
+        flag,
+        std::env::var("CHOREOGRAPHR_DB_CACHE_SIZE").ok().as_deref(),
+    )
+    .context("failed to resolve the database page-cache budget")
+}
+
 /// Daemon entry point: parse CLI args, initialize logging, and run the
 /// daemon.
 ///
@@ -362,17 +373,11 @@ pub fn main() -> anyhow::Result<()> {
         extra_directives: &[],
     });
 
-    // Resolve the redb page-cache budget before any dispatch so the serve path
-    // and the offline `db` group open the store with the same cap. A bad
-    // environment value is an error here, not a silent fallback.
-    let db_cache_size = resolve_db_cache_size(
-        cli.db_cache_size,
-        std::env::var("CHOREOGRAPHR_DB_CACHE_SIZE").ok().as_deref(),
-    )
-    .context("failed to resolve the database page-cache budget")?;
-
     // Utility subcommands exit early — they are one-shot file operations and
-    // never touch the providers or listeners below.
+    // never touch the providers or listeners below. The page-cache budget is
+    // resolved only where the store is opened (the `db` group here, the serve
+    // path below), so a malformed environment value cannot break a command
+    // that never touches the database.
     match &cli.command {
         Some(Command::AclAdd { pubkey }) => {
             let path = choreo_keystore::paths::authorized_clients_path()
@@ -396,9 +401,17 @@ pub fn main() -> anyhow::Result<()> {
         Some(Command::Mcp { command }) => {
             return mcp::run_mcp_cli(command);
         }
-        Some(Command::Db { command }) => return db::run_db_cli(command, db_cache_size),
+        Some(Command::Db { command }) => {
+            let db_cache_size = resolve_db_cache_size_for_cli(cli.db_cache_size)?;
+            return db::run_db_cli(command, db_cache_size);
+        }
         None => {}
     }
+
+    // Serve path: resolve the redb page-cache budget now that every utility
+    // subcommand has already returned. A malformed environment value is a hard
+    // error here, not a silent fallback.
+    let db_cache_size = resolve_db_cache_size_for_cli(cli.db_cache_size)?;
 
     // Serve path only: a fresh empty base that shadows an existing install is
     // almost certainly a mistake (a silent identity reset), so warn loudly

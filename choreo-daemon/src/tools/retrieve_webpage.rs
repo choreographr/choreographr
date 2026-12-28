@@ -1,6 +1,7 @@
-use super::{PreparedImage, ToolExecError, context::ToolContext, human_size, resolve_path};
+use super::{PreparedImage, ToolExecError, context::ToolContext, resolve_path};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use choreo_keystore::ServiceCredential;
+use choreo_shared::quantity::format_bytes;
 use headless_chrome::Tab;
 use headless_chrome::protocol::cdp::Page;
 use headless_chrome::protocol::cdp::Page::CaptureScreenshotFormatOption;
@@ -798,14 +799,14 @@ impl RetrieveWebpage {
                         write_bytes_with_dirs(&path, &bytes)?;
                         format!(
                             "captured screenshot ({width}x{height}, PNG, {size}); saved to {path}",
-                            size = human_size(size as u64),
+                            size = format_bytes(size as u64, None),
                             path = path.display(),
                         )
                     }
                     None => {
                         format!(
                             "captured screenshot ({width}x{height}, PNG, {size})",
-                            size = human_size(size as u64),
+                            size = format_bytes(size as u64, None),
                         )
                     }
                 };
@@ -837,7 +838,7 @@ impl RetrieveWebpage {
                 Ok(RetrieveWebpageReturn {
                     text: format!(
                         "saved PDF ({size}) to {path}",
-                        size = human_size(bytes.len() as u64),
+                        size = format_bytes(bytes.len() as u64, None),
                         path = path.display(),
                     ),
                     image: None,

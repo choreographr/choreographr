@@ -46,6 +46,7 @@
 use std::path::{Path, PathBuf};
 
 use super::open::{ExistingOpenError, open_existing_db};
+use super::stats::{database_allocated_bytes, stats_snapshot};
 
 /// What one compaction pass did to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,8 +58,6 @@ pub struct CompactOutcome {
     pub allocated_before: u64,
     /// Allocated bytes after the pass (allocated pages × page size).
     pub allocated_after: u64,
-    /// The store's page size in bytes.
-    pub page_size: u64,
 }
 
 /// Why [`compact_file`] could not run.
@@ -101,39 +100,21 @@ pub fn compact_file(
     mode: redb::CompactionMode,
     cache_bytes: usize,
 ) -> Result<CompactOutcome, CompactError> {
-    let mut db = open_existing_db(path, cache_bytes).map_err(|e| match e {
+    let (mut db, _) = open_existing_db(path, cache_bytes).map_err(|e| match e {
         ExistingOpenError::NotFound => CompactError::NotFound(path.to_path_buf()),
         ExistingOpenError::AlreadyOpen => CompactError::AlreadyOpen(path.to_path_buf()),
         ExistingOpenError::Other(msg) => CompactError::Open(msg),
     })?;
 
-    let before = stats_of(&db).map_err(CompactError::Stats)?;
+    let before = stats_snapshot(&db).map_err(CompactError::Stats)?;
     let performed = db
         .compact(mode)
         .map_err(|e| CompactError::Compact(e.to_string()))?;
-    let after = stats_of(&db).map_err(CompactError::Stats)?;
+    let after = stats_snapshot(&db).map_err(CompactError::Stats)?;
 
     Ok(CompactOutcome {
         performed,
-        allocated_before: allocated_bytes(&before),
-        allocated_after: allocated_bytes(&after),
-        page_size: u64::try_from(after.page_size()).unwrap_or(0),
+        allocated_before: database_allocated_bytes(&before),
+        allocated_after: database_allocated_bytes(&after),
     })
-}
-
-/// Read the database-level statistics from a short write transaction.
-///
-/// `DatabaseStats::stats()` lives on `WriteTransaction` in redb 5.0.1; the
-/// transaction is dropped (rolled back, empty) immediately after the read.
-fn stats_of(db: &redb::Database) -> Result<redb::DatabaseStats, String> {
-    let txn = db.begin_write().map_err(|e| e.to_string())?;
-    let stats = txn.stats().map_err(|e| e.to_string())?;
-    drop(txn);
-    Ok(stats)
-}
-
-/// Allocated bytes from a statistics snapshot, 0 on overflow.
-fn allocated_bytes(stats: &redb::DatabaseStats) -> u64 {
-    let page_size = u64::try_from(stats.page_size()).unwrap_or(0);
-    stats.allocated_pages().saturating_mul(page_size)
 }
