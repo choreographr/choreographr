@@ -127,6 +127,7 @@ fn embedded_connection_mode() -> Option<ConnectionMode> {
     // GUI-driven agent loop is bounded by its own Stop/cancel affordances.
     let state = match choreo_daemon::DaemonState::open(choreo_daemon::OpenOptions {
         db_path,
+        db_cache_size: choreo_daemon::DEFAULT_DB_CACHE_SIZE,
         accounts_path,
         catalog_paths: choreo_daemon::catalog::CatalogPaths::from_dirs(),
         tool_policy: choreo_daemon::ToolPolicy::Mobile,

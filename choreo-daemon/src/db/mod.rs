@@ -11,7 +11,8 @@
 //! deletion tombstones), `attachments` (the raw image byte store), `codec` (the
 //! zstd turn-value codec), `credentials` (credential blobs and the keystore
 //! binding), `catalog` (the catalog-refresh state), `kv` (the per-session
-//! key-value store), `compact` (startup space reclamation), and `store` (the
+//! key-value store), `compact` (offline space reclamation), `stats` (database
+//! and per-table storage statistics), and `store` (the
 //! [`Store`] handle every child takes, which owns the `redb` database and the
 //! latch escalation that rides it) — and their public items are re-exported here
 //! so `db::…` call sites are unchanged.
@@ -77,14 +78,9 @@ pub use catalog::{
 // are the only callers.
 mod codec;
 
-// Startup space reclamation: one unconditional pass with `Maximum` before the
-// store is shared, plus the test-only seam the integration suite drives it
-// through (see the module docs for why there is no gate).
+// Offline space reclamation for a stopped daemon.
 mod compact;
-pub use compact::StartupCompaction;
-pub(crate) use compact::compact_at_startup;
-#[cfg(any(test, feature = "test-utils"))]
-pub use compact::compact_at_startup_for_test;
+pub use compact::{CompactError, CompactOutcome, compact_file};
 
 // The daemon's stored secrets: the encrypted credential blobs and the keystore
 // binding adopted on first contact.
@@ -107,7 +103,11 @@ pub use migrate::{
 
 // Opening, creating and stamping the database file.
 mod open;
-pub use open::{open_db, open_db_at};
+pub use open::{DEFAULT_DB_CACHE_SIZE, open_db, open_db_at};
+
+// Storage statistics for an offline inspection of the store.
+mod stats;
+pub use stats::{DbStats, StatsError, TableRow, database_stats};
 
 // Where the database file lives.
 mod paths;

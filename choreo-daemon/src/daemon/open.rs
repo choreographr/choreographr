@@ -27,6 +27,12 @@ use tracing::{info, warn};
 pub struct OpenOptions {
     /// Database file path (`state.redb`). Created and migrated if needed.
     pub db_path: PathBuf,
+    /// Resolved `redb` page-cache budget in bytes. The CLI resolves this from
+    /// its flag, environment variable, or the default
+    /// ([`crate::db::DEFAULT_DB_CACHE_SIZE`]); an embedder passes its own
+    /// ceiling. A small store allocates only what it reads, so this caps a
+    /// large store's RSS without costing a small one.
+    pub db_cache_size: usize,
     /// `accounts.toml` path. Missing file = empty account set (same tolerant
     /// policy as the CLI).
     pub accounts_path: PathBuf,
@@ -93,8 +99,8 @@ fn base_registry(policy: ToolPolicy, bridge: Option<&Arc<dyn IosToolBridge>>) ->
 impl DaemonState {
     /// Open daemon state from explicit paths: database (with the same
     /// Windows-safe open → version → drop → backup → reopen → migrate
-    /// sequence the CLI ran), tombstone purge, space compaction, session index
-    /// load, accounts, and the tool registry under `tool_policy`.
+    /// sequence the CLI ran), tombstone purge, session index load, accounts,
+    /// and the tool registry under `tool_policy`.
     ///
     /// Returns `io::Result` (not anyhow) so an embedder without the CLI's
     /// error-reporting stack can consume it directly; every failure carries
@@ -103,10 +109,9 @@ impl DaemonState {
     /// # Errors
     ///
     /// Returns Err if the database cannot be opened or backed up, the
-    /// schema version cannot be read, the store cannot be re-opened after a
-    /// compaction that latched it, tombstone purge or session index load fails,
-    /// accounts cannot be loaded, or tool registration under `tool_policy`
-    /// fails.
+    /// schema version cannot be read, tombstone purge or session index load
+    /// fails, accounts cannot be loaded, or tool registration under
+    /// `tool_policy` fails.
     pub fn open(opts: OpenOptions) -> io::Result<Self> {
         // Windows-safe startup sequence (verbatim from the CLI): redb holds a
         // whole-file exclusive lock on the database for as long as a
@@ -118,8 +123,8 @@ impl DaemonState {
         // (migration_backup_version returns Some exactly when run_migrations_at
         // would back up), copy the backup from the unlocked file → reopen →
         // migrate. The in-runner backup step is a no-op then (skip-if-exists).
-        let mut db = {
-            let opened = db::open_db_at(&opts.db_path)?;
+        let db = {
+            let opened = db::open_db_at(&opts.db_path, opts.db_cache_size)?;
             match db::migration_backup_version(&opened)? {
                 Some(version) => {
                     // Release redb's whole-file exclusive lock before the
@@ -127,7 +132,7 @@ impl DaemonState {
                     // Windows.
                     drop(opened);
                     db::backup_database(&opts.db_path, version)?;
-                    db::open_db_at(&opts.db_path)?
+                    db::open_db_at(&opts.db_path, opts.db_cache_size)?
                 }
                 // No pending real migration (fresh DB, up-to-date,
                 // newer-version refusal, or unversioned): keep the original
@@ -143,9 +148,7 @@ impl DaemonState {
         // Purge any sessions that were deleted while their still-shutting-down
         // thread was alive and re-created the record before the daemon
         // crashed. Runs before the session index is loaded so the record never
-        // surfaces, and AHEAD of the compaction below so the rows it deletes are
-        // reclaimed by that same pass instead of waiting for the next launch.
-        // Warn-and-continue, exactly as the CLI did.
+        // surfaces. Warn-and-continue, exactly as the CLI did.
         match db::purge_tombstoned_sessions(&db) {
             Ok(n) if n > 0 => warn!(
                 purged = n,
@@ -153,36 +156,6 @@ impl DaemonState {
             ),
             Ok(_) => {}
             Err(e) => warn!(error = %e, "failed to purge tombstoned sessions; continuing"),
-        }
-
-        // Reclaim the space deleted sessions left behind — including the rows the
-        // purge just removed — in one pass. Both orderings are load-bearing:
-        //
-        // - **After the pre-migration backup and the migrations.** That snapshot
-        //   exists to roll a failed migration back, so it must image the
-        //   pre-migration store; running first would put a rewritten file where
-        //   the rollback point should be. The migrations also rewrite rows, and
-        //   their slack is reclaimed by this same pass.
-        // - **Before the `Arc` below.** `compact()` needs `&mut`, which the
-        //   shared handle cannot give it. Startup is also the one moment the
-        //   store provably has no live read or write transaction of ours.
-        //
-        // A pass that latches the handle is NOT fatal: `redb` latches for the
-        // life of the handle, but the file is intact, so the recovery is to
-        // drop the dead handle and re-open the same path. Dying here would let
-        // a transient disk-full condition make the store unstartable — the pass
-        // is the only writer running at this point, so on a full disk the pass
-        // is itself what fails — and every relaunch would pay it again.
-        if db::compact_at_startup(&mut db, &opts.db_path).latched() {
-            warn!(
-                path = %opts.db_path.display(),
-                "space reclamation latched the store handle; re-opening it and continuing \
-                 without reclaiming anything"
-            );
-            // `open_db_at` needs the file's whole-file exclusive lock, which the
-            // dead handle still holds, so it must go first.
-            drop(db);
-            db = db::open_db_at(&opts.db_path)?;
         }
 
         // Share the handle for the daemon's lifetime: `redb::Database` is safe
@@ -343,6 +316,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::open(OpenOptions {
             db_path: dir.path().join("state.redb"),
+            db_cache_size: crate::db::DEFAULT_DB_CACHE_SIZE,
             accounts_path: dir.path().join("accounts.toml"),
             catalog_paths: CatalogPaths {
                 bin: dir.path().join("catalog.bin"),
@@ -373,6 +347,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::open(OpenOptions {
             db_path: dir.path().join("state.redb"),
+            db_cache_size: crate::db::DEFAULT_DB_CACHE_SIZE,
             accounts_path: dir.path().join("accounts.toml"),
             catalog_paths: CatalogPaths::default(),
             tool_policy: ToolPolicy::Mobile,
@@ -411,6 +386,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = DaemonState::open(OpenOptions {
             db_path: dir.path().join("state.redb"),
+            db_cache_size: crate::db::DEFAULT_DB_CACHE_SIZE,
             accounts_path: dir.path().join("accounts.toml"),
             catalog_paths: CatalogPaths::default(),
             tool_policy: ToolPolicy::Mobile,

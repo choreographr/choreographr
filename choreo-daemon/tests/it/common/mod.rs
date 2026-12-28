@@ -45,7 +45,11 @@ use std::time::{Duration, Instant};
 /// would produce — created, hardened, and schema-stamped.
 pub fn test_db() -> Store {
     let dir = tempfile::tempdir().unwrap();
-    choreo_daemon::db::open_db_at(&dir.path().join("state.redb")).unwrap()
+    choreo_daemon::db::open_db_at(
+        &dir.path().join("state.redb"),
+        choreo_daemon::DEFAULT_DB_CACHE_SIZE,
+    )
+    .unwrap()
 }
 
 /// Build a minimal [`DaemonState`] suitable for running the real server
@@ -104,7 +108,11 @@ pub fn test_daemon_state_with_limits(limits: LagLimits) -> DaemonState {
 
     let dir = tempfile::tempdir().expect("tempdir");
     let db = Arc::new(
-        choreo_daemon::db::open_db_at(&dir.path().join("state.redb")).expect("test database"),
+        choreo_daemon::db::open_db_at(
+            &dir.path().join("state.redb"),
+            choreo_daemon::DEFAULT_DB_CACHE_SIZE,
+        )
+        .expect("test database"),
     );
     let tool_registry = choreo_daemon::tools::ToolRegistry::new()
         .build()

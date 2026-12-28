@@ -339,6 +339,7 @@ pub fn main() -> anyhow::Result<()> {
 
     let state = DaemonState::open(crate::daemon::OpenOptions {
         db_path: crate::db::db_path().context("failed to resolve database path")?,
+        db_cache_size: crate::db::DEFAULT_DB_CACHE_SIZE,
         accounts_path: crate::accounts::accounts_config_path()
             .context("failed to resolve accounts config path")?,
         catalog_paths: crate::catalog::CatalogPaths::from_dirs(),

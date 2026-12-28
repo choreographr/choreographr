@@ -28,6 +28,7 @@ mod daemon_client_noise;
 mod daemon_client_unix;
 mod db_compaction;
 mod db_migrations;
+mod db_stats;
 mod edit_file_integration;
 mod embedded;
 mod exec_tool_integration;

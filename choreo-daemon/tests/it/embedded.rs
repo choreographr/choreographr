@@ -21,6 +21,7 @@ use choreo_proto::{ClientMessage, ClientMessageType, DaemonMessageType, SessionE
 fn open_state(dir: &tempfile::TempDir) -> DaemonState {
     DaemonState::open(OpenOptions {
         db_path: dir.path().join("state.redb"),
+        db_cache_size: choreo_daemon::DEFAULT_DB_CACHE_SIZE,
         accounts_path: dir.path().join("accounts.toml"),
         catalog_paths: choreo_daemon::catalog::CatalogPaths {
             bin: dir.path().join("catalog.bin"),

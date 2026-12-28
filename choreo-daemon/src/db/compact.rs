@@ -1,4 +1,12 @@
-//! Startup space reclamation for the `redb` store.
+//! Offline space reclamation for a `redb` store.
+//!
+//! [`compact_file`] compacts a database file that no running daemon holds
+//! open. It never creates the file, never stamps or migrates it, and never
+//! takes a pre-migration backup — those belong to `open_db_at`, which the
+//! daemon runs at startup. Opening the store read-only-in-effect would still
+//! be taken through redb's exclusive lock, so this command is for offline use:
+//! while the daemon runs it holds the file's exclusive lock, and the open
+//! fails with [`CompactError::AlreadyOpen`].
 //!
 //! ## Why the space accumulates
 //!
@@ -8,269 +16,124 @@
 //! install that deletes old sessions therefore keeps paying for them on disk
 //! until the file is rewritten.
 //!
-//! ## Why [`CompactionMode::Maximum`]
+//! ## What the modes do
 //!
 //! `Balanced` moves pages towards the front of the file and truncates the free
 //! space that leaves at its end, but it keeps each page's contents: the free
 //! space inside partially filled pages is left for later inserts to fill.
-//! `Maximum` also packs those entries into fewer pages. Measured on a release
-//! build, 64 MiB of logical data with every other row deleted:
+//! `Maximum` also packs those entries into fewer pages, which only pays for
+//! tables of many small rows — measured, 200-byte rows halve under `Maximum`,
+//! while the turn/attachment rows this store mainly holds do not.
 //!
-//! - 24 KiB values — the turns and attachments shape — cost 29.3 ms and left a
-//!   42.8 MiB file under `Balanced`, 30.6 ms and the same 42.8 MiB under
-//!   `Maximum`. Identical: a value that spans pages leaves packing nothing to
-//!   pack.
-//! - 200 B values — the sessions, `session_kv` and `meta` shape — cost 69.4 ms
-//!   and left a 70.1 MiB file under `Balanced` (0.9 MiB reclaimed) but 155.2 ms
-//!   and 35.0 MiB under `Maximum` (36.0 MiB reclaimed). Small rows leave most of
-//!   every page empty when they go, and only `Maximum` takes that back.
+//! Both modes read every page. A settled store still costs one full walk of
+//! the file: measured on a 1.16 GiB store, ~1.16 GiB read in 340 ms under
+//! `Balanced`. With work to do, `Balanced` read 5.78 GiB in 1.67 s and
+//! `Maximum` read 9.68 GiB in 3.03 s on the same store. There is no mode that
+//! skips the walk, so every invocation pays it.
 //!
-//! The cost `redb` documents for `Maximum` — inserts slower until the packed
-//! pages split — does not materialise here: measured after the pass, inserts
-//! took 21.9 ms against 24.8 ms under `Balanced` and grew the file by 35.0 MiB
-//! against 70.1 MiB.
+//! ## Report allocated bytes, not file length
 //!
-//! ## Why every start, with no gate
-//!
-//! A pass walks the file, so gating it on a share-and-size heuristic is
-//! tempting — and wrong in both directions. It declines the largest absolute
-//! wins, because 200 MiB free on a 1 GB file is only 20% of it; and it fires on
-//! stores with nothing to reclaim, because the free-space estimate is
-//! `file_bytes - (stored_bytes + metadata_bytes)` while `stored_bytes` excludes
-//! the per-row and index overhead, so a fully compacted store still reads about
-//! a quarter of its file as free. The cost of not gating is negligible: a
-//! settled store's pass is a no-op in single-digit milliseconds — measured 0.3
-//! ms (`Balanced`) and 0.4 ms (`Maximum`) on the large-row shape, 3.7 ms and
-//! 4.5 ms on the small-row one. The pass therefore runs unconditionally.
+//! The file's apparent length is twice its allocated size because redb's
+//! `grow()` doubles the layout (`resize` leaves a sparse hole). Report the
+//! allocated bytes — allocated pages × page size — never the file length.
 //!
 //! ## Crash safety
 //!
 //! `redb` compacts under two-phase commit, so an interrupted pass leaves either
 //! the pre-pass image or the compacted one visible — never a half-written store
 //! — and an interrupted pass is repaired when the store is next opened.
-//!
-//! The caller owns *when* the pass runs; see [`crate::daemon::open`], which
-//! places it after the pre-migration backup and the migrations and before the
-//! store is shared (because `redb::Database::compact` takes `&mut self`).
-//!
-//! ## A failed pass is never fatal
-//!
-//! Reclamation is an optimisation, so nothing here stops the daemon. Two
-//! outcomes are possible and [`StartupCompaction`] names them: the store is
-//! usable, or the pass failed in a way that latched the handle and the caller
-//! must re-open. The second case is why the failure cannot simply be swallowed:
-//! `redb` latches the first failed file operation for the life of the handle, so
-//! every later read and write through that handle fails — but the FILE is
-//! intact, and a fresh handle over it works. Compaction is itself a write pass,
-//! so on a nearly-full disk it can CAUSE the out-of-space it fails on; refusing
-//! to start would then make a transient disk-full condition unstartable, and
-//! every relaunch would pay the same failed pass again.
-//!
-//! [`CompactionMode::Maximum`]: redb::CompactionMode::Maximum
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use tracing::{error, info, warn};
+use super::open::{ExistingOpenError, open_existing_db};
 
-use super::store::Store;
-
-/// What one startup pass decided about the store it ran on.
-///
-/// The pass never fails the daemon, so it reports an outcome rather than an
-/// error: the caller acts on it, and the recovery that needs both the path and
-/// ownership of the handle (re-opening) stays at the call site that has them.
+/// What one compaction pass did to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StartupCompaction {
-    /// The pass ran, failed harmlessly, or had nothing to do. The store handed
-    /// in is usable and whatever was reclaimed stays reclaimed.
-    StoreUsable,
-    /// The pass failed AND latched the handle: every later operation on the
-    /// `Store` handed in fails with `PreviousIo`. The file itself is intact, so
-    /// the caller must drop that store and re-open the same path to continue
-    /// without reclamation.
-    HandleLatched,
+pub struct CompactOutcome {
+    /// Whether `redb` actually rewrote pages (false when the store was already
+    /// settled).
+    pub performed: bool,
+    /// Allocated bytes before the pass (allocated pages × page size).
+    pub allocated_before: u64,
+    /// Allocated bytes after the pass (allocated pages × page size).
+    pub allocated_after: u64,
+    /// The store's page size in bytes.
+    pub page_size: u64,
 }
 
-impl StartupCompaction {
-    /// Whether the pass latched the handle handed in (so it must be re-opened).
-    #[must_use]
-    pub fn latched(self) -> bool {
-        matches!(self, Self::HandleLatched)
-    }
+/// Why [`compact_file`] could not run.
+#[derive(Debug, thiserror::Error)]
+pub enum CompactError {
+    /// No database file exists at this path. The file is never created.
+    #[error("no database file at {}", .0.display())]
+    NotFound(PathBuf),
+    /// Another handle holds the database's exclusive lock (the daemon is
+    /// running).
+    #[error("database is already open: {}", .0.display())]
+    AlreadyOpen(PathBuf),
+    /// The database could not be opened.
+    #[error("failed to open database: {0}")]
+    Open(String),
+    /// The database statistics could not be read.
+    #[error("failed to read database statistics: {0}")]
+    Stats(String),
+    /// `redb` compaction failed.
+    #[error("database compaction failed: {0}")]
+    Compact(String),
 }
 
-/// Reclaim a `redb` store's free space before it is shared with the daemon's
-/// threads.
+/// Compact the database file at `path` using `mode`, without creating it.
 ///
-/// Runs unconditionally: see the module docs for why gating it is not worth it,
-/// and for why a failure is reported rather than raised.
-pub(crate) fn compact_at_startup(store: &mut Store, path: &Path) -> StartupCompaction {
-    // The lengths only fill the log line below, so an unreadable path — an
-    // in-memory store, or a file moved out from under us — must never fail
-    // startup: an unknown length logs as `None`.
-    let before = file_len(path);
-    match store.db_mut().compact(redb::CompactionMode::Maximum) {
-        Ok(performed) => {
-            let after = file_len(path);
-            info!(
-                performed,
-                file_bytes_before = ?before,
-                file_bytes_after = ?after,
-                reclaimed = ?reclaimed(before, after),
-                "database compaction finished"
-            );
-            StartupCompaction::StoreUsable
-        }
-        Err(e) => {
-            // Built through `Store::err`, the `db` module's single storage-error
-            // conversion, so a latch behind this failure is observed exactly as
-            // it is on every other path. No escalation route exists this early
-            // in startup, so this only constructs the error.
-            let err = store.err(format!("redb compact: {e}"));
-            if store.is_latched() {
-                // Nothing more can be written through THIS handle, but the file
-                // is fine — the caller re-opens it and runs without the pass.
-                error!(
-                    error = %err,
-                    "database compaction latched the store handle; re-opening without reclaiming space"
-                );
-                return StartupCompaction::HandleLatched;
-            }
-            // Not a shape `compact()` documents for a store with no live
-            // transaction or savepoint (we hold neither at startup), but
-            // reclamation is an optimisation: a daemon that cannot shrink its
-            // file keeps running at its current size.
-            warn!(
-                error = %err,
-                "database compaction failed; continuing at the file's current size"
-            );
-            StartupCompaction::StoreUsable
-        }
-    }
-}
-
-/// Test-only seam for `compact_at_startup`, so the crate's integration suite
-/// can drive the REAL startup pass (its `Maximum` mode and its failure
-/// decisions, which a test re-implementing the `redb` call would silently stop
-/// matching) against a store on a real file.
+/// Opens the existing store with `cache_bytes` as its page-cache ceiling, reads
+/// the allocated size before and after the pass, and returns the outcome. The
+/// store is not migrated or backed up; see the module docs for the measured
+/// cost of each mode.
 ///
-/// Deliberately a wrapper rather than exposing `Store::db_mut` to the suite: the
-/// mutable-handle route is the smaller hole, but it moves the mode constant into
-/// the test and lets the test pass while production compacts differently.
-#[cfg(any(test, feature = "test-utils"))]
-pub fn compact_at_startup_for_test(store: &mut Store, path: &Path) -> StartupCompaction {
-    compact_at_startup(store, path)
-}
-
-/// The file's length, or `None` when it cannot be read.
-fn file_len(path: &Path) -> Option<u64> {
-    std::fs::metadata(path).ok().map(|m| m.len())
-}
-
-/// The bytes a pass returned, when both lengths are known.
+/// # Errors
 ///
-/// Saturating: a file that grew across the pass has nothing to reclaim, and must
-/// not underflow a `u64` subtraction.
-fn reclaimed(before: Option<u64>, after: Option<u64>) -> Option<u64> {
-    Some(before?.saturating_sub(after?))
+/// Returns [`CompactError::NotFound`] when `path` does not exist,
+/// [`CompactError::AlreadyOpen`] when another handle holds the file lock,
+/// [`CompactError::Open`] for any other open failure, and
+/// [`CompactError::Stats`] or [`CompactError::Compact`] if reading statistic or
+/// running the pass fails.
+pub fn compact_file(
+    path: &Path,
+    mode: redb::CompactionMode,
+    cache_bytes: usize,
+) -> Result<CompactOutcome, CompactError> {
+    let mut db = open_existing_db(path, cache_bytes).map_err(|e| match e {
+        ExistingOpenError::NotFound => CompactError::NotFound(path.to_path_buf()),
+        ExistingOpenError::AlreadyOpen => CompactError::AlreadyOpen(path.to_path_buf()),
+        ExistingOpenError::Other(msg) => CompactError::Open(msg),
+    })?;
+
+    let before = stats_of(&db).map_err(CompactError::Stats)?;
+    let performed = db
+        .compact(mode)
+        .map_err(|e| CompactError::Compact(e.to_string()))?;
+    let after = stats_of(&db).map_err(CompactError::Stats)?;
+
+    Ok(CompactOutcome {
+        performed,
+        allocated_before: allocated_bytes(&before),
+        allocated_after: allocated_bytes(&after),
+        page_size: u64::try_from(after.page_size()).unwrap_or(0),
+    })
 }
 
-#[cfg(test)]
-mod tests {
-    use std::path::Path;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+/// Read the database-level statistics from a short write transaction.
+///
+/// `DatabaseStats::stats()` lives on `WriteTransaction` in redb 5.0.1; the
+/// transaction is dropped (rolled back, empty) immediately after the read.
+fn stats_of(db: &redb::Database) -> Result<redb::DatabaseStats, String> {
+    let txn = db.begin_write().map_err(|e| e.to_string())?;
+    let stats = txn.stats().map_err(|e| e.to_string())?;
+    drop(txn);
+    Ok(stats)
+}
 
-    use super::*;
-    use crate::db::store::test_backend::BreakableBackend;
-    use crate::db::{kv_get, kv_set};
-
-    /// A store over `redb`'s in-memory backend: no file for `file_len` to read,
-    /// which is exactly the "unknown length" path, plus the flag that breaks the
-    /// backend's writes.
-    fn in_memory_store() -> (Store, Arc<AtomicBool>) {
-        let (backend, failing) = BreakableBackend::new();
-        let store = Store::with_backend(backend).expect("create the in-memory store");
-        (store, failing)
-    }
-
-    /// A healthy store compacts cleanly over an unknown file length, and stays
-    /// usable afterwards: the pass leaves no transaction, savepoint or stale
-    /// handle behind.
-    #[test]
-    fn a_healthy_in_memory_store_compacts_cleanly() {
-        let (mut store, _failing) = in_memory_store();
-        // A couple of written rows, so the pass has real pages to walk.
-        kv_set(&store, 1, "a", b"one").expect("write row a");
-        kv_set(&store, 1, "b", b"two").expect("write row b");
-
-        assert_eq!(
-            compact_at_startup(&mut store, Path::new("in-memory")),
-            StartupCompaction::StoreUsable,
-            "a healthy store must compact cleanly, with an unknown file length"
-        );
-
-        kv_set(&store, 1, "c", b"three").expect("the store must still accept writes");
-        assert_eq!(
-            kv_get(&store, 1, "c").expect("read the row written after the pass"),
-            Some(b"three".to_vec()),
-            "the row written after the pass must be readable"
-        );
-        assert_eq!(
-            kv_get(&store, 1, "a").expect("read a row written before the pass"),
-            Some(b"one".to_vec()),
-            "the pass must preserve the rows already stored"
-        );
-    }
-
-    /// A pass whose failure latched the handle is REPORTED, not swallowed: the
-    /// store handed in is unusable and the caller must re-open it.
-    #[test]
-    fn a_compaction_that_latches_the_handle_is_reported() {
-        let (mut store, failing) = in_memory_store();
-        // A successful write first, so the failure below cannot be a
-        // creation artefact.
-        kv_set(&store, 1, "a", b"one").expect("write a row");
-        failing.store(true, Ordering::SeqCst);
-
-        assert!(
-            compact_at_startup(&mut store, Path::new("in-memory")).latched(),
-            "a pass that latches the handle must be reported as such"
-        );
-        assert!(
-            store.is_latched(),
-            "the backend's write failure must latch the handle"
-        );
-    }
-
-    /// The recovery the outcome exists for: the file survives a latched pass, so
-    /// a FRESH handle over it works. Reclamation is an optimisation; a daemon
-    /// must not refuse to start over one — a pass on a full disk latches the
-    /// handle and would otherwise make the store unstartable until space was
-    /// freed.
-    #[test]
-    fn the_file_outlives_a_latched_pass_and_reopens_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.redb");
-        let mut store = crate::db::open_db_at(&path).expect("open a file-backed store");
-        kv_set(&store, 1, "a", b"one").expect("write a row");
-
-        // A healthy pass leaves the store usable.
-        assert_eq!(
-            compact_at_startup(&mut store, &path),
-            StartupCompaction::StoreUsable
-        );
-
-        // The store's file is still a usable store after the pass. (The latched
-        // case cannot be produced over a real file without a full disk; the
-        // in-memory test above covers the latch, and this covers the property
-        // the recovery depends on: re-opening the same path yields a working
-        // handle that sees the pre-pass rows.)
-        drop(store);
-        let reopened = crate::db::open_db_at(&path).expect("re-open the store after the pass");
-        assert_eq!(
-            kv_get(&reopened, 1, "a").expect("read back the pre-pass row"),
-            Some(b"one".to_vec())
-        );
-    }
+/// Allocated bytes from a statistics snapshot, 0 on overflow.
+fn allocated_bytes(stats: &redb::DatabaseStats) -> u64 {
+    let page_size = u64::try_from(stats.page_size()).unwrap_or(0);
+    stats.allocated_pages().saturating_mul(page_size)
 }

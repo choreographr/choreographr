@@ -38,7 +38,7 @@
 //! handle.
 
 use std::io;
-use std::ops::{Deref, DerefMut};
+use std::ops::Deref;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -111,12 +111,6 @@ impl Store {
     /// The underlying `redb::Database`.
     pub(crate) fn db(&self) -> &redb::Database {
         &self.db
-    }
-
-    /// The underlying `redb::Database`, mutably — compaction is the one caller,
-    /// because `redb::Database::compact` takes `&mut self`.
-    pub(crate) fn db_mut(&mut self) -> &mut redb::Database {
-        &mut self.db
     }
 
     /// Install the escalation route: called once by the daemon assembly, with a
@@ -226,14 +220,6 @@ impl Deref for Store {
 
     fn deref(&self) -> &Self::Target {
         self.db()
-    }
-}
-
-/// See the [`Deref`] impl: the mutable access exists for the one redb call that
-/// needs it (`compact`, at startup, before the store is shared).
-impl DerefMut for Store {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.db_mut()
     }
 }
 

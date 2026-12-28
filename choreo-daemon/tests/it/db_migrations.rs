@@ -36,7 +36,7 @@ fn open_db_creates_migrates_and_round_trips() {
     // database is versioned from the moment it exists. run_migrations then
     // brings it up to SCHEMA_VERSION (now a real 1→2 migration, no-op on an
     // empty database). This mirrors main.rs's startup sequence.
-    let db = db::open_db().unwrap();
+    let db = db::open_db(db::DEFAULT_DB_CACHE_SIZE).unwrap();
 
     // open_db itself must have stamped the initial version — a fresh file
     // must never be left "unversioned", or the first real migration
@@ -135,7 +135,7 @@ fn open_db_recreates_zero_byte_corpse_and_initializes() {
         std::env::set_var("CHOREOGRAPHR_DB_PATH", &db_file);
     }
 
-    let db = db::open_db().unwrap();
+    let db = db::open_db(db::DEFAULT_DB_CACHE_SIZE).unwrap();
     {
         let read_txn = db.begin_read().unwrap();
         let table = read_txn.open_table(META).unwrap();
@@ -194,7 +194,7 @@ fn open_db_migrates_legacy_turns_to_zstd() {
         std::env::set_var("CHOREOGRAPHR_DB_PATH", &db_file);
     }
 
-    let db = db::open_db().unwrap();
+    let db = db::open_db(db::DEFAULT_DB_CACHE_SIZE).unwrap();
 
     // Inject a legacy raw-MessagePack turn directly, as a v1 database would
     // have it on disk (bypassing write_turn, which now compresses).

@@ -55,6 +55,7 @@ pub mod tools;
 mod wire;
 
 pub use crate::daemon::{DaemonCommand, DaemonState, OpenOptions};
+pub use crate::db::DEFAULT_DB_CACHE_SIZE;
 pub use crate::embedded::{EmbeddedDaemon, EmbeddedLink, EmbeddedOptions, spawn_embedded};
 #[cfg(feature = "test-utils")]
 pub use crate::reasoning::build_chat_request_messages;

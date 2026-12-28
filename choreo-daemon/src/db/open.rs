@@ -18,6 +18,68 @@ use super::migrate::initialize_schema_version;
 use super::perm::{ensure_db_dir, make_owner_only};
 use super::store::Store;
 
+/// Default cap on `redb`'s in-memory page cache, in bytes.
+///
+/// `redb`'s own default cache is 1 GiB. This is a ceiling, not a reservation:
+/// a small store allocates only what it reads, so lowering it costs nothing on
+/// a small database and bounds a large one's RSS. Measured full-scan peak RSS
+/// on an 806 MiB store was 1.16 GiB at the 1 GiB default, 142 MiB at 64 MiB,
+/// and 48 MiB at 16 MiB.
+pub const DEFAULT_DB_CACHE_SIZE: usize = 64 * 1024 * 1024;
+
+/// Build the `redb` database builder with the cache budget applied.
+///
+/// One helper so every open/create path sets the cache cap identically and the
+/// cap cannot drift between a fresh store and an existing one.
+fn database_builder(cache_bytes: usize) -> redb::Builder {
+    let mut builder = redb::Database::builder();
+    builder.set_cache_size(cache_bytes);
+    builder
+}
+
+/// The classification of a failed open of an existing store, shared by the
+/// offline maintenance commands.
+pub(super) enum ExistingOpenError {
+    /// No database file exists at the requested path.
+    NotFound,
+    /// The database's exclusive lock is held by another handle.
+    AlreadyOpen,
+    /// Any other open failure.
+    Other(String),
+}
+
+/// Open an existing database file without creating, stamping or migrating it.
+///
+/// The open policy the offline maintenance commands (`db compact`, `db stats`)
+/// share: a missing file is reported as [`ExistingOpenError::NotFound`] rather
+/// than created, a database already held open (the running daemon's exclusive
+/// lock) is reported as [`ExistingOpenError::AlreadyOpen`], and everything else
+/// is an opaque error.
+pub(super) fn open_existing_db(
+    path: &Path,
+    cache_bytes: usize,
+) -> Result<redb::Database, ExistingOpenError> {
+    // Check the file first so a missing store is never handed to redb (whose
+    // open error would otherwise be the only evidence) and stays distinguishable
+    // from a genuine open failure.
+    match fs::metadata(path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ExistingOpenError::NotFound),
+        Err(e) => return Err(ExistingOpenError::Other(e.to_string())),
+    }
+    database_builder(cache_bytes)
+        .open(path)
+        .map_err(|e| match e {
+            redb::DatabaseError::DatabaseAlreadyOpen => ExistingOpenError::AlreadyOpen,
+            redb::DatabaseError::Storage(redb::StorageError::Io(io_err))
+                if io_err.kind() == io::ErrorKind::NotFound =>
+            {
+                ExistingOpenError::NotFound
+            }
+            other => ExistingOpenError::Other(other.to_string()),
+        })
+}
+
 /// Open (or create) the database file. The file is created when missing or
 /// empty (the corpse of an interrupted create); a freshly created file is
 /// stamped with
@@ -31,8 +93,8 @@ use super::store::Store;
 /// # Errors
 ///
 /// Returns Err if the database path cannot be resolved.
-pub fn open_db() -> io::Result<Store> {
-    open_db_at(&super::paths::db_path()?)
+pub fn open_db(cache_bytes: usize) -> io::Result<Store> {
+    open_db_at(&super::paths::db_path()?, cache_bytes)
 }
 
 /// Build the hard error for a store whose redb file format is newer than this
@@ -68,7 +130,7 @@ fn upgrade_required_message(actual: u8, path: &Path) -> String {
 /// stamped. A foreign-owned parent directory is refused; any other failure to
 /// create or tighten the parent is only warned about (the subsequent
 /// create/open reports the real failure).
-pub fn open_db_at(path: &Path) -> io::Result<Store> {
+pub fn open_db_at(path: &Path, cache_bytes: usize) -> io::Result<Store> {
     info!(path = %path.display(), "opening database");
     if let Some(parent) = path.parent() {
         ensure_db_dir(parent)?;
@@ -83,9 +145,9 @@ pub fn open_db_at(path: &Path) -> io::Result<Store> {
         && metadata.len() == 0
     {
         warn!("database file exists but is empty (interrupted create?); recreating");
-        return create_and_stamp(path);
+        return create_and_stamp(path, cache_bytes);
     }
-    match redb::Database::open(path) {
+    match database_builder(cache_bytes).open(path) {
         Ok(db) => {
             // Force the mode even for an existing file: a store created before
             // the file was hardened carries the umask default and would stay
@@ -103,7 +165,7 @@ pub fn open_db_at(path: &Path) -> io::Result<Store> {
             if io_err.kind() == io::ErrorKind::NotFound =>
         {
             info!("database file not found, creating new database");
-            create_and_stamp(path)
+            create_and_stamp(path, cache_bytes)
         }
         // redb file-format bump: the file is a valid redb database in a newer
         // format than this binary can read — a newer choreographr wrote it and
@@ -128,8 +190,9 @@ pub fn open_db_at(path: &Path) -> io::Result<Store> {
 /// Create the database file at `path`, harden it, and stamp the initial schema
 /// version. Shared by the fresh-install and interrupted-create paths, which
 /// differ only in why the file is not usable as it stands.
-fn create_and_stamp(path: &Path) -> io::Result<Store> {
-    let db = redb::Database::create(path)
+fn create_and_stamp(path: &Path, cache_bytes: usize) -> io::Result<Store> {
+    let db = database_builder(cache_bytes)
+        .create(path)
         .map_err(|e| io::Error::other(format!("failed to create database: {e}")))?;
     make_owner_only(path);
     let store = Store::from_db(db);
@@ -155,7 +218,7 @@ mod tests {
         let data_dir = root.path().join("choreographr");
         let db_path = data_dir.join("state.redb");
 
-        let db = open_db_at(&db_path).unwrap();
+        let db = open_db_at(&db_path, DEFAULT_DB_CACHE_SIZE).unwrap();
         drop(db);
 
         let dir_mode = fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777;
@@ -175,11 +238,11 @@ mod tests {
         let data_dir = root.path().join("choreographr");
         let db_path = data_dir.join("state.redb");
 
-        let db = open_db_at(&db_path).unwrap();
+        let db = open_db_at(&db_path, DEFAULT_DB_CACHE_SIZE).unwrap();
         drop(db);
         fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
 
-        let db = open_db_at(&db_path).unwrap();
+        let db = open_db_at(&db_path, DEFAULT_DB_CACHE_SIZE).unwrap();
         drop(db);
 
         let file_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
@@ -214,7 +277,7 @@ mod tests {
     fn production_orchestration_pre_backs_up_then_migrates() {
         // The full production sequence (open → read version → drop the handle
         // → backup_database → reopen → run migrations), exercised with an
-        // injected path instead of open_db()'s real db_path(). The runner's
+        // injected path instead of `open_db`'s real `db_path()`. The runner's
         // skip-if-exists check must leave the pre-created backup untouched
         // while the migration still succeeds — the contract the Windows-safe
         // startup path depends on.
