@@ -51,6 +51,9 @@
 //!   ([`atomic_write::write_private_atomic`]: sibling temp file, fsync, rename)
 //!   the transport identity and the catalog artifacts are written through, so a
 //!   reader never observes a torn file and a crash cannot publish half a key.
+//! - [`quantity`] — fixed-point rendering and parsing for bytes (IEC and SI),
+//!   counts and durations, sharing one unit table per family so format and
+//!   parse cannot drift.
 //!
 //! It is deliberately a *leaf* (deps: `base64`, `clap`, `dirs`, `serde`,
 //! `serde_json`, `tempfile`, `tracing`, `tracing-subscriber`, and `zeroize`) and
@@ -70,6 +73,7 @@ pub mod oauth_endpoint;
 pub mod oauth_token;
 pub mod paths;
 pub mod perm;
+pub mod quantity;
 pub mod release_name;
 pub mod url;
 
