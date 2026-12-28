@@ -391,7 +391,13 @@ impl crate::tools::Tool for HttpRequest {
         // `effective_timeout_secs` applies the same default and clamp the
         // request will use, so the summary never advertises a value the tool
         // won't honour (e.g. a raw 60 shown for a 30-clamped request).
-        parts.push(format!(" Timeout: {}s.", effective_timeout_secs(args)));
+        parts.push(format!(
+            " Timeout: {}.",
+            choreo_shared::quantity::format_duration(
+                std::time::Duration::from_secs(effective_timeout_secs(args)),
+                None
+            )
+        ));
         parts.concat()
     }
 
@@ -607,7 +613,7 @@ mod tests {
         assert!(desc.contains("Body: 15 bytes."));
         // The tool clamps timeout_secs into 1–30s, so the summary reports the
         // clamped 30s the request will actually use, not the raw 60.
-        assert!(desc.contains("Timeout: 30s."));
+        assert!(desc.contains("Timeout: 30 s."));
     }
 
     #[test]
@@ -622,7 +628,7 @@ mod tests {
         };
         let desc = tool.describe_invocation(&args);
         assert!(desc.contains("Making GET HTTP request to https://example.com."));
-        assert!(desc.contains("Timeout: 10s."));
+        assert!(desc.contains("Timeout: 10 s."));
     }
 
     // ── method default & normalization tests ────────────────────────
@@ -677,7 +683,7 @@ mod tests {
             desc.contains("Making GET HTTP request to https://example.com."),
             "{desc}"
         );
-        assert!(desc.contains("Timeout: 10s."), "{desc}");
+        assert!(desc.contains("Timeout: 10 s."), "{desc}");
     }
 
     // ── User-Agent default vs caller override ───────────────────────

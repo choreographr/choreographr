@@ -2761,6 +2761,7 @@ version = "0.2.5"
 dependencies = [
  "alloy",
  "choreo-sanitize",
+ "choreo-shared",
  "hex",
  "schemars 1.2.3",
  "serde",

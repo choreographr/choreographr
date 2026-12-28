@@ -106,7 +106,13 @@ impl Tool for PowerShell {
         let mut parts = vec![format!("Running PowerShell command: `{}`.", args.command)];
         parts.push(format!(" Shell: {:?}.", args.shell));
         if let Some(timeout) = args.timeout {
-            parts.push(format!(" Timeout: {timeout}ms."));
+            parts.push(format!(
+                " Timeout: {}.",
+                choreo_shared::quantity::format_duration(
+                    std::time::Duration::from_millis(timeout),
+                    None
+                )
+            ));
         }
         parts.concat()
     }

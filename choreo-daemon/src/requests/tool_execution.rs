@@ -240,8 +240,8 @@ pub(crate) fn outer_deadline(budget: Option<Duration>) -> Option<Duration> {
 /// guard is the only number such a wait could have been armed with.
 pub(crate) fn timed_out_message(name: &str, budget: Option<Duration>) -> String {
     format!(
-        "tool '{name}' timed out after {}s",
-        budget.unwrap_or(DEFAULT_TOOL_BUDGET).as_secs()
+        "tool '{name}' timed out after {}",
+        choreo_shared::quantity::format_duration(budget.unwrap_or(DEFAULT_TOOL_BUDGET), None)
     )
 }
 

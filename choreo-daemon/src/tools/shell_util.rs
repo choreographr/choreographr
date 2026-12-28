@@ -395,12 +395,18 @@ pub(crate) fn format_shell_output(
 ) -> String {
     match stop {
         // The timeout text is a stable part of the record: clients and tests
-        // match on it, so its wording and byte layout do not change.
+        // match on it, so its wording and byte layout do not change. The
+        // duration itself is rendered through the shared quantity formatter,
+        // so a 5000 ms budget reads `5 s` rather than `5000ms`.
         Some(Stop::TimedOut) => {
             return finish_tool_output_sanitized(
                 &format!("$ {display_cmd}"),
                 Some(format!(
-                    "\n[command timed out after {timeout_ms}ms]\n\nExit code: -1"
+                    "\n[command timed out after {}]\n\nExit code: -1",
+                    choreo_shared::quantity::format_duration(
+                        std::time::Duration::from_millis(timeout_ms),
+                        None
+                    )
                 )),
             );
         }
@@ -493,7 +499,7 @@ mod tests {
         let output = shell_output(b"some output", b"", std::process::ExitStatus::from_raw(0));
         assert_eq!(
             format_shell_output("sleep 10", &output, 5000, Some(Stop::TimedOut)),
-            "$ sleep 10\n\n[command timed out after 5000ms]\n\nExit code: -1",
+            "$ sleep 10\n\n[command timed out after 5 s]\n\nExit code: -1",
         );
     }
 

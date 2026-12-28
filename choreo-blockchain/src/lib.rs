@@ -201,13 +201,9 @@ where
     F: std::future::Future<Output = Result<T, BlockchainError>>,
 {
     tokio::time::timeout(timeout, fut).await.map_err(|_| {
-        // Sub-second budgets (tests) report millis; the production 30s budget
-        // reports seconds — the number stays honest at both scales.
-        let rendered = if timeout.as_secs() >= 1 {
-            format!("{} seconds", timeout.as_secs())
-        } else {
-            format!("{} ms", timeout.as_millis())
-        };
+        // The shared quantity formatter picks the unit, so the number stays
+        // honest at either scale.
+        let rendered = choreo_shared::quantity::format_duration(timeout, None);
         BlockchainError::Other(format!("RPC request timed out after {rendered}"))
     })?
 }

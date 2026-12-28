@@ -130,7 +130,12 @@ pub(crate) fn connect_entry(
         move || connect_and_list(&cfg, list_changes).map_err(|e| e.to_string()),
         timeout,
     )
-    .unwrap_or_else(|| Err(format!("did not connect within {}s", timeout.as_secs())))
+    .unwrap_or_else(|| {
+        Err(format!(
+            "did not connect within {}",
+            choreo_shared::quantity::format_duration(timeout, None)
+        ))
+    })
 }
 
 /// Run `work` on a dedicated thread and wait at most `timeout` for its result.

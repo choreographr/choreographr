@@ -773,7 +773,7 @@ mod tests {
 
         let timed_out = stop_message(Some(Stop::TimedOut), GIT_STEP, run.budget())
             .expect("a timed-out run is an error");
-        assert_eq!(timed_out, "git command timed out after 600s");
+        assert_eq!(timed_out, "git command timed out after 10 m");
 
         let cancelled = stop_message(Some(Stop::Cancelled), GIT_STEP, run.budget())
             .expect("a cancelled run is an error");

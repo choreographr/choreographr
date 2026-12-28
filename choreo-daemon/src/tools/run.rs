@@ -186,7 +186,10 @@ pub(crate) fn stop_message(stop: Option<Stop>, step: &str, budget: Duration) -> 
         // `run_child` reports a stop only for a trigger that actually fired on a
         // running child, so no stop means a real result.
         None => None,
-        Some(Stop::TimedOut) => Some(format!("{step} timed out after {}s", budget.as_secs())),
+        Some(Stop::TimedOut) => Some(format!(
+            "{step} timed out after {}",
+            choreo_shared::quantity::format_duration(budget, None)
+        )),
         Some(Stop::Cancelled) => Some(cancelled_message(step)),
     }
 }
@@ -455,7 +458,7 @@ mod tests {
         assert_eq!(stop_message(None, "compilation", minute), None);
         assert_eq!(
             stop_message(Some(Stop::TimedOut), "compilation", minute).as_deref(),
-            Some("compilation timed out after 60s"),
+            Some("compilation timed out after 1 m"),
             "a timeout names the step and the budget that expired"
         );
         assert_eq!(
@@ -466,7 +469,7 @@ mod tests {
         // The number is the budget the caller passes, not a hard-coded 60.
         assert_eq!(
             stop_message(Some(Stop::TimedOut), "git command", Duration::from_secs(5)).as_deref(),
-            Some("git command timed out after 5s")
+            Some("git command timed out after 5 s")
         );
 
         // A single-child tool passes the control's own budget — the number it
@@ -475,7 +478,7 @@ mod tests {
         let run = RunControl::direct(Duration::from_secs(600));
         assert_eq!(
             stop_message(Some(Stop::TimedOut), "compilation", run.budget()).as_deref(),
-            Some("compilation timed out after 600s")
+            Some("compilation timed out after 10 m")
         );
 
         // A multi-child call arms each child with `step_budget`, so the report
@@ -485,7 +488,7 @@ mod tests {
         let step_budget = Duration::from_secs(17);
         assert_eq!(
             stop_message(Some(Stop::TimedOut), "compilation", step_budget).as_deref(),
-            Some("compilation timed out after 17s"),
+            Some("compilation timed out after 17 s"),
             "the step's own clamped budget is the number that expired"
         );
         // The budget only fills the timeout clause: the other two outcomes name

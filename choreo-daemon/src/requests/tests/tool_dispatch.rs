@@ -106,7 +106,7 @@ fn execute_tool_timeout_message_names_the_budget() {
 
     assert!(result.is_error, "expected error: {}", result.content);
     assert!(
-        result.content.contains("timed out after 2s"),
+        result.content.contains("timed out after 2 s"),
         "the message must name the call's budget, not the deadline: {}",
         result.content
     );
@@ -160,10 +160,10 @@ fn drain_queued_empty_synthesizes_stop_message() {
         std::time::Instant::now(),
         "test invocation",
         &rx,
-        "tool '_test' timed out after 60s".to_string(),
+        "tool '_test' timed out after 1 m".to_string(),
         false,
     );
-    assert_eq!(output.content, "tool '_test' timed out after 60s");
+    assert_eq!(output.content, "tool '_test' timed out after 1 m");
     assert!(output.is_error);
     assert_eq!(output.invocation_description, "test invocation");
     assert!(!cancelled, "a timeout is not a request cancel");
@@ -395,15 +395,15 @@ fn timed_out_message_names_the_budget_not_the_outer_deadline() {
     // the tool's own stop vocabulary said 60s.
     assert_eq!(
         timed_out_message("sh", Some(Duration::from_secs(60))),
-        "tool 'sh' timed out after 60s",
+        "tool 'sh' timed out after 1 m",
     );
     // A call that runs unbounded has no number of its own, and its wait has no
     // deadline to fire: the generic guard is the only number it could carry.
     assert_eq!(
         timed_out_message("sh", None),
         format!(
-            "tool 'sh' timed out after {}s",
-            crate::tools::DEFAULT_TOOL_BUDGET.as_secs()
+            "tool 'sh' timed out after {}",
+            choreo_shared::quantity::format_duration(crate::tools::DEFAULT_TOOL_BUDGET, None)
         ),
     );
     // The rendering is NOT the deadline the wait arms: 65 is what `outer_deadline`
@@ -908,7 +908,10 @@ fn deadline_arm_fires_the_calls_cancel_signal() {
     // What the delivered message must say to prove it named the budget: these
     // calls are armed with a ZERO deadline, so no message that reported the
     // deadline could carry this number.
-    let budget_message = format!("timed out after {}s", DEADLINE_TEST_BUDGET.as_secs());
+    let budget_message = format!(
+        "timed out after {}",
+        choreo_shared::quantity::format_duration(DEADLINE_TEST_BUDGET, None)
+    );
     for round in 0..DEADLINE_REGRESSION_ROUNDS {
         let calls: Vec<_> = (0..DEADLINE_REGRESSION_BATCH)
             .map(|_| fixture.dispatch(Some(Duration::ZERO), Some(DEADLINE_TEST_BUDGET)))

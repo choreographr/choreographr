@@ -71,7 +71,13 @@ impl Tool for Exec {
             parts.push(format!(" Working directory: `{wd}`."));
         }
         if let Some(timeout) = args.timeout {
-            parts.push(format!(" Timeout: {timeout}ms."));
+            parts.push(format!(
+                " Timeout: {}.",
+                choreo_shared::quantity::format_duration(
+                    std::time::Duration::from_millis(timeout),
+                    None
+                )
+            ));
         }
         parts.concat()
     }
@@ -345,7 +351,7 @@ mod tests {
         };
         let desc = tool.describe_invocation(&args);
         assert!(desc.contains("Running command: `sleep 10`."));
-        assert!(desc.contains("Timeout: 30000ms."));
+        assert!(desc.contains("Timeout: 30 s."));
     }
 
     // ── Shell-syntax guard ────────────────────────────────────────────

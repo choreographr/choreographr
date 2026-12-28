@@ -99,7 +99,13 @@ impl Tool for Sh {
     fn describe_invocation(&self, args: &Self::Args) -> String {
         let mut parts = vec![format!("Running shell command: `{}`.", args.command)];
         if let Some(timeout) = args.timeout {
-            parts.push(format!(" Timeout: {timeout}ms."));
+            parts.push(format!(
+                " Timeout: {}.",
+                choreo_shared::quantity::format_duration(
+                    std::time::Duration::from_millis(timeout),
+                    None
+                )
+            ));
         }
         parts.concat()
     }

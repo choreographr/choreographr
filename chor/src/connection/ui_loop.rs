@@ -787,9 +787,9 @@ fn run_ui_loop(
                 "request timed out without a daemon reply"
             );
             app.set_status(format!(
-                "[daemon] {:?} timed out after {:.0}s",
+                "[daemon] {:?} timed out after {}",
                 timeout.kind,
-                timeout.elapsed.as_secs_f64()
+                choreo_shared::quantity::format_duration(timeout.elapsed, None)
             ));
             dirty = true;
         }

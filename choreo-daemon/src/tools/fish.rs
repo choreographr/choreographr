@@ -61,7 +61,13 @@ impl Tool for FishShell {
             parts.push(format!(" Working directory: `{wd}`."));
         }
         if let Some(timeout) = args.timeout {
-            parts.push(format!(" Timeout: {timeout}ms."));
+            parts.push(format!(
+                " Timeout: {}.",
+                choreo_shared::quantity::format_duration(
+                    std::time::Duration::from_millis(timeout),
+                    None
+                )
+            ));
         }
         parts.concat()
     }

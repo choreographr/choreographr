@@ -231,7 +231,10 @@ impl McpManager {
                 warn!(server = %slug, "MCP server did not connect within the budget");
                 self.failures.insert(
                     slug,
-                    format!("did not connect within {}s", budget.as_secs()),
+                    format!(
+                        "did not connect within {}",
+                        choreo_shared::quantity::format_duration(budget, None)
+                    ),
                 );
             }
         }
