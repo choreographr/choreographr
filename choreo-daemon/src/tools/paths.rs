@@ -12,7 +12,6 @@
 //! (`super`) owns.
 
 use super::sanitize::sanitize_name;
-use humfmt::{BytesOptions, bytes_with};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 
@@ -98,17 +97,14 @@ pub(crate) fn sha256_hex(content: &str) -> String {
     hex::encode(digest)
 }
 
-/// Formatting for byte sizes: binary (IEC) units with a separating space
-/// (`"1.5 KiB"`). humfmt trims trailing fractional zeros by default, so
-/// `1.0 KiB` renders as `1 KiB` and columns stay compact — exact `u128`
-/// integer arithmetic throughout.
-const BYTE_OPTIONS: BytesOptions = BytesOptions::new().binary().space(true);
-
 /// Human-readable byte size: `"512 B"`, `"1.5 KiB"`, `"100 MiB"`. Delegates
-/// to humfmt's byte formatter (binary units, separating space, trimmed
-/// fractional zeros) so the exact integer math lives in a maintained crate.
+/// to the shared [`choreo_shared::quantity::format_bytes`] formatter: IEC
+/// binary units with a separating space, rounding to at most two decimals and
+/// trimming trailing zeros (`1.0 KiB` renders as `1 KiB`, keeping columns
+/// compact). Using the shared formatter keeps the daemon's rendering in step
+/// with the CLI's byte parser.
 pub(crate) fn human_size(bytes: u64) -> String {
-    bytes_with(bytes, BYTE_OPTIONS).to_string()
+    choreo_shared::quantity::format_bytes(bytes, None)
 }
 
 /// Render a symlink's target for `name -> target` display, appending `/`
@@ -213,7 +209,8 @@ mod tests {
         assert_eq!(human_size(0), "0 B");
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1024), "1 KiB");
-        assert_eq!(human_size(1500), "1.5 KiB");
+        // 1500 / 1024 = 1.46484375, rounded to at most two decimals.
+        assert_eq!(human_size(1500), "1.46 KiB");
         assert_eq!(human_size(1024 * 1024), "1 MiB");
         assert_eq!(human_size(5 * 1024 * 1024), "5 MiB");
         assert_eq!(human_size(100 * 1024 * 1024), "100 MiB");

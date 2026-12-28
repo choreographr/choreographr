@@ -211,7 +211,7 @@ fn read_bounded(path: &Path) -> std::io::Result<Vec<u8>> {
             std::io::ErrorKind::InvalidData,
             format!(
                 "image exceeds the maximum source size of {}",
-                humfmt::bytes(MAX_SOURCE_BYTES as u64)
+                choreo_shared::quantity::format_bytes(MAX_SOURCE_BYTES as u64, None)
             ),
         ));
     }

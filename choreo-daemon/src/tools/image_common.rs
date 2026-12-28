@@ -19,7 +19,7 @@
 //! `display_image` and cannot drift.
 
 use super::image::{DisplayImageReturn, prepare_image_from_bytes};
-use super::{PreparedImage, ToolExecError, context::ToolContext, truncate_tool_output};
+use super::{PreparedImage, ToolExecError, context::ToolContext, human_size, truncate_tool_output};
 use crate::providers::ImageProviderHandle;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use choreo_ai_protocols::images::{ImageGenerationResult, OutputFormat};
@@ -222,7 +222,7 @@ pub(crate) fn finish_provider_image(
         .map_or_default(|p| format!("\nrevised prompt: {p}"));
     let text = truncate_tool_output(&format!(
         "{kind} image ({mime_type}, {width}x{height}, {}) via {model}{revised}",
-        humfmt::bytes(byte_len as u64),
+        human_size(byte_len as u64),
         model = result.model,
     ));
 

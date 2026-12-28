@@ -46,7 +46,7 @@ pub(super) fn map_mcp_result(result: &CallToolResult, attach_images: bool) -> Ma
                 let placeholder = format!(
                     "[Image: {} ({})]",
                     mime_type,
-                    humfmt::bytes(data.len() as u64)
+                    choreo_shared::quantity::format_bytes(data.len() as u64, None)
                 );
                 if attach_images {
                     let prepared =
@@ -78,7 +78,7 @@ pub(super) fn map_mcp_result(result: &CallToolResult, attach_images: bool) -> Ma
             McpContent::Audio { data, mime_type } => text_parts.push(format!(
                 "[Audio: {}, {} — not attached]",
                 mime_type,
-                humfmt::bytes(data.len() as u64)
+                choreo_shared::quantity::format_bytes(data.len() as u64, None)
             )),
             McpContent::Resource {
                 uri,

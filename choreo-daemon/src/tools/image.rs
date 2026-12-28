@@ -1,4 +1,4 @@
-use super::{PreparedImage, ToolExecError, context::ToolContext, truncate_tool_output};
+use super::{PreparedImage, ToolExecError, context::ToolContext, human_size, truncate_tool_output};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use choreo_keystore::ServiceCredential;
 use schemars::JsonSchema;
@@ -187,7 +187,7 @@ pub(crate) fn prepare_image_from_bytes(
             io::ErrorKind::InvalidInput,
             format!(
                 "image exceeds maximum allowed size of {}",
-                humfmt::bytes(MAX_DISPLAY_IMAGE_BYTES as u64),
+                human_size(MAX_DISPLAY_IMAGE_BYTES as u64),
             ),
         ));
     }
@@ -402,7 +402,7 @@ impl super::Tool for DisplayImage {
         );
         let text = truncate_tool_output(&format!(
             "displayed image ({mime_type}, {width}x{height}, {})",
-            humfmt::bytes(byte_len as u64),
+            human_size(byte_len as u64),
         ));
         info!(
             mime = %mime_type,
