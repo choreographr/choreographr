@@ -10,7 +10,7 @@ fn format_status_retrying() {
         max_attempts: 5,
         delay_ms: 3000,
     };
-    assert_eq!(format_status(&status), "retrying (2/5, 3s)");
+    assert_eq!(format_status(&status), "retrying (2/5, 3 s)");
 }
 
 #[test]
@@ -20,7 +20,7 @@ fn format_status_retrying_first_attempt() {
         max_attempts: 3,
         delay_ms: 1500,
     };
-    assert_eq!(format_status(&status), "retrying (1/3, 1s 500ms)");
+    assert_eq!(format_status(&status), "retrying (1/3, 1.5 s)");
 }
 
 #[test]
@@ -30,15 +30,15 @@ fn format_status_retrying_second() {
         max_attempts: 3,
         delay_ms: 2000,
     };
-    assert_eq!(format_status(&status), "retrying (2/3, 2s)");
+    assert_eq!(format_status(&status), "retrying (2/3, 2 s)");
 }
 
 // ── Cumulative token readouts (status bar + session detail) ──
 
 #[test]
 fn status_token_readout_small_counts_pass_through() {
-    // Below the 1_000 compact threshold humfmt renders verbatim, so small
-    // sessions read exactly like the raw counts used to.
+    // Below the 1_000 compact threshold the shared count formatter renders
+    // verbatim, so small sessions read exactly like the raw counts used to.
     let usage = TokenUsage {
         input_tokens: 847,
         output_tokens: 23,
@@ -51,10 +51,10 @@ fn status_token_readout_small_counts_pass_through() {
 
 #[test]
 fn status_token_readout_compacts_large_counts() {
-    // Above the threshold humfmt compacts with K/M suffixes, matching the
-    // context-fill readout beside it (e.g. "1.5K / 32K").  Values chosen
-    // from humfmt's documented outputs: 15_320 -> "15.3K", 1_280 -> "1.3K"
-    // (HalfUp at precision 1, trailing zero trimmed).
+    // Above the threshold the shared count formatter compacts with lowercase
+    // metric prefixes, matching the context-fill readout beside it (e.g.
+    // "1.5k / 32k").  At most two decimals, rounded half-up and trimmed:
+    // 15_320 -> "15.32k", 1_280 -> "1.28k".
     let usage = TokenUsage {
         input_tokens: 15_320,
         output_tokens: 1_280,
@@ -62,7 +62,7 @@ fn status_token_readout_compacts_large_counts() {
         cached_tokens: 0,
         cache_write_tokens: 0,
     };
-    assert_eq!(status_token_readout(&usage), "↑15.3K ↓1.3K");
+    assert_eq!(status_token_readout(&usage), "↑15.32k ↓1.28k");
 }
 
 #[test]
@@ -81,7 +81,7 @@ fn session_detail_tokens_line_compacts_and_keeps_label_alignment() {
     };
     assert_eq!(
         session_detail_tokens_line(&usage),
-        "Tokens:        15.3K in / 1.3K out (16.6K total)"
+        "Tokens:        15.32k in / 1.28k out (16.6k total)"
     );
 }
 
@@ -98,7 +98,7 @@ fn session_detail_tokens_line_annotates_cached_tokens_when_reported() {
     };
     assert_eq!(
         session_detail_tokens_line(&usage),
-        "Tokens:        15.3K in / 1.3K out (16.6K total) (10K cached)"
+        "Tokens:        15.32k in / 1.28k out (16.6k total) (10k cached)"
     );
 }
 

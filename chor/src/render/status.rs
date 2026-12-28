@@ -55,7 +55,10 @@ pub(crate) fn status_display(status: &SessionStatus) -> (String, Color) {
         } => (
             format!(
                 "retrying ({attempt}/{max_attempts}, {})",
-                humfmt::duration(std::time::Duration::from_millis(*delay_ms)),
+                choreo_shared::quantity::format_duration(
+                    std::time::Duration::from_millis(*delay_ms),
+                    None,
+                ),
             ),
             Color::Magenta,
         ),

@@ -476,15 +476,24 @@ fn render_chat(frame: &mut Frame<'_>, app: &mut App) -> Rect {
                     };
                     format!(
                         "{} / {} ({})",
-                        humfmt::number(current),
-                        humfmt::number(limit),
+                        choreo_shared::quantity::format_count(u64::from(current), None),
+                        choreo_shared::quantity::format_count(u64::from(limit), None),
                         humfmt::percent(ratio),
                     )
                 }
                 (Some(limit), None) => {
-                    format!("0 / {} ({})", humfmt::number(limit), humfmt::percent(0.0))
+                    format!(
+                        "0 / {} ({})",
+                        choreo_shared::quantity::format_count(u64::from(limit), None),
+                        humfmt::percent(0.0)
+                    )
                 }
-                (None, Some(current)) => format!("{} / ?", humfmt::number(current)),
+                (None, Some(current)) => {
+                    format!(
+                        "{} / ?",
+                        choreo_shared::quantity::format_count(u64::from(current), None)
+                    )
+                }
                 (None, None) => String::new(),
             }
         };

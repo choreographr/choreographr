@@ -343,15 +343,19 @@ fn render_session_detail_view(frame: &mut Frame<'_>, app: &mut App) {
                     };
                     format!(
                         "Context:       {} / {} ({})",
-                        humfmt::number(current),
-                        humfmt::number(limit),
+                        choreo_shared::quantity::format_count(u64::from(current), None),
+                        choreo_shared::quantity::format_count(u64::from(limit), None),
                         humfmt::percent(ratio),
                     )
                 }
-                (Some(limit), None) => {
-                    format!("Context:       ? / {}", humfmt::number(limit))
-                }
-                (None, Some(current)) => format!("Context:       {} / ?", humfmt::number(current)),
+                (Some(limit), None) => format!(
+                    "Context:       ? / {}",
+                    choreo_shared::quantity::format_count(u64::from(limit), None)
+                ),
+                (None, Some(current)) => format!(
+                    "Context:       {} / ?",
+                    choreo_shared::quantity::format_count(u64::from(current), None)
+                ),
                 (None, None) => "Context:       unknown".to_string(),
             }),
             Line::from(format!("Status:        {}", format_status(&detail.status))),
