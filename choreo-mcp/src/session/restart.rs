@@ -89,32 +89,43 @@ impl RestartPolicy {
 
 /// Owns a dispatcher's reconnect state and runs the blocking part off the loop.
 ///
-/// The dispatcher drives this from within its server `current_thread` runtime:
-/// [`note_failure`] charges the budget and, when allowed, spawns a task on that
-/// runtime that sleeps the backoff and awaits the factory; the task sends its
-/// `Result` back over a channel the dispatcher `select!`s on. The dispatcher
-/// keeps servicing commands while the task runs, and promotes queued calls only
-/// once a fresh engine arrives ([`take_result`]) — new calls are parked
-/// meanwhile rather than spawned against the dead engine.
+/// The reconnector owns the runtime handle it was constructed with (the server's
+/// `current_thread` runtime, captured by the dispatcher): [`note_failure`]
+/// charges the budget and, when allowed, spawns a task onto that runtime that
+/// sleeps the backoff and awaits the factory; the task sends its `Result` back
+/// over a channel the dispatcher `select!`s on. Because the handle is explicit,
+/// `note_failure` is safe to call from any thread and does not depend on an
+/// ambient runtime context. The dispatcher keeps servicing commands while the
+/// task runs, and promotes queued calls only once a fresh engine arrives
+/// ([`take_result`]) — new calls are parked meanwhile rather than spawned
+/// against the dead engine.
 ///
 /// [`note_failure`]: Self::note_failure
 /// [`take_result`]: Self::take_result
 pub(super) struct Reconnector {
     policy: RestartPolicy,
     factory: EngineFactory,
+    /// The server runtime the reconnect task is spawned onto — explicit so
+    /// [`note_failure`](Self::note_failure) does not rely on an ambient runtime.
+    handle: tokio::runtime::Handle,
     in_flight: bool,
     tx: UnboundedSender<Result<Arc<dyn McpEngine>, McpError>>,
     rx: UnboundedReceiver<Result<Arc<dyn McpEngine>, McpError>>,
 }
 
 impl Reconnector {
-    /// Build a reconnector around `factory`, sharing the `Arc` factory with the
-    /// reconnect tasks it spawns.
-    pub(super) fn new(factory: EngineFactory, policy: RestartPolicy) -> Self {
+    /// Build a reconnector around `factory` and the server runtime `handle`,
+    /// sharing the `Arc` factory with the reconnect tasks it spawns.
+    pub(super) fn new(
+        factory: EngineFactory,
+        policy: RestartPolicy,
+        handle: tokio::runtime::Handle,
+    ) -> Self {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             policy,
             factory,
+            handle,
             in_flight: false,
             tx,
             rx,
@@ -154,8 +165,8 @@ impl Reconnector {
     /// one rebuild, not N. When the budget is spent the policy returns `None`
     /// and no task is spawned.
     ///
-    /// Must be called from within the server's runtime context (the dispatcher
-    /// loop), because `tokio::spawn` requires one.
+    /// Spawns the task onto the runtime handle captured at construction, so it
+    /// is safe to call from any thread and needs no ambient runtime context.
     pub(super) fn note_failure(&mut self) {
         if self.in_flight {
             return;
@@ -166,7 +177,7 @@ impl Reconnector {
         self.in_flight = true;
         let factory = Arc::clone(&self.factory);
         let tx = self.tx.clone();
-        tokio::spawn(async move {
+        self.handle.spawn(async move {
             // Skip the sleep entirely when the backoff is zero, which is how the
             // unit tests keep the reconnect path free of any time-based wait.
             if !backoff.is_zero() {

@@ -336,7 +336,10 @@ fn restart_policy_zero_disables_reconnect() {
     // factory is never called.
     let factory_calls = Arc::new(AtomicUsize::new(0));
     let factory = counting_factory(Arc::clone(&factory_calls));
-    let mut reconnector = Reconnector::new(factory, RestartPolicy::new(0));
+    // The reconnector needs an explicit runtime handle even though max_restarts
+    // of 0 means it never spawns a task here.
+    let rt = crate::runtime::server_runtime().expect("server runtime");
+    let mut reconnector = Reconnector::new(factory, RestartPolicy::new(0), rt.handle().clone());
     reconnector.note_failure();
     assert!(
         !reconnector.is_in_flight(),
@@ -393,7 +396,11 @@ fn batched_transport_failures_reconnect_once() {
         let mut current = Arc::clone(&engine);
         let factory_calls = Arc::new(AtomicUsize::new(0));
         let factory = counting_factory(Arc::clone(&factory_calls));
-        let mut reconnector = Reconnector::new(factory, zero_backoff_policy());
+        let mut reconnector = Reconnector::new(
+            factory,
+            zero_backoff_policy(),
+            tokio::runtime::Handle::current(),
+        );
         let mut gate = CallGate::new(4);
         assert!(gate.admit() && gate.admit());
         let mut inflight = HashMap::new();
@@ -446,7 +453,11 @@ fn straggler_failure_after_reconnect_does_not_reconnect_again() {
         let mut current = Arc::clone(&engine);
         let factory_calls = Arc::new(AtomicUsize::new(0));
         let factory = counting_factory(Arc::clone(&factory_calls));
-        let mut reconnector = Reconnector::new(factory, zero_backoff_policy());
+        let mut reconnector = Reconnector::new(
+            factory,
+            zero_backoff_policy(),
+            tokio::runtime::Handle::current(),
+        );
         let mut gate = CallGate::new(4);
         let mut inflight = HashMap::new();
         let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -524,6 +535,7 @@ fn restart_budget_is_not_reset_by_a_reconnect_alone() {
                 base_backoff: Duration::ZERO,
                 failures: 0,
             },
+            tokio::runtime::Handle::current(),
         );
         let mut gate = CallGate::new(4);
         let mut inflight = HashMap::new();
@@ -599,6 +611,7 @@ fn clean_completion_resets_the_restart_budget() {
                 base_backoff: Duration::ZERO,
                 failures: 0,
             },
+            tokio::runtime::Handle::current(),
         );
         let mut gate = CallGate::new(4);
         let mut inflight = HashMap::new();
@@ -662,6 +675,7 @@ fn timeout_completion_does_not_reset_the_restart_budget() {
     let current = Arc::clone(&engine);
     let factory = counting_factory(Arc::new(AtomicUsize::new(0)));
     // Seed a non-zero failure count directly so a spurious reset is observable.
+    let rt = crate::runtime::server_runtime().expect("server runtime");
     let mut reconnector = Reconnector::new(
         factory,
         RestartPolicy {
@@ -669,6 +683,7 @@ fn timeout_completion_does_not_reset_the_restart_budget() {
             base_backoff: Duration::ZERO,
             failures: 2,
         },
+        rt.handle().clone(),
     );
     let mut gate = CallGate::new(4);
     let mut inflight = HashMap::new();
@@ -710,6 +725,7 @@ fn cancelled_completion_does_not_reset_the_restart_budget() {
     let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
     let current = Arc::clone(&engine);
     let factory = counting_factory(Arc::new(AtomicUsize::new(0)));
+    let rt = crate::runtime::server_runtime().expect("server runtime");
     let mut reconnector = Reconnector::new(
         factory,
         RestartPolicy {
@@ -717,6 +733,7 @@ fn cancelled_completion_does_not_reset_the_restart_budget() {
             base_backoff: Duration::ZERO,
             failures: 2,
         },
+        rt.handle().clone(),
     );
     let mut gate = CallGate::new(4);
     let mut inflight = HashMap::new();
@@ -758,6 +775,7 @@ fn completed_exchange_resets_the_restart_budget() {
     let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
     let current = Arc::clone(&engine);
     let factory = counting_factory(Arc::new(AtomicUsize::new(0)));
+    let rt = crate::runtime::server_runtime().expect("server runtime");
     let mut reconnector = Reconnector::new(
         factory,
         RestartPolicy {
@@ -765,6 +783,7 @@ fn completed_exchange_resets_the_restart_budget() {
             base_backoff: Duration::ZERO,
             failures: 2,
         },
+        rt.handle().clone(),
     );
     let mut gate = CallGate::new(4);
     let mut inflight = HashMap::new();

@@ -127,7 +127,11 @@ pub(super) fn run_dispatcher(
 ) {
     rt.block_on(async move {
         let mut engine = initial;
-        let mut reconnector = Reconnector::new(factory, RestartPolicy::new(max_restarts));
+        let mut reconnector = Reconnector::new(
+            factory,
+            RestartPolicy::new(max_restarts),
+            tokio::runtime::Handle::current(),
+        );
         let mut inflight: HashMap<u64, (CancelToken, u64)> = HashMap::new();
         let mut queued: VecDeque<QueuedCall> = VecDeque::new();
         let mut gate = CallGate::new(max_concurrent_calls);
@@ -165,7 +169,15 @@ pub(super) fn run_dispatcher(
             // empty), so there is no polling.
             let next_deadline = queued.iter().map(|c| c.deadline).min();
 
+            // `biased;` polls the arms in order, making the command arm win
+            // deterministically the instant a command is ready instead of losing a
+            // random coin flip to another ready arm. A `CancelSession` or `Shutdown`
+            // must be observed immediately. Biasing toward commands cannot starve
+            // slot accounting or reaping: every loop iteration drains completions
+            // and reaps/pumps queued calls at the top via `apply_completions(None,
+            // ..)`, `expire_queued`, and `pump_queued` before the select waits again.
             let event = tokio::select! {
+                biased;
                 cmd = cmd_rx.recv() => LoopEvent::Command(cmd),
                 done = done_rx.recv() => LoopEvent::Done(done),
                 result = reconnector.receiver().recv() => LoopEvent::Reconnected(result),
