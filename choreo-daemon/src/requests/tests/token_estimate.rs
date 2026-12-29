@@ -69,6 +69,37 @@ fn estimate_prompt_tokens_counts_content() {
     );
 }
 
+/// The tokenizer runs single-threaded: no `tiktoken-N` worker thread may be
+/// started even for a message past the crate's 32 KiB parallel threshold. The
+/// pool is created lazily on the first such count, so a fresh process (nextest
+/// runs one test per process) is the right place to observe it.
+#[test]
+#[cfg(target_os = "linux")]
+fn estimate_prompt_tokens_does_not_start_tiktoken_workers() {
+    // 60 000 bytes: above tiktoken's 32 KiB parallel threshold, so without
+    // `set_parallelism(1)` this count would spawn worker threads for its chunks.
+    let big = "word ".repeat(12_000);
+    let messages = vec![ChatRequestMessage::simple("user", big)];
+    let (_, estimated) = estimate_prompt_tokens("gpt-4", &messages, &[]);
+    assert!(
+        estimated > 0,
+        "expected a positive estimate, got {estimated}"
+    );
+
+    let mut workers: Vec<String> = std::fs::read_dir("/proc/self/task")
+        .expect("read /proc/self/task")
+        .filter_map(Result::ok)
+        .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
+        .map(|name| name.trim().to_string())
+        .filter(|name| name.starts_with("tiktoken-"))
+        .collect();
+    workers.sort();
+    assert!(
+        workers.is_empty(),
+        "the parallel-counting pool must stay off; spawned: {workers:?}"
+    );
+}
+
 #[test]
 fn estimate_prompt_tokens_counts_reasoning_artifact() {
     let base_messages = vec![

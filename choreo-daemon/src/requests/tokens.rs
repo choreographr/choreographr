@@ -10,7 +10,32 @@
 //! instead of inside the loop's per-turn body.
 use crate::reasoning::reasoning_artifact_tokens;
 use choreo_ai_protocols::openai::{ChatRequestMessage, ChatToolDefinition};
+use std::sync::Once;
 use tracing::warn;
+
+/// One-time process setup: the tokenizer's parallel-counting pool is turned
+/// off.
+///
+/// `tiktoken` counts a text of 32 KiB or more on a lazily created process-wide
+/// worker pool of up to `available_parallelism() - 1` threads named
+/// `tiktoken-N`, spawned on the first such text and parked for the life of the
+/// process (each also holding its own per-thread piece cache). The estimate
+/// here is sub-millisecond — a walk over 200 × 2 KiB messages takes under a
+/// millisecond — and the parallel path only engages on a single message of
+/// 32 KiB or more, so the pool buys microseconds on a rare input while leaving
+/// that many idle threads in the daemon.
+///
+/// `set_parallelism(1)` turns the pool off: every count runs on the calling
+/// thread and no worker thread is ever started. The count is unchanged — the
+/// crate's chunked path is defined to return the same token ids — and the
+/// setting is process-global, applied to calls that start after it.
+fn init_tokenizer() {
+    TOKENIZER_INIT.call_once(|| tiktoken::set_parallelism(1));
+}
+
+/// Guards [`init_tokenizer`]; the tiktoken parallelism setting is a process-wide
+/// static, so it is written exactly once and before the first count.
+static TOKENIZER_INIT: Once = Once::new();
 
 /// Estimate the number of prompt tokens for the current request using
 /// tiktoken.  Returns a (encoding, `estimated_tokens`) pair so the caller
@@ -20,6 +45,8 @@ use tracing::warn;
 /// before the first count: the call is `OnceLock`-backed and idempotent, so
 /// the one-time table construction is paid once per encoding up front rather
 /// than lazily inside the first texts that need it. Token ids are unchanged.
+/// The first call also runs [`init_tokenizer`], which turns tiktoken's
+/// long-text worker pool off for the process — see that function for why.
 ///
 /// The estimate counts the `messages` slice as-is, which is the FULL visible
 /// conversation. For a chained request (`previous_response_id` set) that is
@@ -40,6 +67,8 @@ pub(crate) fn estimate_prompt_tokens(
     let encoding =
         tiktoken::encoding_for_model(model).or_else(|| tiktoken::get_encoding("cl100k_base"));
     let estimated = if let Some(enc) = &encoding {
+        init_tokenizer();
+
         // Materialize the encoding's lookup tables before counting anything.
         // `prepare` is `OnceLock`-backed and idempotent and does not change
         // token ids; calling it here gathers the one-time build (tens of ms
