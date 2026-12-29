@@ -1,18 +1,19 @@
-//! Bounded transport-reconnect policy and its off-loop reconnect worker.
+//! Bounded transport-reconnect policy and its off-loop reconnect task.
 //!
 //! A dispatcher whose engine's transport dies must rebuild the connection. Both
-//! the backoff sleep and the rebuild itself would otherwise run on the
-//! dispatcher thread and wedge it — it could not service `CancelSession`,
+//! the backoff sleep and the rebuild itself would otherwise run inline on the
+//! dispatcher loop and wedge it — it could not service `CancelSession`,
 //! `Shutdown`, or new calls while it waited (up to the backoff plus the connect
-//! duration). [`Reconnector`] instead runs the backoff and the rebuild on a
-//! detached worker thread and hands the fresh engine back over a channel, so
-//! the dispatcher keeps draining commands throughout a reconnect.
+//! duration). [`Reconnector`] instead spawns the backoff and the rebuild as a
+//! task on the server's own `current_thread` runtime and hands the fresh engine
+//! back over a channel, so the dispatcher loop keeps draining commands
+//! throughout a reconnect. The backoff is a `tokio` timer, not a thread sleep.
 
 use crate::error::McpError;
 use crate::session::{EngineFactory, McpEngine};
-use crossbeam_channel::{Receiver, Sender};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
 /// Restart policy for a dispatcher whose engine's transport dies.
 ///
@@ -86,39 +87,31 @@ impl RestartPolicy {
     }
 }
 
-/// A shared, cloneable engine factory.
-///
-/// The dispatcher's boxed [`EngineFactory`] is widened to an `Arc` so the
-/// reconnect worker thread can own a clone while the dispatcher keeps its own;
-/// the worker calls it to build a fresh engine off the dispatcher thread.
-pub(super) type SharedFactory = Arc<dyn Fn() -> Result<Arc<dyn McpEngine>, McpError> + Send + Sync>;
-
 /// Owns a dispatcher's reconnect state and runs the blocking part off the loop.
 ///
-/// The dispatcher drives this from its own thread: [`note_failure`] charges the
-/// budget and, when allowed, spawns a detached worker that sleeps the backoff
-/// and calls the factory; the worker sends its `Result` back over a channel the
-/// dispatcher `select!`s on. The dispatcher keeps servicing commands while the
-/// worker runs, and promotes queued calls only once a fresh engine arrives
-/// ([`take_result`]) — new calls are parked meanwhile rather than spawned
-/// against the dead engine.
+/// The dispatcher drives this from within its server `current_thread` runtime:
+/// [`note_failure`] charges the budget and, when allowed, spawns a task on that
+/// runtime that sleeps the backoff and awaits the factory; the task sends its
+/// `Result` back over a channel the dispatcher `select!`s on. The dispatcher
+/// keeps servicing commands while the task runs, and promotes queued calls only
+/// once a fresh engine arrives ([`take_result`]) — new calls are parked
+/// meanwhile rather than spawned against the dead engine.
 ///
 /// [`note_failure`]: Self::note_failure
 /// [`take_result`]: Self::take_result
 pub(super) struct Reconnector {
     policy: RestartPolicy,
-    factory: SharedFactory,
+    factory: EngineFactory,
     in_flight: bool,
-    tx: Sender<Result<Arc<dyn McpEngine>, McpError>>,
-    rx: Receiver<Result<Arc<dyn McpEngine>, McpError>>,
+    tx: UnboundedSender<Result<Arc<dyn McpEngine>, McpError>>,
+    rx: UnboundedReceiver<Result<Arc<dyn McpEngine>, McpError>>,
 }
 
 impl Reconnector {
-    /// Build a reconnector around `factory`, sharing the boxed factory with the
-    /// worker threads it spawns.
+    /// Build a reconnector around `factory`, sharing the `Arc` factory with the
+    /// reconnect tasks it spawns.
     pub(super) fn new(factory: EngineFactory, policy: RestartPolicy) -> Self {
-        let factory: SharedFactory = Arc::from(factory);
-        let (tx, rx) = crossbeam_channel::unbounded();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             policy,
             factory,
@@ -128,21 +121,23 @@ impl Reconnector {
         }
     }
 
-    /// Whether a reconnect worker is currently running.
+    /// Whether a reconnect task is currently running.
     ///
     /// While true the dispatcher parks new calls instead of spawning them
     /// against the dead engine, and defers promoting queued calls until the
-    /// worker reports back.
+    /// task reports back.
     pub(super) fn is_in_flight(&self) -> bool {
         self.in_flight
     }
 
-    /// The channel the reconnect worker reports its result on.
+    /// The channel the reconnect task reports its result on.
     ///
-    /// Cloned into the dispatcher's `select!` so the loop can observe a finished
-    /// reconnect without borrowing `self` across an arm that mutates it.
-    pub(super) fn receiver(&self) -> &Receiver<Result<Arc<dyn McpEngine>, McpError>> {
-        &self.rx
+    /// Borrowed by the dispatcher's `select!` so the loop can observe a finished
+    /// reconnect without mutating `self` inside the select arms.
+    pub(super) fn receiver(
+        &mut self,
+    ) -> &mut UnboundedReceiver<Result<Arc<dyn McpEngine>, McpError>> {
+        &mut self.rx
     }
 
     /// Reset the consecutive-failure budget on a genuinely completed exchange.
@@ -151,13 +146,16 @@ impl Reconnector {
     }
 
     /// Charge one transport-failure incident and, if the budget allows, start a
-    /// reconnect on a detached worker thread.
+    /// reconnect task on the server's runtime.
     ///
     /// Idempotent while a reconnect is already running: a whole batch of calls
     /// lost on one dead transport reports a failure per notice, but only the
-    /// first (with no worker yet in flight) spawns the worker, so N lost calls
-    /// cost one rebuild, not N. When the budget is spent the policy returns
-    /// `None` and no worker is spawned.
+    /// first (with no task yet in flight) spawns the task, so N lost calls cost
+    /// one rebuild, not N. When the budget is spent the policy returns `None`
+    /// and no task is spawned.
+    ///
+    /// Must be called from within the server's runtime context (the dispatcher
+    /// loop), because `tokio::spawn` requires one.
     pub(super) fn note_failure(&mut self) {
         if self.in_flight {
             return;
@@ -168,17 +166,17 @@ impl Reconnector {
         self.in_flight = true;
         let factory = Arc::clone(&self.factory);
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        tokio::spawn(async move {
             // Skip the sleep entirely when the backoff is zero, which is how the
             // unit tests keep the reconnect path free of any time-based wait.
             if !backoff.is_zero() {
-                std::thread::sleep(backoff);
+                tokio::time::sleep(backoff).await;
             }
-            let _ = tx.send(factory());
+            let _ = tx.send(factory().await);
         });
     }
 
-    /// Consume a reconnect worker's result, clearing the in-flight flag.
+    /// Consume a reconnect task's result, clearing the in-flight flag.
     ///
     /// Returns the fresh engine on success (the dispatcher adopts it); logs and
     /// returns `None` on a failed rebuild, leaving the old engine in place so a

@@ -316,7 +316,6 @@ mod tests {
 
     #[test]
     fn next_server_event_closes_then_pends() {
-        crate::runtime::init().expect("runtime init");
         let (tx, rx) = tokio::sync::broadcast::channel::<ServerEvent>(1);
         // Dropping the only sender closes the channel.
         drop(tx);

@@ -170,8 +170,8 @@ fn spawn_with_cap(
     engine: Arc<MockEngine>,
     cap: usize,
 ) -> (McpServerHandle, std::thread::JoinHandle<()>) {
-    crate::runtime::init().expect("runtime init");
-    let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+    let rt = crate::runtime::server_runtime().expect("server runtime");
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
     let handle = McpServerHandle {
         cmd_tx,
         name: "mock".into(),
@@ -180,13 +180,16 @@ fn spawn_with_cap(
         resources: false,
     };
     let factory_engine = Arc::clone(&engine);
-    let factory: EngineFactory =
-        Box::new(move || Ok(Arc::clone(&factory_engine) as Arc<dyn McpEngine>));
+    let factory: EngineFactory = Arc::new(move || {
+        let engine = Arc::clone(&factory_engine) as Arc<dyn McpEngine>;
+        Box::pin(async move { Ok(engine) })
+    });
     let join = std::thread::spawn(move || {
         run_dispatcher(
+            rt,
             engine as Arc<dyn McpEngine>,
             factory,
-            &cmd_rx,
+            cmd_rx,
             cap,
             crate::DEFAULT_MAX_RESTARTS,
         );
@@ -329,7 +332,7 @@ fn restart_policy_backoff_is_capped() {
 #[test]
 fn restart_policy_zero_disables_reconnect() {
     // A `max_restarts` of 0 must leave the engine untouched: the very first
-    // failure already exceeds the budget, so no worker is ever spawned and the
+    // failure already exceeds the budget, so no task is ever spawned and the
     // factory is never called.
     let factory_calls = Arc::new(AtomicUsize::new(0));
     let factory = counting_factory(Arc::clone(&factory_calls));
@@ -337,7 +340,7 @@ fn restart_policy_zero_disables_reconnect() {
     reconnector.note_failure();
     assert!(
         !reconnector.is_in_flight(),
-        "no reconnect worker is spawned when max_restarts is 0"
+        "no reconnect task is spawned when max_restarts is 0"
     );
     assert_eq!(
         factory_calls.load(Ordering::SeqCst),
@@ -358,22 +361,24 @@ fn zero_backoff_policy() -> RestartPolicy {
 
 /// A factory that rebuilds a fresh mock engine and counts its invocations.
 fn counting_factory(counter: Arc<AtomicUsize>) -> EngineFactory {
-    Box::new(move || {
+    Arc::new(move || {
         counter.fetch_add(1, Ordering::SeqCst);
-        Ok(Arc::new(MockEngine::new(vec![], ok_result())) as Arc<dyn McpEngine>)
+        let fresh: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
+        Box::pin(async move { Ok(fresh) })
     })
 }
 
-/// Drive a reconnect to completion deterministically: block on the worker's
-/// result and swap in the fresh engine when it built one.
+/// Drive a reconnect to completion deterministically: await the task's result
+/// and swap in the fresh engine when it built one.
 ///
-/// The worker always sends exactly one result, so a blocking `recv` is
+/// The task always sends exactly one result, so an awaited `recv` is
 /// deterministic — never a `recv_timeout`/sleep poll (forbidden in unit tests).
-fn await_reconnect(reconnector: &mut Reconnector, current: &mut Arc<dyn McpEngine>) {
+async fn await_reconnect(reconnector: &mut Reconnector, current: &mut Arc<dyn McpEngine>) {
     let result = reconnector
         .receiver()
         .recv()
-        .expect("reconnect worker always sends its result");
+        .await
+        .expect("reconnect task always sends its result");
     if let Some(fresh) = reconnector.take_result(result) {
         *current = fresh;
     }
@@ -381,259 +386,271 @@ fn await_reconnect(reconnector: &mut Reconnector, current: &mut Arc<dyn McpEngin
 
 #[test]
 fn batched_transport_failures_reconnect_once() {
-    // Two calls lost on the same transport: the drain batch must spawn exactly
-    // one reconnect worker, not one per notice.
-    let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
-    let mut current = Arc::clone(&engine);
-    let factory_calls = Arc::new(AtomicUsize::new(0));
-    let factory = counting_factory(Arc::clone(&factory_calls));
-    let mut reconnector = Reconnector::new(factory, zero_backoff_policy());
-    let mut gate = CallGate::new(4);
-    assert!(gate.admit() && gate.admit());
-    let mut inflight = HashMap::new();
-    inflight.insert(1, (CancelToken::new(), 7));
-    inflight.insert(2, (CancelToken::new(), 7));
+    crate::runtime::block_on(async {
+        // Two calls lost on the same transport: the drain batch must spawn exactly
+        // one reconnect task, not one per notice.
+        let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
+        let mut current = Arc::clone(&engine);
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_factory(Arc::clone(&factory_calls));
+        let mut reconnector = Reconnector::new(factory, zero_backoff_policy());
+        let mut gate = CallGate::new(4);
+        assert!(gate.admit() && gate.admit());
+        let mut inflight = HashMap::new();
+        inflight.insert(1, (CancelToken::new(), 7));
+        inflight.insert(2, (CancelToken::new(), 7));
 
-    let (done_tx, done_rx) = crossbeam_channel::unbounded();
-    for call_id in [1u64, 2] {
-        done_tx
-            .send(Done {
-                call_id: Some(call_id),
-                outcome: DoneOutcome::TransportFailed,
-                engine: Arc::clone(&engine),
-            })
-            .expect("send done");
-    }
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
+        for call_id in [1u64, 2] {
+            done_tx
+                .send(Done {
+                    call_id: Some(call_id),
+                    outcome: DoneOutcome::TransportFailed,
+                    engine: Arc::clone(&engine),
+                })
+                .expect("send done");
+        }
 
-    apply_completions(
-        None,
-        &done_rx,
-        &mut inflight,
-        &mut gate,
-        &mut reconnector,
-        &current,
-    );
+        apply_completions(
+            None,
+            &mut done_rx,
+            &mut inflight,
+            &mut gate,
+            &mut reconnector,
+            &current,
+        );
 
-    assert!(inflight.is_empty(), "every completed call is dropped");
-    assert_eq!(gate.active, 0, "every completed call frees its slot");
-    assert!(
-        reconnector.is_in_flight(),
-        "the batch starts exactly one reconnect worker"
-    );
-    await_reconnect(&mut reconnector, &mut current);
-    assert_eq!(
-        factory_calls.load(Ordering::SeqCst),
-        1,
-        "one dead transport must cost exactly one reconnect, not one per call"
-    );
+        assert!(inflight.is_empty(), "every completed call is dropped");
+        assert_eq!(gate.active, 0, "every completed call frees its slot");
+        assert!(
+            reconnector.is_in_flight(),
+            "the batch starts exactly one reconnect task"
+        );
+        await_reconnect(&mut reconnector, &mut current).await;
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            1,
+            "one dead transport must cost exactly one reconnect, not one per call"
+        );
+    })
+    .expect("runtime");
 }
 
 #[test]
 fn straggler_failure_after_reconnect_does_not_reconnect_again() {
-    // A call that ran against an engine since replaced by an earlier
-    // failure's reconnect is a straggler: it frees its slot but must not
-    // trigger a second reconnect for the same incident.
-    let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
-    let mut current = Arc::clone(&engine);
-    let factory_calls = Arc::new(AtomicUsize::new(0));
-    let factory = counting_factory(Arc::clone(&factory_calls));
-    let mut reconnector = Reconnector::new(factory, zero_backoff_policy());
-    let mut gate = CallGate::new(4);
-    let mut inflight = HashMap::new();
-    let (done_tx, done_rx) = crossbeam_channel::unbounded();
+    crate::runtime::block_on(async {
+        // A call that ran against an engine since replaced by an earlier
+        // failure's reconnect is a straggler: it frees its slot but must not
+        // trigger a second reconnect for the same incident.
+        let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
+        let mut current = Arc::clone(&engine);
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_factory(Arc::clone(&factory_calls));
+        let mut reconnector = Reconnector::new(factory, zero_backoff_policy());
+        let mut gate = CallGate::new(4);
+        let mut inflight = HashMap::new();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
 
-    // First batch: one failure reconnects the engine (bumping its identity).
-    assert!(gate.admit());
-    inflight.insert(1, (CancelToken::new(), 7));
-    done_tx
-        .send(Done {
-            call_id: Some(1),
-            outcome: DoneOutcome::TransportFailed,
-            engine: Arc::clone(&engine),
-        })
-        .expect("send done");
-    apply_completions(
-        None,
-        &done_rx,
-        &mut inflight,
-        &mut gate,
-        &mut reconnector,
-        &current,
-    );
-    await_reconnect(&mut reconnector, &mut current);
-    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        // First batch: one failure reconnects the engine (bumping its identity).
+        assert!(gate.admit());
+        inflight.insert(1, (CancelToken::new(), 7));
+        done_tx
+            .send(Done {
+                call_id: Some(1),
+                outcome: DoneOutcome::TransportFailed,
+                engine: Arc::clone(&engine),
+            })
+            .expect("send done");
+        apply_completions(
+            None,
+            &mut done_rx,
+            &mut inflight,
+            &mut gate,
+            &mut reconnector,
+            &current,
+        );
+        await_reconnect(&mut reconnector, &mut current).await;
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
 
-    // Second batch: a straggler carrying the OLD engine must not reconnect.
-    assert!(gate.admit());
-    inflight.insert(2, (CancelToken::new(), 7));
-    done_tx
-        .send(Done {
-            call_id: Some(2),
-            outcome: DoneOutcome::TransportFailed,
-            engine: Arc::clone(&engine),
-        })
-        .expect("send done");
-    apply_completions(
-        None,
-        &done_rx,
-        &mut inflight,
-        &mut gate,
-        &mut reconnector,
-        &current,
-    );
+        // Second batch: a straggler carrying the OLD engine must not reconnect.
+        assert!(gate.admit());
+        inflight.insert(2, (CancelToken::new(), 7));
+        done_tx
+            .send(Done {
+                call_id: Some(2),
+                outcome: DoneOutcome::TransportFailed,
+                engine: Arc::clone(&engine),
+            })
+            .expect("send done");
+        apply_completions(
+            None,
+            &mut done_rx,
+            &mut inflight,
+            &mut gate,
+            &mut reconnector,
+            &current,
+        );
 
-    assert!(inflight.is_empty());
-    assert!(
-        !reconnector.is_in_flight(),
-        "a straggler does not start a reconnect"
-    );
-    assert_eq!(
-        factory_calls.load(Ordering::SeqCst),
-        1,
-        "a straggler from an already-handled incident must not reconnect again"
-    );
+        assert!(inflight.is_empty());
+        assert!(
+            !reconnector.is_in_flight(),
+            "a straggler does not start a reconnect"
+        );
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            1,
+            "a straggler from an already-handled incident must not reconnect again"
+        );
+    })
+    .expect("runtime");
 }
 
 #[test]
 fn restart_budget_is_not_reset_by_a_reconnect_alone() {
-    // A reconnect alone must not clear the budget: a server that reconnects and
-    // then immediately dies again is left alone once the budget is spent, rather
-    // than rebuilt forever.
-    let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
-    let mut current = Arc::clone(&engine);
-    let factory_calls = Arc::new(AtomicUsize::new(0));
-    let factory = counting_factory(Arc::clone(&factory_calls));
-    // A budget of one attempt. After the first incident it is spent; because a
-    // reconnect does NOT reset it, the second incident must not reconnect again.
-    let mut reconnector = Reconnector::new(
-        factory,
-        RestartPolicy {
-            max_attempts: 1,
-            base_backoff: Duration::ZERO,
-            failures: 0,
-        },
-    );
-    let mut gate = CallGate::new(4);
-    let mut inflight = HashMap::new();
-    let (done_tx, done_rx) = crossbeam_channel::unbounded();
+    crate::runtime::block_on(async {
+        // A reconnect alone must not clear the budget: a server that reconnects and
+        // then immediately dies again is left alone once the budget is spent, rather
+        // than rebuilt forever.
+        let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
+        let mut current = Arc::clone(&engine);
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_factory(Arc::clone(&factory_calls));
+        // A budget of one attempt. After the first incident it is spent; because a
+        // reconnect does NOT reset it, the second incident must not reconnect again.
+        let mut reconnector = Reconnector::new(
+            factory,
+            RestartPolicy {
+                max_attempts: 1,
+                base_backoff: Duration::ZERO,
+                failures: 0,
+            },
+        );
+        let mut gate = CallGate::new(4);
+        let mut inflight = HashMap::new();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
 
-    // Incident 1 on the current engine: reconnect #1 (budget was 0).
-    assert!(gate.admit());
-    inflight.insert(1, (CancelToken::new(), 7));
-    done_tx
-        .send(Done {
-            call_id: Some(1),
-            outcome: DoneOutcome::TransportFailed,
-            engine: Arc::clone(&current),
-        })
-        .expect("send done");
-    apply_completions(
-        None,
-        &done_rx,
-        &mut inflight,
-        &mut gate,
-        &mut reconnector,
-        &current,
-    );
-    await_reconnect(&mut reconnector, &mut current);
-    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        // Incident 1 on the current engine: reconnect #1 (budget was 0).
+        assert!(gate.admit());
+        inflight.insert(1, (CancelToken::new(), 7));
+        done_tx
+            .send(Done {
+                call_id: Some(1),
+                outcome: DoneOutcome::TransportFailed,
+                engine: Arc::clone(&current),
+            })
+            .expect("send done");
+        apply_completions(
+            None,
+            &mut done_rx,
+            &mut inflight,
+            &mut gate,
+            &mut reconnector,
+            &current,
+        );
+        await_reconnect(&mut reconnector, &mut current).await;
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
 
-    // Incident 2 on the REBUILT engine: the budget is already spent, so no
-    // second reconnect — a healthy reconnect did not clear the count.
-    assert!(gate.admit());
-    inflight.insert(2, (CancelToken::new(), 7));
-    done_tx
-        .send(Done {
-            call_id: Some(2),
-            outcome: DoneOutcome::TransportFailed,
-            engine: Arc::clone(&current),
-        })
-        .expect("send done");
-    apply_completions(
-        None,
-        &done_rx,
-        &mut inflight,
-        &mut gate,
-        &mut reconnector,
-        &current,
-    );
-    assert!(
-        !reconnector.is_in_flight(),
-        "the spent budget spawns no worker"
-    );
-    assert_eq!(
-        factory_calls.load(Ordering::SeqCst),
-        1,
-        "a reconnect must not reset the budget; the second incident is left alone"
-    );
+        // Incident 2 on the REBUILT engine: the budget is already spent, so no
+        // second reconnect — a healthy reconnect did not clear the count.
+        assert!(gate.admit());
+        inflight.insert(2, (CancelToken::new(), 7));
+        done_tx
+            .send(Done {
+                call_id: Some(2),
+                outcome: DoneOutcome::TransportFailed,
+                engine: Arc::clone(&current),
+            })
+            .expect("send done");
+        apply_completions(
+            None,
+            &mut done_rx,
+            &mut inflight,
+            &mut gate,
+            &mut reconnector,
+            &current,
+        );
+        assert!(
+            !reconnector.is_in_flight(),
+            "the spent budget spawns no task"
+        );
+        assert_eq!(
+            factory_calls.load(Ordering::SeqCst),
+            1,
+            "a reconnect must not reset the budget; the second incident is left alone"
+        );
+    })
+    .expect("runtime");
 }
 
 #[test]
 fn clean_completion_resets_the_restart_budget() {
-    // A request that completes WITHOUT a transport error proves the connection
-    // is healthy, so it resets the budget and a following incident may reconnect
-    // again.
-    let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
-    let mut current = Arc::clone(&engine);
-    let factory_calls = Arc::new(AtomicUsize::new(0));
-    let factory = counting_factory(Arc::clone(&factory_calls));
-    let mut reconnector = Reconnector::new(
-        factory,
-        RestartPolicy {
-            max_attempts: 1,
-            base_backoff: Duration::ZERO,
-            failures: 0,
-        },
-    );
-    let mut gate = CallGate::new(4);
-    let mut inflight = HashMap::new();
-    let (done_tx, done_rx) = crossbeam_channel::unbounded();
+    crate::runtime::block_on(async {
+        // A request that completes WITHOUT a transport error proves the connection
+        // is healthy, so it resets the budget and a following incident may reconnect
+        // again.
+        let engine: Arc<dyn McpEngine> = Arc::new(MockEngine::new(vec![], ok_result()));
+        let mut current = Arc::clone(&engine);
+        let factory_calls = Arc::new(AtomicUsize::new(0));
+        let factory = counting_factory(Arc::clone(&factory_calls));
+        let mut reconnector = Reconnector::new(
+            factory,
+            RestartPolicy {
+                max_attempts: 1,
+                base_backoff: Duration::ZERO,
+                failures: 0,
+            },
+        );
+        let mut gate = CallGate::new(4);
+        let mut inflight = HashMap::new();
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
 
-    // A clean completion (a genuinely completed exchange) resets the budget...
-    assert!(gate.admit());
-    inflight.insert(1, (CancelToken::new(), 7));
-    done_tx
-        .send(Done {
-            call_id: Some(1),
-            outcome: DoneOutcome::Completed,
-            engine: Arc::clone(&current),
-        })
-        .expect("send done");
-    apply_completions(
-        None,
-        &done_rx,
-        &mut inflight,
-        &mut gate,
-        &mut reconnector,
-        &current,
-    );
-    assert_eq!(
-        reconnector.failures(),
-        0,
-        "a clean completion resets the budget"
-    );
+        // A clean completion (a genuinely completed exchange) resets the budget...
+        assert!(gate.admit());
+        inflight.insert(1, (CancelToken::new(), 7));
+        done_tx
+            .send(Done {
+                call_id: Some(1),
+                outcome: DoneOutcome::Completed,
+                engine: Arc::clone(&current),
+            })
+            .expect("send done");
+        apply_completions(
+            None,
+            &mut done_rx,
+            &mut inflight,
+            &mut gate,
+            &mut reconnector,
+            &current,
+        );
+        assert_eq!(
+            reconnector.failures(),
+            0,
+            "a clean completion resets the budget"
+        );
 
-    // ...so a following incident still reconnects within the budget.
-    assert!(gate.admit());
-    inflight.insert(2, (CancelToken::new(), 7));
-    done_tx
-        .send(Done {
-            call_id: Some(2),
-            outcome: DoneOutcome::TransportFailed,
-            engine: Arc::clone(&current),
-        })
-        .expect("send done");
-    apply_completions(
-        None,
-        &done_rx,
-        &mut inflight,
-        &mut gate,
-        &mut reconnector,
-        &current,
-    );
-    assert!(reconnector.is_in_flight());
-    await_reconnect(&mut reconnector, &mut current);
-    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+        // ...so a following incident still reconnects within the budget.
+        assert!(gate.admit());
+        inflight.insert(2, (CancelToken::new(), 7));
+        done_tx
+            .send(Done {
+                call_id: Some(2),
+                outcome: DoneOutcome::TransportFailed,
+                engine: Arc::clone(&current),
+            })
+            .expect("send done");
+        apply_completions(
+            None,
+            &mut done_rx,
+            &mut inflight,
+            &mut gate,
+            &mut reconnector,
+            &current,
+        );
+        assert!(reconnector.is_in_flight());
+        await_reconnect(&mut reconnector, &mut current).await;
+        assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+    })
+    .expect("runtime");
 }
 
 #[test]
@@ -655,7 +672,7 @@ fn timeout_completion_does_not_reset_the_restart_budget() {
     );
     let mut gate = CallGate::new(4);
     let mut inflight = HashMap::new();
-    let (done_tx, done_rx) = crossbeam_channel::unbounded();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
 
     assert!(gate.admit());
     inflight.insert(1, (CancelToken::new(), 7));
@@ -668,7 +685,7 @@ fn timeout_completion_does_not_reset_the_restart_budget() {
         .expect("send done");
     apply_completions(
         None,
-        &done_rx,
+        &mut done_rx,
         &mut inflight,
         &mut gate,
         &mut reconnector,
@@ -703,7 +720,7 @@ fn cancelled_completion_does_not_reset_the_restart_budget() {
     );
     let mut gate = CallGate::new(4);
     let mut inflight = HashMap::new();
-    let (done_tx, done_rx) = crossbeam_channel::unbounded();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
 
     assert!(gate.admit());
     inflight.insert(1, (CancelToken::new(), 7));
@@ -716,7 +733,7 @@ fn cancelled_completion_does_not_reset_the_restart_budget() {
         .expect("send done");
     apply_completions(
         None,
-        &done_rx,
+        &mut done_rx,
         &mut inflight,
         &mut gate,
         &mut reconnector,
@@ -751,7 +768,7 @@ fn completed_exchange_resets_the_restart_budget() {
     );
     let mut gate = CallGate::new(4);
     let mut inflight = HashMap::new();
-    let (done_tx, done_rx) = crossbeam_channel::unbounded();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel();
 
     assert!(gate.admit());
     inflight.insert(1, (CancelToken::new(), 7));
@@ -764,7 +781,7 @@ fn completed_exchange_resets_the_restart_budget() {
         .expect("send done");
     apply_completions(
         None,
-        &done_rx,
+        &mut done_rx,
         &mut inflight,
         &mut gate,
         &mut reconnector,
@@ -951,11 +968,9 @@ fn expired_call_at_spawn_is_not_run() {
     // The last-instant guard: a call promoted WITH no remaining time (its
     // deadline already passed) must be failed without ever touching the engine,
     // while still retiring the slot it took.
-    crate::runtime::init().expect("runtime init");
-    let rt = crate::runtime::handle().expect("runtime handle");
     let mock = Arc::new(MockEngine::new(vec![], ok_result()));
     let engine: Arc<dyn McpEngine> = Arc::clone(&mock) as Arc<dyn McpEngine>;
-    let (done_tx, done_rx) = crossbeam_channel::unbounded::<Done>();
+    let (done_tx, mut done_rx) = tokio::sync::mpsc::unbounded_channel::<Done>();
     let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
 
     let call = QueuedCall {
@@ -971,13 +986,15 @@ fn expired_call_at_spawn_is_not_run() {
         cancel: CancelToken::new(),
         deadline: Instant::now(), // already reached: no time remains
     };
-    spawn_call(&rt, &engine, &done_tx, call);
+    crate::runtime::block_on(async { spawn_call(&engine, &done_tx, call) }).expect("runtime");
 
     assert!(
         matches!(reply_rx.recv().expect("reply"), Err(McpError::Timeout)),
         "a call past its deadline is failed, not run"
     );
-    let done = done_rx.recv().expect("done notice retires the slot");
+    let done = done_rx
+        .blocking_recv()
+        .expect("done notice retires the slot");
     assert_eq!(done.call_id, Some(7));
     assert!(
         matches!(done.outcome, DoneOutcome::Inconclusive),

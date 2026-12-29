@@ -628,7 +628,6 @@ mod tests {
 
     #[test]
     fn issuer_mismatch_withholds_the_stored_credential() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         // An expected issuer that differs from the stored one withholds the
         // grant, so a re-pointed server never receives the stored token.
@@ -675,7 +674,6 @@ mod tests {
 
     #[test]
     fn cold_load_serves_an_expired_refresh_only_response() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend);
         let stored = crate::runtime::block_on(adapter.load())
@@ -706,7 +704,6 @@ mod tests {
 
     #[test]
     fn cold_load_serves_the_durable_access_token_when_no_refresh_token() {
-        crate::runtime::init().expect("runtime init");
         let mut cred = durable_oauth();
         if let ServiceCredential::OAuth {
             refresh_token,
@@ -734,7 +731,6 @@ mod tests {
 
     #[test]
     fn cold_load_without_refresh_or_access_token_returns_none() {
-        crate::runtime::init().expect("runtime init");
         let mut cred = durable_oauth();
         if let ServiceCredential::OAuth {
             refresh_token,
@@ -758,7 +754,6 @@ mod tests {
 
     #[test]
     fn save_persists_the_access_token_when_no_refresh_token() {
-        crate::runtime::init().expect("runtime init");
         let mut cred = durable_oauth();
         if let ServiceCredential::OAuth {
             refresh_token,
@@ -807,7 +802,6 @@ mod tests {
 
     #[test]
     fn save_never_persists_an_empty_access_token() {
-        crate::runtime::init().expect("runtime init");
         let mut cred = durable_oauth();
         if let ServiceCredential::OAuth {
             refresh_token,
@@ -858,7 +852,6 @@ mod tests {
 
     #[test]
     fn save_strips_the_access_token() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend.clone());
         crate::runtime::block_on(async {
@@ -902,7 +895,6 @@ mod tests {
 
     #[test]
     fn save_skips_the_reencrypt_when_not_rotated() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend.clone());
         crate::runtime::block_on(async {
@@ -947,7 +939,6 @@ mod tests {
 
     #[test]
     fn clear_removes_the_credential() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend.clone());
         crate::runtime::block_on(adapter.clear())
@@ -958,7 +949,6 @@ mod tests {
 
     #[test]
     fn rejected_refresh_marks_reauthentication() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend.clone());
         let stored = StoredCredentials::new("client-1".into(), None, vec![], None);
@@ -1037,7 +1027,6 @@ mod tests {
 
     #[test]
     fn a_fresh_cache_serves_without_a_backend_read() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend.clone());
         let now = now_secs();
@@ -1086,7 +1075,6 @@ mod tests {
 
     #[test]
     fn a_cache_inside_the_margin_falls_through_to_the_backend() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend.clone());
         crate::runtime::block_on(async {
@@ -1129,7 +1117,6 @@ mod tests {
 
     #[test]
     fn a_seed_that_does_not_match_the_cache_falls_through_to_the_backend() {
-        crate::runtime::init().expect("runtime init");
         let backend = FakeBackend::new(Some(durable_oauth()));
         let adapter = CredentialStoreAdapter::new("mcp:docs|x".into(), backend.clone());
         crate::runtime::block_on(async {

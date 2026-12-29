@@ -922,10 +922,13 @@ AGENTS.md with its rationale on its own type docs.
 
 7. **OS threads with a sidecar async runtime** — the daemon avoids async Rust
    everywhere except where third-party libraries (alloy, subxt, rmcp) require
-   it, and those live in their own crates (`choreo-blockchain`,
-   `choreo-content`, `choreo-mcp`), each owning a global
-   `OnceLock<tokio::runtime::Runtime>` as a sidecar and running its clients via
-   `block_on()`. The daemon links those crates only behind the `blockchain`,
+   it, and those live in their own crates. `choreo-blockchain` and
+   `choreo-content` each own a global `OnceLock<tokio::runtime::Runtime>` as a
+   sidecar and run their clients via `block_on()`; `choreo-mcp` instead owns one
+   `current_thread` runtime per MCP server, driven by that server's dispatcher
+   thread (`block_on` its event loop), with the server's async tasks and the
+   `rmcp` service sharing that one thread. The daemon links those crates only
+   behind the `blockchain`,
    `content`, and `mcp` cargo features and calls their synchronous entry
    points, so tokio is never a direct dependency of the daemon. What each crate
    must therefore own is the bound the daemon cannot supply: a synchronous

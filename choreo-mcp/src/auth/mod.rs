@@ -52,7 +52,7 @@ use choreo_shared::ServiceCredential;
 /// single-flight lock.
 ///
 /// A backend produces one from its per-credential refresh lock. It must be
-/// `Send + 'static` (the guard is held across an `await` on the sidecar
+/// `Send + 'static` (the guard is held across an `await` on the server's
 /// runtime), so a backend wraps an owned lock guard rather than a borrow.
 pub struct RefreshGuard {
     _inner: Box<dyn Send>,
@@ -73,7 +73,7 @@ impl RefreshGuard {
 /// The daemon implements this over its keystore; the [`CredentialStoreAdapter`]
 /// drives it. Every method is blocking — the adapter calls each on a
 /// `spawn_blocking` task, so the daemon's keystore round-trip (which crosses to
-/// the command loop) never blocks the sidecar runtime.
+/// the command loop) never blocks the server's runtime.
 pub trait CredentialBackend: Send + Sync + 'static {
     /// Load the durable OAuth credential for this server, if one is stored.
     ///

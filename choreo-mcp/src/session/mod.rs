@@ -2,26 +2,29 @@
 //!
 //! One dispatcher (a plain OS thread) owns a single engine — the live
 //! connection to one server — and serves every caller through a command
-//! channel. Calls do not serialize behind a per-server `Mutex`: the
-//! dispatcher spawns each call onto the sidecar runtime, so many calls to one
-//! server run concurrently while the dispatcher keeps draining commands
-//! (cancellation included). Because the protocol is stateless, a crashed
-//! connection is simply rebuilt and the next request re-issued.
+//! channel. Calls do not serialize behind a per-server `Mutex`: the dispatcher
+//! drives a per-server `current_thread` tokio runtime and spawns each call onto
+//! it, so many calls to one server run concurrently while the dispatcher keeps
+//! draining commands (cancellation included). Because the protocol is
+//! stateless, a crashed connection is simply rebuilt and the next request
+//! re-issued.
 //!
-//! Cross-thread control flows over crossbeam channels:
+//! Cross-thread control flows over channels:
 //!
-//! - callers → dispatcher: a command (list / call / cancel / shutdown);
-//! - dispatcher → callers: a per-request reply channel;
-//! - call tasks → dispatcher: a completion notice (used to drop finished calls
-//!   from the in-flight registry and to trigger a restart on a dead transport —
-//!   a whole batch of calls lost on one transport is coalesced into a single
-//!   rebuild);
-//! - reconnect worker → dispatcher: the rebuilt engine, so the blocking backoff
-//!   sleep and connect run on a detached worker thread and never wedge the
-//!   dispatcher.
+//! - callers → dispatcher: a tokio mpsc command channel (list / call / cancel /
+//!   shutdown);
+//! - dispatcher → callers: a per-request crossbeam reply channel (one-shot,
+//!   consumed by a blocking `recv`);
+//! - call tasks → dispatcher: a completion notice over a tokio mpsc channel (used
+//!   to drop finished calls from the in-flight registry and to trigger a restart
+//!   on a dead transport — a whole batch of calls lost on one transport is
+//!   coalesced into a single rebuild);
+//! - reconnect task → dispatcher: the rebuilt engine over a tokio mpsc channel;
+//!   the backoff timer and rebuild run as a spawned task on the server's own
+//!   runtime and never wedge the dispatcher loop.
 //!
 //! The only shared-mutable state in the crate is the in-flight registry, and it
-//! is owned solely by the dispatcher thread (no lock); the per-call
+//! is owned solely by the dispatcher loop (no lock); the per-call
 //! cancellation token is the sanctioned "cooperative flag" used to un-block an
 //! in-flight request. A transport failure starts a reconnect off the loop, so
 //! the dispatcher keeps serving commands — a session cancel still reaches
@@ -108,7 +111,7 @@ impl McpServer {
     ///
     /// When `list_changes` is `Some`, and the negotiated era is stateless and
     /// the server advertises a list-changed capability, the connection opens a
-    /// `subscriptions/listen` stream on the sidecar runtime and forwards each
+    /// `subscriptions/listen` stream on the server's runtime and forwards each
     /// event as an [`McpListChange`]. The same sender is reused across
     /// reconnects, so a rebuilt transport re-establishes its subscription.
     ///
@@ -116,9 +119,9 @@ impl McpServer {
     ///
     /// Returns [`McpError::SpawnFailed`] when the subprocess cannot be spawned,
     /// [`McpError::InitializeFailed`] when the handshake fails,
-    /// [`McpError::ProtocolError`] when the runtime is not initialized or the
-    /// dispatcher thread cannot start, and transport/protocol errors surfaced
-    /// by the handshake.
+    /// [`McpError::ProtocolError`] when the per-server runtime cannot be built
+    /// or the dispatcher thread cannot start, and transport/protocol errors
+    /// surfaced by the handshake.
     pub fn connect_with_list_changes(
         config: &McpServerConfig,
         list_changes: Option<crossbeam_channel::Sender<McpListChange>>,
@@ -143,12 +146,20 @@ impl McpServer {
         list_changes: Option<crossbeam_channel::Sender<McpListChange>>,
         auth: Option<crate::McpAuthWiring>,
     ) -> Result<Self, McpError> {
-        crate::runtime::init()?;
-        let engine = crate::engine::connect(config, list_changes.clone(), auth.clone())?;
+        // One `current_thread` runtime per server: it drives the initial connect
+        // here, then is moved into the dispatcher thread which becomes its sole
+        // executor. It is never driven concurrently (idle between the two
+        // `block_on` calls).
+        let rt = crate::runtime::server_runtime()?;
+        let engine = rt.block_on(crate::engine::connect(
+            config,
+            list_changes.clone(),
+            auth.clone(),
+        ))?;
         let name = engine.name().to_string();
         let version = engine.version().to_string();
 
-        let (cmd_tx, cmd_rx) = crossbeam_channel::unbounded();
+        let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = McpServerHandle {
             cmd_tx,
             name: name.clone().into(),
@@ -163,7 +174,14 @@ impl McpServer {
         let join = std::thread::Builder::new()
             .name(format!("mcp-{}", config.slug))
             .spawn(move || {
-                run_dispatcher(engine, factory, &cmd_rx, max_concurrent_calls, max_restarts);
+                run_dispatcher(
+                    rt,
+                    engine,
+                    factory,
+                    cmd_rx,
+                    max_concurrent_calls,
+                    max_restarts,
+                );
             })
             .map_err(|e| McpError::SpawnFailed(format!("failed to start dispatcher: {e}")))?;
 
@@ -213,7 +231,7 @@ impl Drop for McpServer {
 /// this crate.
 #[derive(Clone)]
 pub struct McpServerHandle {
-    cmd_tx: Sender<McpCommand>,
+    cmd_tx: tokio::sync::mpsc::UnboundedSender<McpCommand>,
     name: Arc<str>,
     version: Arc<str>,
     default_timeout: Duration,
@@ -380,7 +398,7 @@ impl McpServerHandle {
     #[doc(hidden)]
     #[must_use]
     pub fn disconnected(name: &str, version: &str, default_timeout: Duration) -> Self {
-        let (cmd_tx, _rx) = crossbeam_channel::unbounded();
+        let (cmd_tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             cmd_tx,
             name: name.into(),
@@ -467,7 +485,12 @@ pub(crate) trait McpEngine: Send + Sync + 'static {
 }
 
 /// A factory that builds a fresh engine (reconnect) for the restart policy.
-pub(crate) type EngineFactory = Box<dyn Fn() -> Result<Arc<dyn McpEngine>, McpError> + Send + Sync>;
+///
+/// The closure returns an async future so the reconnect task can drive the
+/// connect on the server's own runtime; it is `Arc`-shared (cloneable) because
+/// the spawned reconnect task owns a clone while the dispatcher keeps its own.
+pub(crate) type EngineFactory =
+    Arc<dyn Fn() -> BoxFuture<'static, Result<Arc<dyn McpEngine>, McpError>> + Send + Sync>;
 
 /// Commands sent to a server's dispatcher thread.
 pub(crate) enum McpCommand {

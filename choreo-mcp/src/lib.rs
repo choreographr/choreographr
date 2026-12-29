@@ -13,17 +13,18 @@
 //! embedder opts out with `default-features = false`) and registers thin `Tool`
 //! wrappers over [`McpServerHandle`].
 //!
-//! Because `rmcp` is async and the daemon is thread-only, this crate owns the
-//! sidecar tokio runtime for its async client ([`runtime`]) and a per-server
-//! **dispatcher thread** ([`session`]) that turns every operation into a
-//! blocking, channel-based round-trip. The daemon never sees an `rmcp` type:
-//! the boundary is typed entirely on this crate's own [`McpServer`],
-//! [`McpServerHandle`], [`McpTool`], and [`CallToolResult`].
+//! Because `rmcp` is async and the daemon is thread-only, each MCP server owns a
+//! `current_thread` tokio runtime ([`runtime`]) driven by its own **dispatcher
+//! thread** ([`session`]) — the dispatcher's async loop, the spawned call tasks,
+//! and the `rmcp` service all share that one thread. The dispatcher turns every
+//! outer operation into a blocking, channel-based round-trip. The daemon never
+//! sees an `rmcp` type: the boundary is typed entirely on this crate's own
+//! [`McpServer`], [`McpServerHandle`], [`McpTool`], and [`CallToolResult`].
 //!
 //! The split is deliberate: [`protocol`] owns the daemon-facing value types,
 //! [`config`] the per-server configuration (transport + protocol era), [`error`]
 //! the shared failure type, [`naming`] the provider-safe tool/group name
-//! construction, [`runtime`] the async sidecar, [`session`] the dispatcher +
+//! construction, [`runtime`] the per-server runtime, [`session`] the dispatcher +
 //! blocking facade, and the private `engine` / `retry` / `stdio` modules the
 //! `rmcp` plumbing, the HTTP connect-retry policy, and the stdio subprocess
 //! spawn configuration.

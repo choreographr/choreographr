@@ -160,7 +160,6 @@ mod tests {
     /// `select!` observe it ahead of the `tools/call` response.
     #[test]
     fn progress_is_forwarded_before_receive_yields() {
-        crate::runtime::init().expect("runtime init");
         let (events, mut rx) = broadcast::channel(8);
         let mut wrapper = ProgressForwarding::new(
             ScriptedTransport {
@@ -176,7 +175,7 @@ mod tests {
             let event = rx.try_recv().expect("progress forwarded inline");
             (msg.is_some(), event)
         })
-        .expect("block_on runs on the sidecar runtime");
+        .expect("block_on runs on the throwaway runtime");
 
         assert!(yielded, "the message is still returned to rmcp");
         let ServerEvent::Progress {
@@ -195,7 +194,6 @@ mod tests {
     /// yields `None` without emitting an event.
     #[test]
     fn each_message_is_forwarded_then_the_stream_ends() {
-        crate::runtime::init().expect("runtime init");
         let (events, mut rx) = broadcast::channel(8);
         let mut wrapper = ProgressForwarding::new(
             ScriptedTransport {
@@ -212,7 +210,7 @@ mod tests {
             let second = rx.try_recv().expect("second forwarded inline");
             (first, second, end)
         })
-        .expect("block_on runs on the sidecar runtime");
+        .expect("block_on runs on the throwaway runtime");
 
         let message = |event| match event {
             ServerEvent::Progress { message, .. } => message,

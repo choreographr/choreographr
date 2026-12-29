@@ -5,7 +5,7 @@
 //! daemon's `config::server_log_path`) rather than mixed into the daemon's log.
 //!
 //! The drain runs on a dedicated **blocking** thread over `std::io`/`std::fs`,
-//! NOT on the `rmcp` sidecar tokio runtime: only `rmcp` earns the async runtime
+//! NOT on the per-server MCP tokio runtime: only `rmcp` earns the async runtime
 //! (see `runtime`), and a log file is a slow blocking sink with no reason to
 //! share it (`tokio::fs` would only shunt the blocking write onto the runtime's
 //! blocking pool). To get a blocking handle, the child's stderr fd is pulled out

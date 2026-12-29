@@ -110,23 +110,27 @@ pub(crate) struct RmcpEngine {
 /// Returns [`McpError::SpawnFailed`] when a stdio subprocess cannot be spawned,
 /// [`McpError::InitializeFailed`] when the lifecycle handshake fails,
 /// [`McpError::UnsupportedTransport`] when an HTTP endpoint speaks the removed
-/// HTTP+SSE transport, and [`McpError::ProtocolError`] when the sidecar runtime
-/// is not initialized or the HTTP config is invalid.
-pub(crate) fn connect(
+/// HTTP+SSE transport, and [`McpError::ProtocolError`] when the HTTP config is
+/// invalid.
+///
+/// Runs inside the caller's async context (the per-server `current_thread`
+/// runtime): the transport build, the lifecycle handshake, and the spawned
+/// list-change listener all need a runtime context.
+pub(crate) async fn connect(
     config: &McpServerConfig,
     list_changes: Option<crossbeam_channel::Sender<McpListChange>>,
     auth: Option<crate::auth::McpAuthWiring>,
 ) -> Result<Arc<dyn McpEngine>, McpError> {
     let timeout = config.request_timeout();
 
-    // The transport is built and the handshake driven on the sidecar runtime:
-    // `tokio::process` needs a runtime context, and `rmcp`'s serving loop and
-    // HTTP worker do too.
+    // The transport is built and the handshake driven on the server's
+    // `current_thread` runtime: `tokio::process` needs a runtime context, and
+    // `rmcp`'s serving loop and HTTP worker do too.
     // The per-connection event broadcast is created before the transport so
     // the progress-forwarding transport wrapper can hold its sender; the engine
     // keeps the same sender so call tasks can subscribe.
     let (events, _rx) = tokio::sync::broadcast::channel(SERVER_EVENT_BUFFER);
-    let running = crate::runtime::block_on(connect_transport(config, &events, auth))??;
+    let running = connect_transport(config, &events, auth).await?;
 
     let peer = running.peer().clone();
     let (name, version) = server_identity(&running);
@@ -161,7 +165,12 @@ pub(crate) fn factory(
     list_changes: Option<crossbeam_channel::Sender<McpListChange>>,
     auth: Option<crate::auth::McpAuthWiring>,
 ) -> EngineFactory {
-    Box::new(move || connect(&config, list_changes.clone(), auth.clone()))
+    Arc::new(move || {
+        let config = config.clone();
+        let list_changes = list_changes.clone();
+        let auth = auth.clone();
+        Box::pin(async move { connect(&config, list_changes, auth).await })
+    })
 }
 
 /// Spawn the `subscriptions/listen` reader for a server that supports it.
@@ -194,16 +203,9 @@ fn spawn_list_change_listener(
     }
     let peer = peer.clone();
     let slug = slug.to_string();
-    // A missing runtime disables the subscription rather than failing the
-    // connection: the server is still fully usable without live refresh.
-    let Ok(handle) = crate::runtime::handle() else {
-        tracing::warn!(
-            server = %slug,
-            "sidecar runtime unavailable; list-change subscription disabled"
-        );
-        return;
-    };
-    handle.spawn(async move {
+    // Spawned onto the caller's per-server runtime: this runs only from inside
+    // `connect`, which is driven on that runtime's thread.
+    tokio::spawn(async move {
         listen_for_changes(peer, filter, slug, sender).await;
     });
 }

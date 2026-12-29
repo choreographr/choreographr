@@ -121,7 +121,7 @@ pub(crate) fn spawn(config: &McpServerConfig) -> Result<TokioChildProcess, McpEr
         .map_err(|e| McpError::SpawnFailed(e.to_string()))?;
 
     // With a per-server log configured, drain the child's stderr into it on a
-    // dedicated blocking thread (never the rmcp sidecar runtime — see `log`).
+    // dedicated blocking thread (never the per-server MCP runtime — see `log`).
     // The thread ends when the child closes stderr.
     if let Some(path) = log_path
         && let Some(stderr) = stderr
@@ -185,9 +185,7 @@ mod tests {
             disabled_tools: Vec::new(),
         };
 
-        crate::runtime::init().expect("runtime init");
-        let result =
-            crate::runtime::block_on(async { spawn(&config) }).expect("sidecar runtime available");
+        let result = crate::runtime::block_on(async { spawn(&config) }).expect("runtime available");
         let Err(err) = result else {
             panic!("a missing executable must fail to spawn");
         };
