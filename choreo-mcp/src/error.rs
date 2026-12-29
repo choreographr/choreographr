@@ -72,7 +72,7 @@ pub enum McpError {
     /// The per-server dispatcher is gone, so no command can be delivered.
     ///
     /// Distinct from [`Self::ServerShutdown`]: the connection may still be
-    /// alive, but the client-side worker thread that would carry the command
+    /// alive, but the client-side dispatcher thread that would carry the command
     /// has exited (e.g. after an explicit shutdown).
     #[error("MCP server dispatcher is not running")]
     NotConnected,

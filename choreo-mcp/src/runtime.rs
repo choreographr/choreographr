@@ -9,10 +9,11 @@
 //! task all run on that one thread, so an MCP server adds no worker threads of
 //! its own.
 //!
-//! The blocking entry points that are not the dispatcher (the stdio spawn and
-//! the unit tests) run their future on a throwaway `current_thread` runtime via
-//! [`block_on`]; that runtime is built, driven, and dropped within the call, so
-//! this crate spawns no `tokio` worker threads at all.
+//! Code that runs outside any runtime (the unit tests, and any embedder driving
+//! an async helper from a plain thread) runs its future on a throwaway
+//! `current_thread` runtime via [`block_on`]; that runtime is built, driven, and
+//! dropped within the call, so this crate spawns no `tokio` worker threads at
+//! all.
 
 use crate::error::McpError;
 
@@ -50,8 +51,8 @@ pub(crate) fn server_runtime() -> Result<tokio::runtime::Runtime, McpError> {
 /// Run `fut` to completion on a throwaway `current_thread` runtime.
 ///
 /// The runtime is built, driven, and dropped within this call; no worker
-/// threads are spawned. Used by the non-dispatcher blocking entry points (the
-/// stdio spawn and the tests) so they do not need a process-wide runtime.
+/// threads are spawned. Available to callers outside any runtime (the unit tests
+/// use it) so no process-wide runtime is needed.
 ///
 /// Must NOT be called from inside an async context (a `tokio` runtime worker or
 /// a task), because building and blocking on a runtime from within one panics

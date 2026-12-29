@@ -487,3 +487,48 @@ fn slow_list_fixture_exits_on_stdin_eof() {
         );
     }
 }
+
+/// An MCP server owns one `current_thread` runtime driven by its own
+/// `mcp-<slug>` dispatcher thread; the dispatcher loop, the `rmcp` service, and
+/// every spawned call task share that one thread, so connecting to a server and
+/// driving work through its dispatcher must not spawn any `tokio-` worker
+/// threads.
+///
+/// `/proc/self/task` exposes every thread's `comm` name on Linux. A regression
+/// back to a multi-thread or process-wide runtime would surface a
+/// `tokio-rt-worker` (or blocking-pool `tokio-runtime-w`) thread here. The
+/// dispatcher thread is asserted present as a positive control, so a vanished
+/// dispatcher cannot mask the absence check by leaving no threads at all.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "integration: spawns the fixture subprocess per workspace test discipline"]
+fn connect_and_list_spawns_no_tokio_worker_threads() {
+    watchdog();
+    let server = McpServer::connect(&fixture_config(Some("modern"), McpProtocolMode::Modern))
+        .expect("connect modern fixture");
+    // The synchronous round-trip is the synchronisation: by the time it returns
+    // the dispatcher thread is live and has served a listing, so any runtime
+    // the connection would have built is already present.
+    let tools = server.handle().list_tools().expect("list tools");
+    assert!(tools.iter().any(|t| t.name == "echo"));
+
+    let names: Vec<String> = std::fs::read_dir("/proc/self/task")
+        .expect("read /proc/self/task")
+        .filter_map(Result::ok)
+        .filter_map(|task| std::fs::read_to_string(task.path().join("comm")).ok())
+        .map(|name| name.trim().to_string())
+        .collect();
+
+    let tokio_workers: Vec<&String> = names
+        .iter()
+        .filter(|name| name.starts_with("tokio-"))
+        .collect();
+    assert!(
+        tokio_workers.is_empty(),
+        "an MCP server must spawn no tokio worker threads; spawned: {tokio_workers:?}"
+    );
+    assert!(
+        names.iter().any(|name| name == "mcp-fixture"),
+        "expected the `mcp-fixture` dispatcher thread, got: {names:?}"
+    );
+}
