@@ -4,10 +4,10 @@
 //! Every counter here goes through the shared [`choreo_shared::quantity`]
 //! count formatter so the token surfaces agree with each other and with the
 //! context-window fill drawn beside them (which uses the same count formatter
-//! and `humfmt::percent`): small values render verbatim and large ones gain
-//! lowercase metric prefixes (`15k`, `1.28k`). The status-bar token counts
-//! round to whole numbers with no decimal places (`15k`, not `15.32k`), while
-//! the session-manager detail pane keeps the formatter's trimmed decimals
+//! and [`context_percent`]): small values render verbatim and large
+//! ones gain lowercase metric prefixes (`15k`, `1.28k`). The status-bar token
+//! counts round to whole numbers with no decimal places (`15k`, not `15.32k`),
+//! while the session-manager detail pane keeps the formatter's trimmed decimals
 //! (`15.32k`).
 //!
 //! [`format_timestamp`] takes Unix **milliseconds**, not seconds, and always
@@ -15,9 +15,10 @@
 //! multi-byte rendering would misalign the row it labels.
 
 use choreo_proto::TokenUsage;
-use choreo_shared::quantity::format_count;
+use choreo_shared::quantity::{format_count, format_percent};
 use jiff::{Timestamp, ZonedDateTime, tz::TimeZone};
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 use std::sync::LazyLock;
 
 /// The process's local time zone, resolved once for the whole run.
@@ -62,6 +63,18 @@ pub(crate) fn format_timestamp(ts_ms: i64) -> String {
     } else {
         dt.strftime("%b %d %Y").to_string()
     }
+}
+
+/// Format the context-window fill percentage with **no decimal places**,
+/// e.g. `8%` rather than `8.3%`, or `None` when the context window is zero
+/// (there is no ratio to show).
+///
+/// The ratio is `current / limit`, rendered by the shared
+/// [`choreo_shared::quantity::format_percent`], so the rounding is exact
+/// half-up in integer arithmetic rather than a float product.
+pub(crate) fn context_percent(current: u32, limit: u32) -> Option<String> {
+    NonZeroU64::new(u64::from(limit))
+        .map(|denominator| format_percent(u64::from(current), denominator, Some(0)))
 }
 
 /// Format a status-bar token count with **no decimal places**, e.g. `15k`.

@@ -74,6 +74,23 @@ fn status_token_count_has_no_decimals() {
 }
 
 #[test]
+fn context_percent_has_no_decimals() {
+    // Whole-percent rendering with exact integer half-up rounding, so the
+    // 57.5% tie lands on 58% (the float path previously rendered 57%).
+    assert_eq!(context_percent(0, 200).as_deref(), Some("0%"));
+    assert_eq!(context_percent(16, 200).as_deref(), Some("8%"));
+    assert_eq!(context_percent(17, 200).as_deref(), Some("9%"));
+    assert_eq!(context_percent(115, 200).as_deref(), Some("58%"));
+    assert_eq!(context_percent(200, 200).as_deref(), Some("100%"));
+}
+
+#[test]
+fn context_percent_is_none_for_a_zero_window() {
+    assert_eq!(context_percent(0, 0), None);
+    assert_eq!(context_percent(1, 0), None);
+}
+
+#[test]
 fn status_token_readout_zero() {
     assert_eq!(status_token_readout(&TokenUsage::default()), "↑0 ↓0");
 }

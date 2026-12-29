@@ -1,8 +1,10 @@
-//! Combined fixed-point rendering and parsing for bytes, counts and durations.
+//! Fixed-point rendering and parsing for bytes, counts and durations, plus
+//! percentage rendering.
 //!
 //! Three quantity families share one implementation and one unit table per
-//! family so a value formatted here always parses back to the same amount and
-//! render/parse cannot drift apart:
+//! family so a value formatted here and a value parsed here cannot drift apart
+//! (percentages are rendered through the same fixed-point/decimals contract but
+//! have no parser yet):
 //!
 //! - **Bytes** — IEC binary units ([`format_bytes`]: `B`, `KiB`, `MiB`, `GiB`,
 //!   `TiB`, `PiB`, `EiB`, divisors `2^0` … `2^60`) and decimal SI units
@@ -17,11 +19,19 @@
 //!   nanoseconds through days (`ns`, `µs`, `ms`, `s`, `m`, `h`, `d`). The ladder
 //!   is not a uniform base (×1000 then ×60 then ×24 then ×24), so the divisors
 //!   are a table rather than computed from a base.
+//! - **Percentages** — a ratio `numerator / denominator`
+//!   ([`format_percent`]) rendered as a percent with a `%` suffix and no space
+//!   (`58%`, `57.5%`). A numerator above the denominator renders past `100%`.
+//!   This family is render-only.
+//!
+//! Exact round-tripping holds only at the displayed precision: a rounded
+//! rendering (`15k`) parses back to the rounded amount (`15_000`), not the
+//! original value.
 //!
 //! # Decimals
 //!
-//! The `decimals: Option<u8>` argument has one contract across all three
-//! families and both directions:
+//! The `decimals: Option<u8>` argument has one contract across every family
+//! and both directions:
 //!
 //! - `Some(n)` renders **exactly** `n` digits after the decimal point,
 //!   zero-padded (e.g. `format_bytes(64 MiB, Some(2))` → `"64.00 MiB"`).
@@ -65,6 +75,7 @@
 //! units, negatives, and values that do not fit [`std::time::Duration`].
 
 use std::fmt;
+use std::num::NonZeroU64;
 use std::time::Duration;
 
 /// The most fractional digits a fixed-point rendering supports.
@@ -344,6 +355,39 @@ pub fn parse_count(input: &str) -> Result<u64, ParseError> {
 #[must_use]
 pub fn format_count(count: u64, decimals: Option<u8>) -> String {
     format_ladder(COUNT_UNITS, u128::from(count), decimals, "")
+}
+
+/// Format the ratio `numerator / denominator` as a percentage with a `%`
+/// suffix, e.g. `115 / 200` at `Some(0)` → `"58%"`.
+///
+/// `decimals` follows the module's shared contract (`Some(n)` renders exactly
+/// `n` fractional digits, `Some(0)` a whole percent, `None` up to 2 trimmed
+/// decimals). The division and half-up rounding use checked integer arithmetic
+/// with no floating point, so exact half-percent ties (`57.5%` → `58%`) round
+/// deterministically. A numerator larger than the denominator renders above
+/// `100%`.
+///
+/// The denominator is a [`NonZeroU64`], so division by zero is unrepresentable
+/// and the renderer is total for every argument; a caller whose ratio may be
+/// undefined handles the zero case before calling.
+#[must_use]
+pub fn format_percent(numerator: u64, denominator: NonZeroU64, decimals: Option<u8>) -> String {
+    let (decimals, trim) = match decimals {
+        Some(n) => (n.min(MAX_DECIMALS), false),
+        None => (2, true),
+    };
+    // `u64::MAX * 100` sits far below `u128::MAX`, so this cannot overflow.
+    let value = u128::from(numerator) * 100;
+    let divisor = u128::from(denominator.get());
+    if let Some(scaled) = round_scaled(value, divisor, decimals) {
+        format!("{}%", render_scaled(scaled, decimals, trim))
+    } else {
+        // The scaled product overflows `u128` only for a near-`u64::MAX`
+        // numerator at a very large decimal count; degrade to a whole percent
+        // so the renderer stays total rather than panicking.
+        let whole = round_scaled(value, divisor, 0).unwrap_or(value / divisor);
+        format!("{whole}%")
+    }
 }
 
 /// Parse a single-component duration string into a [`Duration`].
@@ -807,6 +851,49 @@ mod tests {
         assert_eq!(format_count(15_320, Some(2)), "15.32k");
         assert_eq!(format_count(999, Some(2)), "999");
         assert_eq!(format_count(0, Some(2)), "0");
+    }
+
+    #[test]
+    fn format_percent_renders_whole_percents_half_up() {
+        let nz = |n: u64| NonZeroU64::new(n).expect("nonzero test denominator");
+        assert_eq!(format_percent(0, nz(200), Some(0)), "0%");
+        // Exact half-percent ties round up in integer arithmetic, matching the
+        // module's half-up rule (the float path would render 57% for 115/200).
+        assert_eq!(format_percent(115, nz(200), Some(0)), "58%");
+        assert_eq!(format_percent(23, nz(40), Some(0)), "58%");
+        assert_eq!(format_percent(29, nz(200), Some(0)), "15%");
+        assert_eq!(format_percent(1, nz(200), Some(0)), "1%");
+        assert_eq!(format_percent(1, nz(201), Some(0)), "0%");
+        assert_eq!(format_percent(200, nz(200), Some(0)), "100%");
+        // A numerator above the denominator renders past 100%.
+        assert_eq!(format_percent(300, nz(200), Some(0)), "150%");
+    }
+
+    #[test]
+    fn format_percent_follows_the_shared_decimals_contract() {
+        let nz = |n: u64| NonZeroU64::new(n).expect("nonzero test denominator");
+        assert_eq!(format_percent(1, nz(3), None), "33.33%");
+        assert_eq!(format_percent(1, nz(3), Some(1)), "33.3%");
+        assert_eq!(format_percent(1, nz(3), Some(2)), "33.33%");
+        assert_eq!(format_percent(2, nz(3), None), "66.67%");
+        assert_eq!(format_percent(1, nz(2), Some(2)), "50.00%");
+        // `None` trims trailing zeros and the trailing decimal point.
+        assert_eq!(format_percent(1, nz(4), None), "25%");
+        assert_eq!(format_percent(1, nz(4), Some(0)), "25%");
+    }
+
+    #[test]
+    fn format_percent_degrades_to_whole_percent_on_scale_overflow() {
+        // A near-u64::MAX numerator at the maximum decimal count overflows the
+        // scaled u128 product; the renderer degrades to a whole percent rather
+        // than panicking.
+        let one = NonZeroU64::new(1).expect("nonzero test denominator");
+        assert_eq!(
+            format_percent(u64::MAX, one, Some(18)),
+            "1844674407370955161500%"
+        );
+        // At 17 decimals the scaled product still fits u128 and keeps decimals.
+        assert!(format_percent(u64::MAX, one, Some(17)).contains('.'));
     }
 
     #[test]

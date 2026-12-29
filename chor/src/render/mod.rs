@@ -157,7 +157,8 @@ use self::status::KEYS_LOCKED_MARKER;
 // resolving after the split: the markdown renderer imports `format_timestamp`,
 // and the crate suite's `tests/render/` glob-imports the rest.
 pub(crate) use self::format::{
-    format_timestamp, session_detail_tokens_line, status_token_count, status_token_readout,
+    context_percent, format_timestamp, session_detail_tokens_line, status_token_count,
+    status_token_readout,
 };
 pub(crate) use self::status::{format_status, session_note_display, status_display};
 // `slot_label` is drawn only from within `image` itself; its sole outside
@@ -471,25 +472,18 @@ fn render_chat(frame: &mut Frame<'_>, app: &mut App) -> Rect {
                 app.active_display_ref().and_then(|d| d.last_prompt_tokens),
             ) {
                 (Some(limit), Some(current)) => {
-                    let ratio = if limit > 0 {
-                        f64::from(current) / f64::from(limit)
-                    } else {
-                        0.0
-                    };
-                    format!(
-                        "{} / {} ({})",
-                        status_token_count(current),
-                        status_token_count(limit),
-                        humfmt::percent(ratio),
-                    )
+                    context_percent(current, limit).map_or_else(String::new, |pct| {
+                        format!(
+                            "{} / {} ({})",
+                            status_token_count(current),
+                            status_token_count(limit),
+                            pct,
+                        )
+                    })
                 }
-                (Some(limit), None) => {
-                    format!(
-                        "0 / {} ({})",
-                        status_token_count(limit),
-                        humfmt::percent(0.0)
-                    )
-                }
+                (Some(limit), None) => context_percent(0, limit).map_or_else(String::new, |pct| {
+                    format!("0 / {} ({})", status_token_count(limit), pct)
+                }),
                 (None, Some(current)) => {
                     format!("{} / ?", status_token_count(current))
                 }

@@ -13,8 +13,8 @@ use ratatui::{
 };
 
 use super::{
-    display_text, display_text_owned, format_status, format_timestamp, session_detail_tokens_line,
-    status_display, vertical_scrollbar,
+    context_percent, display_text, display_text_owned, format_status, format_timestamp,
+    session_detail_tokens_line, status_display, vertical_scrollbar,
 };
 
 // ── Session Manager ──────────────────────────────────────────
@@ -335,20 +335,20 @@ fn render_session_detail_view(frame: &mut Frame<'_>, app: &mut App) {
                 None => "Tokens:        -".to_string(),
             }),
             Line::from(match (detail.context_window, detail.last_prompt_tokens) {
-                (Some(limit), Some(current)) => {
-                    let ratio = if limit > 0 {
-                        f64::from(current) / f64::from(limit)
-                    } else {
-                        0.0
-                    };
-                    format!(
-                        "Context:       {} / {} ({})",
-                        choreo_shared::quantity::format_count(u64::from(current), None),
-                        choreo_shared::quantity::format_count(u64::from(limit), None),
-                        humfmt::percent(ratio),
-                    )
-                }
-                (Some(limit), None) => format!(
+                (Some(limit), Some(current)) => context_percent(current, limit).map_or_else(
+                    || "Context:       unknown".to_string(),
+                    |pct| {
+                        format!(
+                            "Context:       {} / {} ({})",
+                            choreo_shared::quantity::format_count(u64::from(current), None),
+                            choreo_shared::quantity::format_count(u64::from(limit), None),
+                            pct,
+                        )
+                    },
+                ),
+                // A zero window is as unknown as a missing one: there is no
+                // ratio to compute.
+                (Some(limit), None) if limit > 0 => format!(
                     "Context:       ? / {}",
                     choreo_shared::quantity::format_count(u64::from(limit), None)
                 ),
@@ -356,7 +356,8 @@ fn render_session_detail_view(frame: &mut Frame<'_>, app: &mut App) {
                     "Context:       {} / ?",
                     choreo_shared::quantity::format_count(u64::from(current), None)
                 ),
-                (None, None) => "Context:       unknown".to_string(),
+                // A zero window or a missing one: there is no ratio to compute.
+                (_, None) => "Context:       unknown".to_string(),
             }),
             Line::from(format!("Status:        {}", format_status(&detail.status))),
             Line::from(format!(
