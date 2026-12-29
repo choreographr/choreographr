@@ -3,16 +3,15 @@
 //! [`database_stats`] reports the database-level allocation numbers plus a
 //! per-table breakdown (row count, stored bytes, fragmented bytes) for a store
 //! on disk. It opens the existing file only — never creating, stamping,
-//! migrating or backing it up — and opens it read-only in effect (it performs
-//! no writes), though `redb`'s open takes the same exclusive file lock as any
-//! other handle: the running daemon holds that lock, so this command is for
-//! offline use and fails with [`StatsError::AlreadyOpen`] while the daemon is
-//! up.
+//! migrating or backing it up — and performs no logical writes, though `redb`'s
+//! open takes the same exclusive file lock as any other handle: the running
+//! daemon holds that lock, so this command is for offline use and fails with
+//! [`StatsError::AlreadyOpen`] while the daemon is up.
 //!
 //! The database-level figures come from a short `begin_write()` transaction
-//! (`DatabaseStats::stats()` lives on `WriteTransaction` in redb 5.0.1); the
-//! per-table figures come from one read transaction over
-//! `ReadTransaction::list_tables()`.
+//! (`DatabaseStats::stats()` lives on `WriteTransaction` in redb 5.0.1), which
+//! is dropped — rolled back empty — immediately after reading; the per-table
+//! figures come from one read transaction over `ReadTransaction::list_tables()`.
 
 use std::path::{Path, PathBuf};
 
