@@ -156,7 +156,9 @@ use self::status::KEYS_LOCKED_MARKER;
 // Re-exported so every `crate::render::<name>` path outside this file keeps
 // resolving after the split: the markdown renderer imports `format_timestamp`,
 // and the crate suite's `tests/render/` glob-imports the rest.
-pub(crate) use self::format::{format_timestamp, session_detail_tokens_line, status_token_readout};
+pub(crate) use self::format::{
+    format_timestamp, session_detail_tokens_line, status_token_count, status_token_readout,
+};
 pub(crate) use self::status::{format_status, session_note_display, status_display};
 // `slot_label` is drawn only from within `image` itself; its sole outside
 // caller is the sink test, so the re-export is test-only and does not trip
@@ -476,23 +478,20 @@ fn render_chat(frame: &mut Frame<'_>, app: &mut App) -> Rect {
                     };
                     format!(
                         "{} / {} ({})",
-                        choreo_shared::quantity::format_count(u64::from(current), None),
-                        choreo_shared::quantity::format_count(u64::from(limit), None),
+                        status_token_count(current),
+                        status_token_count(limit),
                         humfmt::percent(ratio),
                     )
                 }
                 (Some(limit), None) => {
                     format!(
                         "0 / {} ({})",
-                        choreo_shared::quantity::format_count(u64::from(limit), None),
+                        status_token_count(limit),
                         humfmt::percent(0.0)
                     )
                 }
                 (None, Some(current)) => {
-                    format!(
-                        "{} / ?",
-                        choreo_shared::quantity::format_count(u64::from(current), None)
-                    )
+                    format!("{} / ?", status_token_count(current))
                 }
                 (None, None) => String::new(),
             }

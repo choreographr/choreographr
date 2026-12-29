@@ -4,8 +4,11 @@
 //! Every counter here goes through the shared [`choreo_shared::quantity`]
 //! count formatter so the token surfaces agree with each other and with the
 //! context-window fill drawn beside them (which uses the same count formatter
-//! and `humfmt::percent`): small values render verbatim, large ones gain
-//! lowercase metric prefixes (`15.32k`), and trailing decimal zeros are trimmed.
+//! and `humfmt::percent`): small values render verbatim and large ones gain
+//! lowercase metric prefixes (`15k`, `1.28k`). The status-bar token counts
+//! round to whole numbers with no decimal places (`15k`, not `15.32k`), while
+//! the session-manager detail pane keeps the formatter's trimmed decimals
+//! (`15.32k`).
 //!
 //! [`format_timestamp`] takes Unix **milliseconds**, not seconds, and always
 //! produces ASCII — callers use its width to reserve columns, so a localized or
@@ -61,27 +64,37 @@ pub(crate) fn format_timestamp(ts_ms: i64) -> String {
     }
 }
 
-/// The status bar's cumulative token readout, e.g. `↑15.32k ↓1.28k`.
+/// Format a status-bar token count with **no decimal places**, e.g. `15k`.
 ///
-/// Both counters pass through the shared count formatter so the readout stays
-/// consistent with the context-window fill rendered beside it (which already
-/// uses the same count formatter and `humfmt::percent`): small sessions
-/// (< `1_000` tokens) render verbatim, large ones get lowercase metric
-/// prefixes (`k`, `M`, …) with trimmed decimals.
+/// The status bar is a single clipped line, so its token counters round to a
+/// whole metric-prefixed unit (and render verbatim below `1_000`) instead of
+/// carrying fractional digits like `15.32k`. Every token number the status bar
+/// draws — the `↑in ↓out` readout and the context-window fill — goes through
+/// this helper so they stay consistent with each other.
+pub(crate) fn status_token_count(count: u32) -> String {
+    format_count(u64::from(count), Some(0))
+}
+
+/// The status bar's cumulative token readout, e.g. `↑15k ↓1k`.
+///
+/// Both counters pass through [`status_token_count`], so they render verbatim
+/// below `1_000` and otherwise round to a whole lowercase metric-prefixed unit
+/// with no decimal places (matching the context-window fill beside them).
 pub(crate) fn status_token_readout(usage: &TokenUsage) -> String {
     format!(
         "↑{} ↓{}",
-        format_count(u64::from(usage.input_tokens), None),
-        format_count(u64::from(usage.output_tokens), None),
+        status_token_count(usage.input_tokens),
+        status_token_count(usage.output_tokens),
     )
 }
 
 /// The session-detail "Tokens:" line, e.g.
 /// `Tokens:        15.32k in / 1.28k out (16.6k total)`.
 ///
-/// Same shared count formatter treatment as the status bar's readout so the
-/// two token surfaces agree; the `Tokens:        ` label keeps the column
-/// aligned with its neighbours (`Working Dir:`, `Turn Count:`, …).
+/// Uses the shared count formatter's trimmed decimals (`15.32k`) — the detail
+/// pane has room for the precision the single-line status bar rounds away — and
+/// the `Tokens:        ` label keeps the column aligned with its neighbours
+/// (`Working Dir:`, `Turn Count:`, …).
 pub(crate) fn session_detail_tokens_line(usage: &TokenUsage) -> String {
     let mut line = format!(
         "Tokens:        {} in / {} out ({} total)",

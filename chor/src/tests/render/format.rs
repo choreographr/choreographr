@@ -50,11 +50,10 @@ fn status_token_readout_small_counts_pass_through() {
 }
 
 #[test]
-fn status_token_readout_compacts_large_counts() {
-    // Above the threshold the shared count formatter compacts with lowercase
-    // metric prefixes, matching the context-fill readout beside it (e.g.
-    // "1.5k / 32k").  At most two decimals, rounded half-up and trimmed:
-    // 15_320 -> "15.32k", 1_280 -> "1.28k".
+fn status_token_readout_compacts_large_counts_without_decimals() {
+    // Above the threshold the status bar rounds to a whole metric-prefixed
+    // unit with no decimal places: 15_320 -> "15k", 1_280 -> "1k". The detail
+    // pane (see below) keeps the formatter's trimmed decimals.
     let usage = TokenUsage {
         input_tokens: 15_320,
         output_tokens: 1_280,
@@ -62,7 +61,16 @@ fn status_token_readout_compacts_large_counts() {
         cached_tokens: 0,
         cache_write_tokens: 0,
     };
-    assert_eq!(status_token_readout(&usage), "↑15.32k ↓1.28k");
+    assert_eq!(status_token_readout(&usage), "↑15k ↓1k");
+}
+
+#[test]
+fn status_token_count_has_no_decimals() {
+    assert_eq!(status_token_count(847), "847");
+    assert_eq!(status_token_count(15_320), "15k");
+    assert_eq!(status_token_count(1_280), "1k");
+    assert_eq!(status_token_count(16_600), "17k");
+    assert_eq!(status_token_count(1_500_000), "2M");
 }
 
 #[test]
