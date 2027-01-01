@@ -404,4 +404,121 @@ mod tests {
         next.set_string(0, 0, "\u{2764}\u{fe0f}x", Style::default());
         assert_sync_framed(&draw_diff(&next), "\u{2764}\u{fe0f}");
     }
+
+    /// A fixed-size [`Backend`] over [`Capture`] that records the symbols it is
+    /// asked to draw, so a real `ratatui::Terminal` can be driven over it in a
+    /// unit test (the real crossterm backend queries the process's terminal).
+    struct CaptureBackend {
+        capture: Capture,
+        size: Size,
+    }
+
+    impl CaptureBackend {
+        fn new(width: u16, height: u16) -> Self {
+            Self {
+                capture: Capture::default(),
+                size: Size::new(width, height),
+            }
+        }
+    }
+
+    impl Backend for CaptureBackend {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            // Concatenate the emitted symbols; the test asserts on the exact
+            // string, so an empty draw is observable as an empty capture.
+            for (_, _, cell) in content {
+                self.capture.write_all(cell.symbol().as_bytes())?;
+            }
+            Ok(())
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Ok(Position::new(0, 0))
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, _position: P) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clear_region(&mut self, _clear_type: ClearType) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            Ok(self.size)
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            Ok(WindowSize {
+                columns_rows: self.size,
+                pixels: Size::new(0, 0),
+            })
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Pins the mechanism the same-size resize repaint relies on: `resize` on
+    /// the area the terminal already has clears the region and resets the back
+    /// buffer, so the next `draw` re-emits every cell instead of an empty diff.
+    #[test]
+    fn resize_to_the_same_area_forces_the_next_draw_to_reemit_unchanged_cells() {
+        use ratatui::Terminal;
+        use ratatui::layout::Rect;
+
+        let area = Rect::new(0, 0, 6, 1);
+        let backend = CaptureBackend::new(area.width, area.height);
+        let capture = backend.capture.clone();
+        let mut terminal = Terminal::new(backend).expect("terminal");
+
+        let draw = |terminal: &mut Terminal<CaptureBackend>| {
+            terminal
+                .draw(|frame| {
+                    frame.render_widget("hello!", frame.area());
+                })
+                .expect("draw must succeed");
+        };
+        let take = || -> String {
+            let mut bytes = capture.0.lock().expect("capture lock");
+            let rendered = String::from_utf8_lossy(&bytes).into_owned();
+            bytes.clear();
+            rendered
+        };
+
+        draw(&mut terminal);
+        assert_eq!(take(), "hello!", "the first frame writes every cell");
+
+        // Unchanged frame with no resize: ratatui's buffer diff is empty.
+        draw(&mut terminal);
+        assert_eq!(take(), "", "an unchanged frame writes nothing");
+
+        // Resizing to the SAME area clears and resets the back buffer, so the
+        // next identical frame re-emits every cell.
+        terminal.resize(area).expect("resize must succeed");
+        draw(&mut terminal);
+        assert_eq!(
+            take(),
+            "hello!",
+            "a same-area resize must force the whole frame to be re-emitted"
+        );
+    }
 }

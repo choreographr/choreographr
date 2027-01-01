@@ -240,7 +240,14 @@ impl App {
     }
 
     pub(crate) fn mark_terminal_resized(&mut self) {
+        // Both flags: `terminal_resized` makes the next update re-query the
+        // terminal size for viewport reflow, and `force_terminal_repaint` asks
+        // the UI loop for a full clear before the next draw. They are separate
+        // because `update_viewport_from_terminal_size` clears the former before
+        // the draw, and the repaint must still happen when the size is
+        // unchanged (the emulator may have reflowed its grid during the resize).
         self.terminal_resized = true;
+        self.force_terminal_repaint = true;
     }
 }
 

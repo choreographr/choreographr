@@ -179,3 +179,42 @@ fn height_only_change_with_images_recomputes_heights() {
         "the rebuild is a cache hit; the render cache is preserved"
     );
 }
+
+#[test]
+fn mark_terminal_resized_sets_both_the_resize_and_repaint_flags() {
+    let mut app = test_app();
+    app.terminal_resized = false;
+    app.force_terminal_repaint = false;
+
+    app.mark_terminal_resized();
+
+    assert!(app.terminal_resized, "the viewport must re-query the size");
+    assert!(
+        app.force_terminal_repaint,
+        "the next frame must force a full repaint"
+    );
+}
+
+#[test]
+fn repaint_flag_is_independent_of_the_resize_flag() {
+    let mut app = test_app();
+    app.mark_terminal_resized();
+
+    // Consuming the repaint flag clears only itself; the resize flag survives
+    // until the viewport update consumes it.
+    app.force_terminal_repaint = false;
+    assert!(app.terminal_resized, "the resize flag must still be set");
+    assert!(
+        !app.force_terminal_repaint,
+        "only the repaint flag is cleared on consumption"
+    );
+
+    // The reverse: the viewport update clearing `terminal_resized` before the
+    // draw must not lose the pending repaint.
+    app.mark_terminal_resized();
+    app.terminal_resized = false;
+    assert!(
+        app.force_terminal_repaint,
+        "the repaint flag must outlive the resize flag"
+    );
+}

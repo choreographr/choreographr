@@ -233,6 +233,14 @@ pub(crate) struct App {
     pub(crate) text_selection: Option<TextSelection>,
     pub(crate) last_terminal_size: Option<(u16, u16)>,
     pub(crate) terminal_resized: bool,
+    /// Set whenever the terminal reports a resize, even one ending at the same
+    /// cell size, so the UI loop forces a full repaint on the next frame. It
+    /// outlives `terminal_resized`, which `update_viewport_from_terminal_size`
+    /// clears before the draw: the terminal emulator can reflow its grid during
+    /// a resize that ends at the previous size, and ratatui's `autoresize`
+    /// skips its clear when the area is unchanged, leaving stale glyphs on
+    /// cells that are blank in both frames.
+    pub(crate) force_terminal_repaint: bool,
     /// The index of the past prompt currently recalled into the input bar
     /// while browsing history (`Up`/`Down`), or `None` when not browsing.
     /// There is no separate stash of the user's draft: recall is only
@@ -376,6 +384,7 @@ impl App {
             error: DisplayLine::none(),
             last_terminal_size: None,
             terminal_resized: false,
+            force_terminal_repaint: false,
             session_displays: HashMap::new(),
             active_session_id: None,
             connection_addr: socket_path(),

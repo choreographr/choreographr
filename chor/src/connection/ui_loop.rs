@@ -880,6 +880,19 @@ fn run_ui_loop(
             terminal.hide_cursor()?;
         }
 
+        // A resize notification forces a full repaint even when the cell size
+        // is unchanged: the emulator can reflow its grid during a resize that
+        // ends at the same size, and ratatui's `autoresize` only clears when
+        // the area differs, so its cell diff against the previous buffer would
+        // skip cells blank in both frames and leave stale glyphs.  `resize` on
+        // the current area clears the region and resets the back buffer
+        // unconditionally, and unlike `Terminal::clear` it never reads the
+        // cursor (see the resume path for the DSR-query rationale).
+        if app.force_terminal_repaint {
+            app.force_terminal_repaint = false;
+            terminal.resize(terminal.size()?.into())?;
+        }
+
         terminal.draw(|frame| render(frame, app))?;
 
         // Flush any on-demand image fetches this frame queued for newly-visible

@@ -744,6 +744,24 @@ fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Event {
 }
 
 #[test]
+fn resize_event_sets_the_repaint_flag_even_at_the_same_cell_size() {
+    let mut app = test_app();
+    app.force_terminal_repaint = false;
+    app.terminal_resized = false;
+    let (tx, _rx) = crossbeam_channel::unbounded();
+
+    let dirty = dispatch_terminal_event(Event::Resize(152, 45), &mut app, &tx)
+        .expect("dispatch resize event");
+
+    assert!(dirty, "a resize event dirties the frame");
+    assert!(
+        app.force_terminal_repaint,
+        "a resize notification must force a full repaint regardless of cell size"
+    );
+    assert!(app.terminal_resized, "the viewport must re-query the size");
+}
+
+#[test]
 fn pointer_motion_changes_the_shape_once_and_never_dirties_the_frame() {
     use crate::terminal::pointer::PointerShape;
 

@@ -306,6 +306,11 @@ pub(super) fn handle_resume_command(
             // back buffer without touching stdin (our viewport is fullscreen, so
             // it takes no cursor-reading path).
             terminal.resize(terminal.size()?.into())?;
+            // The terminal may have changed size while the process was stopped
+            // by job control, so invalidate the app's cached size to re-query
+            // it on the next viewport update.  This also asks for the repaint
+            // flag, which is harmless alongside the explicit clear above.
+            app.mark_terminal_resized();
             // The suspend cleared the program-status records and the window
             // title; re-apply the title now and flag the status records for
             // the UI loop to re-publish (it owns the diff against `term_status`).
