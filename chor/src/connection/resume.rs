@@ -296,20 +296,16 @@ pub(super) fn handle_resume_command(
                 crossterm::event::EnableMouseCapture,
                 PushKeyboardEnhancementFlags(KITTY_KEYBOARD_FLAGS),
             )?;
-            // Force a full repaint of the screen we just re-entered.  This is
-            // `resize` on the current area, NOT `Terminal::clear`: `clear`
-            // snapshots the cursor position to restore it afterwards, and reading
-            // the cursor means writing a DSR query (`CSI 6 n`) and waiting on
-            // stdin for the reply — which both races our own terminal-event
-            // reader for those bytes and fails the whole resume on a terminal that
-            // does not answer in time.  `resize` clears the region and resets the
-            // back buffer without touching stdin (our viewport is fullscreen, so
-            // it takes no cursor-reading path).
-            terminal.resize(terminal.size()?.into())?;
             // The terminal may have changed size while the process was stopped
             // by job control, so invalidate the app's cached size to re-query
-            // it on the next viewport update.  This also asks for the repaint
-            // flag, which is harmless alongside the explicit clear above.
+            // it on the next viewport update.  Consuming that notification in
+            // the UI loop also forces a full repaint of the screen we just
+            // re-entered, via `resize` on the current area rather than
+            // `Terminal::clear`: `clear` snapshots the cursor with a DSR query
+            // (`CSI 6 n`), which both races our own terminal-event reader for
+            // those bytes and fails the resume on a terminal that does not
+            // answer in time.  The forced repaint happens in the same draw
+            // iteration, so no explicit clear is issued here.
             app.mark_terminal_resized();
             // The suspend cleared the program-status records and the window
             // title; re-apply the title now and flag the status records for

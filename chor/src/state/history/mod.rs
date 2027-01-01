@@ -28,7 +28,8 @@
 //! every line (so the render caches and the selection's column anchors go), while
 //! a height change re-derives only the image-block reserve (so a text-only
 //! session keeps its whole height model).  Its [`App::mark_terminal_resized`]
-//! companion arms that recomputation.  The two free functions at the end stay
+//! companion arms that recomputation and requests a forced repaint on the next
+//! draw.  The two free functions at the end stay
 //! beside the driver for the same reason: [`find_turn_at_row`] and the test-only
 //! [`history_text_height`] are the pane's outside-facing row mapping, not the
 //! model of any one child.
@@ -117,19 +118,27 @@ pub(crate) fn classify_viewport_change(
 }
 
 impl App {
-    pub(crate) fn update_viewport_from_terminal_size(&mut self) {
-        let size = if self.terminal_resized || self.last_terminal_size.is_none() {
+    /// Re-derive the viewport from the terminal size.
+    ///
+    /// Returns `true` when it consumed a resize notification (as opposed to
+    /// reusing the cached size or doing the first-frame query), which tells the
+    /// UI loop to force a full repaint before the next draw — a same-size resize
+    /// can still reflow the emulator's grid and leave the previous frame's
+    /// buffer out of sync with the screen.
+    pub(crate) fn update_viewport_from_terminal_size(&mut self) -> bool {
+        let was_resized = self.terminal_resized;
+        let size = if was_resized || self.last_terminal_size.is_none() {
             if let Ok(size) = crossterm::terminal::size() {
                 self.last_terminal_size = Some(size);
                 self.terminal_resized = false;
                 size
             } else {
-                return;
+                return false;
             }
         } else {
             match self.last_terminal_size {
                 Some(s) => s,
-                None => return,
+                None => return false,
             }
         };
         let (width, height) = size;
@@ -237,17 +246,17 @@ impl App {
             self.ai_providers.wizard.viewport_height = selector_layout.body.height as usize;
             self.model_selector.viewport_height = selector_layout.body.height as usize;
         }
+        was_resized
     }
 
+    /// Record a terminal resize notification.
+    ///
+    /// Always set, even when the reported cell size is unchanged: the emulator
+    /// may have reflowed its grid, so the next
+    /// [`Self::update_viewport_from_terminal_size`] consumes this to re-query
+    /// the size and ask the UI loop for a forced full repaint.
     pub(crate) fn mark_terminal_resized(&mut self) {
-        // Both flags: `terminal_resized` makes the next update re-query the
-        // terminal size for viewport reflow, and `force_terminal_repaint` asks
-        // the UI loop for a full clear before the next draw. They are separate
-        // because `update_viewport_from_terminal_size` clears the former before
-        // the draw, and the repaint must still happen when the size is
-        // unchanged (the emulator may have reflowed its grid during the resize).
         self.terminal_resized = true;
-        self.force_terminal_repaint = true;
     }
 }
 

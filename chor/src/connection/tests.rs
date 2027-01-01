@@ -744,9 +744,8 @@ fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Event {
 }
 
 #[test]
-fn resize_event_sets_the_repaint_flag_even_at_the_same_cell_size() {
+fn resize_event_marks_the_terminal_size_stale_even_at_the_same_cell_size() {
     let mut app = test_app();
-    app.force_terminal_repaint = false;
     app.terminal_resized = false;
     let (tx, _rx) = crossbeam_channel::unbounded();
 
@@ -755,10 +754,10 @@ fn resize_event_sets_the_repaint_flag_even_at_the_same_cell_size() {
 
     assert!(dirty, "a resize event dirties the frame");
     assert!(
-        app.force_terminal_repaint,
-        "a resize notification must force a full repaint regardless of cell size"
+        app.terminal_resized,
+        "a resize notification must ask the next update to re-query the size, \
+         which is what forces a full repaint regardless of cell size"
     );
-    assert!(app.terminal_resized, "the viewport must re-query the size");
 }
 
 #[test]

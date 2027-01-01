@@ -649,6 +649,8 @@ fn run_ui_loop(
 ) -> Result<(), ClientError> {
     // Render the initial frame immediately so the user sees the UI before
     // any events arrive (the select! below would otherwise block forever).
+    // No repaint request can be pending yet (the terminal has not reported a
+    // resize), so the returned notification flag is intentionally ignored.
     app.update_viewport_from_terminal_size();
     app.clamp_scroll_state();
     terminal.draw(|frame| render(frame, app))?;
@@ -861,8 +863,11 @@ fn run_ui_loop(
             pointer::set(shape);
         }
 
-        // Skip rendering entirely when nothing has changed.
-        if !dirty {
+        // Skip rendering entirely when nothing has changed.  A pending resize
+        // notification is itself a reason to draw, so the forced repaint below
+        // cannot be stranded if a future caller records a resize without also
+        // dirtying the frame.
+        if !dirty && !app.terminal_resized {
             continue;
         }
         dirty = false;
@@ -871,8 +876,10 @@ fn run_ui_loop(
         app.apply_scroll_delta();
 
         // Update viewport dimensions and clamp scroll *outside* the
-        // terminal.draw closure so that render never mutates app state.
-        app.update_viewport_from_terminal_size();
+        // terminal.draw closure so that render never mutates app state.  The
+        // returned flag is true only when this update consumed a resize
+        // notification, which asks for the forced repaint below.
+        let terminal_repaint = app.update_viewport_from_terminal_size();
         app.clamp_scroll_state();
 
         // Hide the cursor while the fullscreen overlay is active.
@@ -888,8 +895,7 @@ fn run_ui_loop(
         // the current area clears the region and resets the back buffer
         // unconditionally, and unlike `Terminal::clear` it never reads the
         // cursor (see the resume path for the DSR-query rationale).
-        if app.force_terminal_repaint {
-            app.force_terminal_repaint = false;
+        if terminal_repaint {
             terminal.resize(terminal.size()?.into())?;
         }
 

@@ -181,40 +181,26 @@ fn height_only_change_with_images_recomputes_heights() {
 }
 
 #[test]
-fn mark_terminal_resized_sets_both_the_resize_and_repaint_flags() {
+fn mark_terminal_resized_marks_the_size_stale_for_the_next_update() {
     let mut app = test_app();
     app.terminal_resized = false;
-    app.force_terminal_repaint = false;
 
     app.mark_terminal_resized();
 
-    assert!(app.terminal_resized, "the viewport must re-query the size");
     assert!(
-        app.force_terminal_repaint,
-        "the next frame must force a full repaint"
+        app.terminal_resized,
+        "the next viewport update must re-query the terminal size"
     );
 }
 
 #[test]
-fn repaint_flag_is_independent_of_the_resize_flag() {
+fn update_without_a_pending_resize_does_not_request_a_forced_repaint() {
     let mut app = test_app();
-    app.mark_terminal_resized();
-
-    // Consuming the repaint flag clears only itself; the resize flag survives
-    // until the viewport update consumes it.
-    app.force_terminal_repaint = false;
-    assert!(app.terminal_resized, "the resize flag must still be set");
-    assert!(
-        !app.force_terminal_repaint,
-        "only the repaint flag is cleared on consumption"
-    );
-
-    // The reverse: the viewport update clearing `terminal_resized` before the
-    // draw must not lose the pending repaint.
-    app.mark_terminal_resized();
+    app.last_terminal_size = Some((100, 30));
     app.terminal_resized = false;
+
     assert!(
-        app.force_terminal_repaint,
-        "the repaint flag must outlive the resize flag"
+        !app.update_viewport_from_terminal_size(),
+        "reusing the cached size must not force a repaint"
     );
 }
