@@ -406,10 +406,12 @@ mod tests {
     }
 
     /// A fixed-size [`Backend`] over [`Capture`] that records the symbols it is
-    /// asked to draw, so a real `ratatui::Terminal` can be driven over it in a
-    /// unit test (the real crossterm backend queries the process's terminal).
+    /// asked to draw and the clear operations it is asked to perform, so a real
+    /// `ratatui::Terminal` can be driven over it in a unit test (the real
+    /// crossterm backend queries the process's terminal).
     struct CaptureBackend {
         capture: Capture,
+        clears: Arc<Mutex<Vec<ClearType>>>,
         size: Size,
     }
 
@@ -417,6 +419,7 @@ mod tests {
         fn new(width: u16, height: u16) -> Self {
             Self {
                 capture: Capture::default(),
+                clears: Arc::new(Mutex::new(Vec::new())),
                 size: Size::new(width, height),
             }
         }
@@ -457,7 +460,8 @@ mod tests {
             Ok(())
         }
 
-        fn clear_region(&mut self, _clear_type: ClearType) -> io::Result<()> {
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            self.clears.lock().expect("clears lock").push(clear_type);
             Ok(())
         }
 
@@ -477,17 +481,23 @@ mod tests {
         }
     }
 
-    /// Pins the mechanism the same-size resize repaint relies on: `resize` on
-    /// the area the terminal already has clears the region and resets the back
-    /// buffer, so the next `draw` re-emits every cell instead of an empty diff.
+    /// Pins both halves of the mechanism the same-size resize repaint relies
+    /// on: `resize` on the area the terminal already has clears the screen (the
+    /// only thing that erases a stale glyph in a cell blank in both frames,
+    /// because ratatui's diff treats an empty previous cell and a blank current
+    /// cell as equal and skips it) and resets the back buffer (so the next
+    /// `draw` re-emits every unchanged non-blank cell instead of an empty diff).
     #[test]
-    fn resize_to_the_same_area_forces_the_next_draw_to_reemit_unchanged_cells() {
+    fn resize_to_the_same_area_clears_the_screen_and_reemits_unchanged_cells() {
         use ratatui::Terminal;
         use ratatui::layout::Rect;
 
-        let area = Rect::new(0, 0, 6, 1);
+        // Wider than the text so the trailing blank cells exercise the cell a
+        // diff skips: only the clear can erase stale content there.
+        let area = Rect::new(0, 0, 8, 1);
         let backend = CaptureBackend::new(area.width, area.height);
         let capture = backend.capture.clone();
+        let clears = Arc::clone(&backend.clears);
         let mut terminal = Terminal::new(backend).expect("terminal");
 
         let draw = |terminal: &mut Terminal<CaptureBackend>| {
@@ -505,20 +515,34 @@ mod tests {
         };
 
         draw(&mut terminal);
-        assert_eq!(take(), "hello!", "the first frame writes every cell");
+        assert_eq!(
+            take(),
+            "hello!",
+            "the first frame writes the non-blank cells"
+        );
 
         // Unchanged frame with no resize: ratatui's buffer diff is empty.
         draw(&mut terminal);
         assert_eq!(take(), "", "an unchanged frame writes nothing");
+        assert!(
+            clears.lock().expect("clears lock").is_empty(),
+            "an unchanged-size draw must not clear the screen"
+        );
 
-        // Resizing to the SAME area clears and resets the back buffer, so the
-        // next identical frame re-emits every cell.
+        // Resizing to the SAME area clears the whole screen and resets the back
+        // buffer; the next identical frame re-emits the non-blank cells, while
+        // the trailing blank cells rely on the clear (the diff skips them).
         terminal.resize(area).expect("resize must succeed");
+        assert_eq!(
+            *clears.lock().expect("clears lock"),
+            vec![ClearType::All],
+            "a same-area resize must clear the whole screen"
+        );
         draw(&mut terminal);
         assert_eq!(
             take(),
             "hello!",
-            "a same-area resize must force the whole frame to be re-emitted"
+            "a same-area resize must re-emit the unchanged non-blank cells"
         );
     }
 }
