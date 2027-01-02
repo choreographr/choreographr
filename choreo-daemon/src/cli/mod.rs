@@ -61,8 +61,8 @@ struct Cli {
 
     /// Cap on the daemon's in-memory database page cache (redb). Accepts a byte
     /// size such as "64MiB" or "512kB" (IEC and SI suffixes); 0 disables the
-    /// userspace cache. Default 64 MiB; `CHOREOGRAPHR_DB_CACHE_SIZE` is used when
-    /// the flag is absent.
+    /// userspace cache, which is the default. `CHOREOGRAPHR_DB_CACHE_SIZE` is
+    /// used when the flag is absent.
     #[arg(long = "db-cache-size", value_name = "SIZE", global = true, value_parser = parse_cache_size)]
     db_cache_size: Option<usize>,
 
@@ -603,6 +603,16 @@ mod tests {
             resolve_db_cache_size(None, None).unwrap(),
             crate::db::DEFAULT_DB_CACHE_SIZE
         );
+    }
+
+    /// The default disables redb's userspace page cache: the daemon's reads are
+    /// one-shot and its turns live in `SessionState` once loaded, so the cache
+    /// would retain pages the process does not re-read — and the OS page cache
+    /// already holds the file. Pin it so raising the default is a deliberate
+    /// decision rather than an accidental one.
+    #[test]
+    fn the_default_db_cache_size_disables_the_cache() {
+        assert_eq!(crate::db::DEFAULT_DB_CACHE_SIZE, 0);
     }
 
     #[test]

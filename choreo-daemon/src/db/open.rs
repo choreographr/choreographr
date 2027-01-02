@@ -20,12 +20,17 @@ use super::store::Store;
 
 /// Default cap on `redb`'s in-memory page cache, in bytes.
 ///
-/// `redb`'s own default cache is 1 GiB. This is a ceiling, not a reservation:
-/// a small store allocates only what it reads, so lowering it costs nothing on
-/// a small database and bounds a large one's RSS. Measured full-scan peak RSS
-/// on an 806 MiB store was 1.16 GiB at the 1 GiB default, 142 MiB at 64 MiB,
-/// and 48 MiB at 16 MiB.
-pub const DEFAULT_DB_CACHE_SIZE: usize = 64 * 1024 * 1024;
+/// `0` disables the userspace page cache, which is the default: the hot turn
+/// history is loaded into `SessionState` once at session start, the remaining
+/// reads are one-shot scans or user-triggered fetches, and every write pays a
+/// durable commit — so a retained cache mostly spends RSS on pages this
+/// process never reads again, while the OS page cache already keeps the file's
+/// pages. The cap is a ceiling, not a reservation: when it is raised, a small
+/// store still allocates only what it reads. Measured full-scan peak RSS on an
+/// 806 MiB store was 1.16 GiB at `redb`'s own 1 GiB default, 142 MiB at 64 MiB,
+/// and 48 MiB at 16 MiB; `--db-cache-size` / `CHOREOGRAPHR_DB_CACHE_SIZE` opts
+/// into that trade on a host where repeat reads earn the memory.
+pub const DEFAULT_DB_CACHE_SIZE: usize = 0;
 
 /// Build the `redb` database builder with the cache budget applied.
 ///
